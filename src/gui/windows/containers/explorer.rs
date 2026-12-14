@@ -54,6 +54,8 @@ pub fn draw_tab_content(
     settings_window: &mut SettingsWindow,
     drop_targets: &mut DropTargets,
     is_focused: bool,
+    // SExplorer: the window-level Explorer chrome draws the breadcrumb and status bar.
+    explorer_chrome: bool,
 ) -> (Option<ItemViewerNavBarAction>, Option<ItemViewerAction>) {
     let viewport_width = ui.available_width();
     let is_drive_view = view.nav.is_root();
@@ -64,9 +66,13 @@ pub fn draw_tab_content(
     let mut tabbar_action = None;
 
     let font_id = egui::FontId::proportional(palette.text_size);
-    let status_height = ui.fonts_mut(|f| f.row_height(&font_id)) + 2.0;
+    let status_height = if explorer_chrome {
+        0.0
+    } else {
+        ui.fonts_mut(|f| f.row_height(&font_id)) + 2.0
+    };
     // approximate height of your breadcrumb/tabbar
-    let tabbar_height = 30.0;
+    let tabbar_height = if explorer_chrome { 0.0 } else { 30.0 };
 
     let old_spacing = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -78,6 +84,9 @@ pub fn draw_tab_content(
         .size(Size::exact(status_height)) // Footer
         .vertical(|mut strip| {
             strip.cell(|ui| {
+                if explorer_chrome {
+                    return;
+                }
                 tabbar_action = Some(draw_itemviewer_navigation_bar(
                     ui,
                     i18n,
@@ -200,6 +209,9 @@ pub fn draw_tab_content(
             }
 
             strip.cell(|ui| {
+                if explorer_chrome {
+                    return;
+                }
                 draw_itemviewer_statusbar(
                     ui,
                     i18n,

@@ -1,0 +1,614 @@
+/* SExplorer: the Windows 11 File Explorer look.
+
+Every size and color here was measured from a real Explorer window
+(Windows 11, 100% scale, compact view) so the two can sit side by side.
+Dark values are pixel samples; light values follow the same structure. */
+
+use eframe::egui::{self, Color32, FontFamily, FontId};
+
+// ---- Layout (logical pixels at 100% scale) ----
+/* Title bar / tab strip. */
+pub const TAB_STRIP_HEIGHT: f32 = 40.0;
+/* Back / forward / up / refresh + address bar + search box. */
+pub const NAV_ROW_HEIGHT: f32 = 48.0;
+/* "New", cut/copy/paste/rename/share/delete, Sort, View, "...", Preview. */
+pub const COMMAND_BAR_HEIGHT: f32 = 48.0;
+/* Status bar at the bottom ("13 items"). */
+pub const STATUS_BAR_HEIGHT: f32 = 24.0;
+/* Address bar and search box height and corner radius. */
+pub const INPUT_HEIGHT: f32 = 32.0;
+pub const INPUT_RADIUS: u8 = 4;
+/* Square nav buttons (back, forward, up, refresh). */
+pub const NAV_BUTTON_SIZE: f32 = 40.0;
+/* Navigation pane default width and row height (compact view). */
+pub const NAV_PANE_WIDTH: f32 = 190.0;
+pub const NAV_PANE_ROW_HEIGHT: f32 = 24.0;
+/* Details view row height (compact view = 21, normal = 30). */
+pub const ROW_HEIGHT_COMPACT: f32 = 21.0;
+pub const ROW_HEIGHT_NORMAL: f32 = 30.0;
+/* Explorer hides item check boxes by default. */
+pub const SHOW_CHECKBOX_COLUMN: bool = false;
+/* The navigation row's search box replaces Eden's type-to-filter popup;
+typing in the list does Explorer's type-ahead selection instead. */
+pub const EXPLORER_SEARCH_BOX: bool = true;
+/* Group-by header rows (Today, Yesterday, ...) in every list view. */
+pub const GROUP_HEADER_HEIGHT: f32 = 32.0;
+/* Explorer leaves less room above the first group, right under the column header. */
+pub const FIRST_GROUP_HEADER_TRIM: f32 = 4.0;
+pub const GROUP_HEADER_TEXT_SIZE: f32 = 14.5;
+pub const GROUP_HEADER_BAND_HEIGHT: f32 = 24.0;
+/* Left margin between the navigation pane and the file list. */
+pub const LIST_LEFT_MARGIN: f32 = 11.0;
+
+static COMPACT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/* Compact view, initialised from Explorer's own setting (Advanced\UseCompactMode). */
+pub fn compact_view() -> bool {
+    use std::sync::atomic::Ordering;
+    match COMPACT.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let v = read_explorer_dword("UseCompactMode")
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            COMPACT.store(v as u8, Ordering::Relaxed);
+            v
+        }
+    }
+}
+
+static FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_window_focused(on: bool) {
+    FOCUSED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn window_focused() -> bool {
+    FOCUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_compact_view(on: bool) {
+    COMPACT.store(on as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/* Reads a DWORD from HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced. */
+pub fn read_explorer_dword(name: &str) -> Option<u32> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+        use windows::core::{HSTRING, w};
+        let mut value: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
+            &HSTRING::from(name),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut _),
+            Some(&mut size),
+        );
+        if status.is_ok() { Some(value) } else { None }
+    }
+    #[cfg(not(windows))]
+    None
+}
+/* Details view column header height. */
+pub const HEADER_HEIGHT: f32 = 30.0;
+/* Caption buttons (minimize / maximize / close). */
+pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
+/* Tabs. */
+pub const TAB_HEIGHT: f32 = 32.0;
+pub const TAB_TOP: f32 = 8.0;
+pub const TAB_MAX_WIDTH: f32 = 238.0;
+pub const TAB_MIN_WIDTH: f32 = 60.0;
+pub const TAB_RADIUS: u8 = 8;
+
+// ---- Text ----
+/* Explorer draws its chrome and lists in Segoe UI Variable / Segoe UI 9pt. */
+pub const TEXT_SIZE: f32 = 12.0;
+/* Segoe Fluent Icons glyph size for toolbar buttons. */
+pub const ICON_SIZE: f32 = 16.0;
+
+pub fn text_font() -> FontId {
+    FontId::new(TEXT_SIZE, FontFamily::Proportional)
+}
+
+/* The address bar and search box use a larger size than the rest of the chrome:
+measured on Explorer, their cap height is 11 px against 9 px elsewhere. */
+pub const ADDRESS_TEXT_SIZE: f32 = 14.0;
+
+pub fn address_font() -> FontId {
+    FontId::new(ADDRESS_TEXT_SIZE, FontFamily::Proportional)
+}
+
+/* Font family name under which Segoe Fluent Icons is registered (if present). */
+pub const FLUENT_FAMILY: &str = "fluent_icons";
+
+pub fn fluent_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(FLUENT_FAMILY.into()))
+}
+
+/* Segoe Fluent Icons code points used by Explorer's chrome. */
+pub mod glyph {
+    pub const BACK: char = '\u{E72B}';
+    pub const FORWARD: char = '\u{E72A}';
+    pub const UP: char = '\u{E74A}';
+    pub const REFRESH: char = '\u{E72C}';
+    pub const CHEVRON_RIGHT: char = '\u{E76C}';
+    pub const CHEVRON_DOWN: char = '\u{E70D}';
+    pub const CHEVRON_RIGHT_SMALL: char = '\u{E970}';
+    pub const CHEVRON_DOWN_SMALL: char = '\u{E96E}';
+    pub const SEARCH: char = '\u{E721}';
+    pub const ADD: char = '\u{E710}';
+    pub const NEW: char = '\u{ECC8}'; // circled plus ("New")
+    pub const CUT: char = '\u{E8C6}';
+    pub const COPY: char = '\u{E8C8}';
+    pub const PASTE: char = '\u{E77F}';
+    pub const RENAME: char = '\u{E8AC}';
+    pub const SHARE: char = '\u{E72D}';
+    pub const DELETE: char = '\u{E74D}';
+    pub const SORT: char = '\u{E8CB}';
+    pub const VIEW: char = '\u{E8FD}'; // bulleted list
+
+    /* Not a font glyph: the command bar draws Explorer's four-line View icon for it. */
+    pub const VIEW_LINES: char = '\u{F0000}';
+    pub const EXTRACT_ALL: char = '\u{E8DE}';
+    pub const SET_BACKGROUND: char = '\u{E91B}';
+    pub const ROTATE_LEFT: char = '\u{E7A7}';
+    pub const ROTATE_RIGHT: char = '\u{E7A6}';
+    pub const RESTORE_ITEMS: char = '\u{E777}';
+    pub const MORE: char = '\u{E712}';
+    pub const PREVIEW: char = '\u{E90D}';
+    pub const DETAILS_PANE: char = '\u{E946}';
+    pub const CLOSE: char = '\u{E8BB}';
+    pub const MINIMIZE: char = '\u{E921}';
+    pub const MAXIMIZE: char = '\u{E922}';
+    pub const RESTORE: char = '\u{E923}';
+    pub const PIN: char = '\u{E841}';
+    pub const PIN_OUTLINE: char = '\u{E840}';
+    pub const SORT_UP: char = '\u{E70E}';
+    pub const SORT_DOWN: char = '\u{E70D}';
+    pub const VIEW_DETAILS: char = '\u{E8FD}';
+    pub const VIEW_TILES: char = '\u{ECA5}';
+    pub const FILTER: char = '\u{E71C}';
+    pub const CHECK: char = '\u{E73E}';
+    pub const FOLDER_NEW: char = '\u{E8F4}';
+    pub const TERMINAL: char = '\u{E756}';
+    pub const PROPERTIES: char = '\u{E946}';
+    pub const OPEN: char = '\u{E8E5}';
+    pub const NEW_TAB: char = '\u{EC6C}';
+    pub const SPLIT: char = '\u{E89F}';
+    pub const FOLDER_OPEN: char = '\u{E838}';
+    pub const OPEN_WITH: char = '\u{E7AC}';
+    pub const TAG: char = '\u{E8EC}';
+    pub const COPY_PATH: char = '\u{E62F}';
+    pub const MORE_OPTIONS: char = '\u{E7C3}';
+}
+
+// ---- Colors ----
+#[derive(Clone, Copy, Debug)]
+pub struct ExplorerColors {
+    /* Title bar / tab strip behind inactive tabs. */
+    pub tab_strip: Color32,
+    /* Hairline under the tab strip, beside the active tab. */
+    pub tab_strip_line: Color32,
+    /* Active tab, and the navigation row it merges into. */
+    pub nav_row: Color32,
+    /* Inactive tab on hover. */
+    pub tab_hover: Color32,
+    /* Address bar and search box fill. */
+    pub input: Color32,
+    /* Address bar / search box fill on hover. */
+    pub input_hover: Color32,
+    /* Address bar / search box bottom accent when focused. */
+    pub input_focus_line: Color32,
+    /* Horizontal dividers around the command bar. */
+    pub divider: Color32,
+    /* Command bar, navigation pane, and file list background. */
+    pub content: Color32,
+    /* Status bar background. */
+    pub status_bar: Color32,
+    /* Column header separators. */
+    pub header_divider: Color32,
+    /* Button / row hover fill. */
+    pub hover: Color32,
+    /* Button pressed fill. */
+    pub pressed: Color32,
+    /* Navigation pane selected row. */
+    pub nav_selected: Color32,
+    /* File list selected row. */
+    pub row_selected: Color32,
+    /* File list selected row on hover. */
+    pub row_selected_hover: Color32,
+    /* Primary text. */
+    pub text: Color32,
+    /* Secondary text (placeholder, captions). */
+    pub text_secondary: Color32,
+    /* Detail text: list columns after Name, column headers, status bar. */
+    pub text_detail: Color32,
+    /* Pin beside Quick access items in the navigation pane. */
+    pub nav_pin: Color32,
+    /* Disabled icons and text. */
+    pub text_disabled: Color32,
+    /* Toolbar icon color. */
+    pub icon: Color32,
+    /* Close-button red. */
+    pub close_hover: Color32,
+    /* Windows accent (focus line, selection outline). */
+    pub accent: Color32,
+    /* Separator inside the command bar. */
+    pub command_separator: Color32,
+    /* Navigation pane section divider. */
+    pub nav_divider: Color32,
+    /* Scrollbar thumb. */
+    pub scrollbar: Color32,
+    /* Blue parts of the two-tone command bar icons (Explorer's fixed icon blue). */
+    pub icon_accent: Color32,
+    /* Navigation pane scrollbar strip, left of the pane divider. */
+    pub nav_track: Color32,
+    /* The 4 px divider between the navigation pane and the file list, left to right. */
+    pub nav_split: [Color32; 4],
+}
+
+pub fn colors(dark: bool) -> ExplorerColors {
+    let mut c = base_colors(dark);
+    /* Explorer deepens its navigation row and inputs while the window is active. */
+    if dark && window_focused() {
+        c.nav_row = Color32::from_rgb(0x1F, 0x1F, 0x1F);
+        c.input = Color32::from_rgb(0x2C, 0x2C, 0x2C);
+        c.input_hover = Color32::from_rgb(0x32, 0x32, 0x32);
+    }
+    if mica_active() {
+        c.tab_strip = Color32::TRANSPARENT;
+        c.tab_strip_line = Color32::TRANSPARENT;
+        c.tab_hover = c.hover_on(Color32::TRANSPARENT);
+    }
+    c
+}
+
+fn base_colors(dark: bool) -> ExplorerColors {
+    let accent = system_accent_opt().unwrap_or(Color32::from_rgb(0x00, 0x78, 0xD4));
+    if dark {
+        ExplorerColors {
+            tab_strip: Color32::from_rgb(0x20, 0x20, 0x20),
+            tab_strip_line: Color32::from_rgb(0x1D, 0x1D, 0x1D),
+            nav_row: Color32::from_rgb(0x2C, 0x2C, 0x2C),
+            tab_hover: Color32::from_rgb(0x2A, 0x2A, 0x2A),
+            input: Color32::from_rgb(0x38, 0x38, 0x38),
+            input_hover: Color32::from_rgb(0x3D, 0x3D, 0x3D),
+            input_focus_line: accent_light(accent),
+            divider: Color32::from_rgb(0x3A, 0x3A, 0x3A),
+            content: Color32::from_rgb(0x19, 0x19, 0x19),
+            status_bar: Color32::from_rgb(0x1C, 0x1C, 0x1C),
+            header_divider: Color32::from_rgb(0x63, 0x63, 0x63),
+            hover: Color32::from_rgb(0x2D, 0x2D, 0x2D),
+            pressed: Color32::from_rgb(0x29, 0x29, 0x29),
+            nav_selected: Color32::from_rgb(0x33, 0x33, 0x33),
+            row_selected: Color32::from_rgb(0x41, 0x41, 0x41),
+            row_selected_hover: Color32::from_rgb(0x4A, 0x4A, 0x4A),
+            text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            text_secondary: Color32::from_rgb(0xCF, 0xCF, 0xCF),
+            text_detail: Color32::from_rgb(0xDE, 0xDE, 0xDE),
+            nav_pin: Color32::from_rgb(0x95, 0xA0, 0xA6),
+            text_disabled: Color32::from_rgb(0x5D, 0x5D, 0x5D),
+            icon: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            close_hover: Color32::from_rgb(0xC4, 0x2B, 0x1C),
+            accent,
+            command_separator: Color32::from_rgb(0x3A, 0x3A, 0x3A),
+            nav_divider: Color32::from_rgb(0x38, 0x38, 0x38),
+            scrollbar: Color32::from_rgb(0x95, 0x95, 0x95),
+            /* Measured on Explorer, dark theme: icon blue, a 17 px strip at 0x17, then
+            0x13 / 0x20 / 0x2B / 0x20 across the divider. */
+            icon_accent: Color32::from_rgb(0x4C, 0xC2, 0xFF),
+            nav_track: Color32::from_rgb(0x17, 0x17, 0x17),
+            nav_split: [
+                Color32::from_rgb(0x13, 0x13, 0x13),
+                Color32::from_rgb(0x20, 0x20, 0x20),
+                Color32::from_rgb(0x2B, 0x2B, 0x2B),
+                Color32::from_rgb(0x20, 0x20, 0x20),
+            ],
+        }
+    } else {
+        ExplorerColors {
+            tab_strip: Color32::from_rgb(0xEE, 0xEE, 0xEE),
+            tab_strip_line: Color32::from_rgb(0xE5, 0xE5, 0xE5),
+            nav_row: Color32::from_rgb(0xF9, 0xF9, 0xF9),
+            tab_hover: Color32::from_rgb(0xF4, 0xF4, 0xF4),
+            input: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            input_hover: Color32::from_rgb(0xFB, 0xFB, 0xFB),
+            input_focus_line: accent,
+            divider: Color32::from_rgb(0xE5, 0xE5, 0xE5),
+            content: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            status_bar: Color32::from_rgb(0xFA, 0xFA, 0xFA),
+            header_divider: Color32::from_rgb(0xE5, 0xE5, 0xE5),
+            hover: Color32::from_rgb(0xF0, 0xF0, 0xF0),
+            pressed: Color32::from_rgb(0xE8, 0xE8, 0xE8),
+            nav_selected: Color32::from_rgb(0xE6, 0xE6, 0xE6),
+            row_selected: Color32::from_rgb(0xCC, 0xE8, 0xFF),
+            row_selected_hover: Color32::from_rgb(0xBE, 0xE0, 0xFC),
+            text: Color32::from_rgb(0x00, 0x00, 0x00),
+            text_secondary: Color32::from_rgb(0x5D, 0x5D, 0x5D),
+            text_detail: Color32::from_rgb(0x21, 0x21, 0x21),
+            nav_pin: Color32::from_rgb(0x6E, 0x77, 0x7D),
+            text_disabled: Color32::from_rgb(0xA0, 0xA0, 0xA0),
+            icon: Color32::from_rgb(0x1A, 0x1A, 0x1A),
+            close_hover: Color32::from_rgb(0xC4, 0x2B, 0x1C),
+            accent,
+            command_separator: Color32::from_rgb(0xE0, 0xE0, 0xE0),
+            nav_divider: Color32::from_rgb(0xE5, 0xE5, 0xE5),
+            scrollbar: Color32::from_rgb(0x8A, 0x8A, 0x8A),
+            /* Light theme: the dark theme's steps mirrored onto white. */
+            icon_accent: Color32::from_rgb(0x00, 0x5F, 0xB8),
+            nav_track: Color32::from_rgb(0xFA, 0xFA, 0xFA),
+            nav_split: [
+                Color32::from_rgb(0xF0, 0xF0, 0xF0),
+                Color32::from_rgb(0xE8, 0xE8, 0xE8),
+                Color32::from_rgb(0xDB, 0xDB, 0xDB),
+                Color32::from_rgb(0xE8, 0xE8, 0xE8),
+            ],
+        }
+    }
+}
+
+/* Explorer outlines focus and selection with the accent's Light2 shade on dark
+surfaces. Windows computes that shade itself, so it is read rather than mixed. */
+fn accent_light(accent: Color32) -> Color32 {
+    use std::sync::OnceLock;
+    static LIGHT2: OnceLock<Option<Color32>> = OnceLock::new();
+    let read = *LIGHT2.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows::UI::ViewManagement::{UIColorType, UISettings};
+            let settings = UISettings::new().ok()?;
+            let c = settings.GetColorValue(UIColorType::AccentLight2).ok()?;
+            Some(Color32::from_rgb(c.R, c.G, c.B))
+        }
+        #[cfg(not(windows))]
+        None
+    });
+    read.unwrap_or_else(|| {
+        let mix = |c: u8| (c as u16 + (255 - c as u16) * 45 / 100) as u8;
+        Color32::from_rgb(mix(accent.r()), mix(accent.g()), mix(accent.b()))
+    })
+}
+
+static MICA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/* Set once the window shows the system backdrop through a transparent tab strip. */
+pub fn set_mica_active(on: bool) {
+    MICA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn mica_active() -> bool {
+    MICA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/* Windows' "lines to scroll per notch" (Mouse settings), 3 by default. A value
+of WHEEL_PAGESCROLL means a page, which the caller treats as many lines. */
+pub fn wheel_scroll_lines() -> f32 {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+        };
+        let mut lines: u32 = 3;
+        if SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some(&mut lines as *mut u32 as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            return if lines == u32::MAX {
+                30.0
+            } else {
+                lines.min(100) as f32
+            };
+        }
+    }
+    3.0
+}
+
+/* Reads the user's Windows accent color (HKCU\...\DWM\AccentColor, ABGR). */
+pub fn system_accent_opt() -> Option<Color32> {
+    use std::sync::OnceLock;
+    static ACCENT: OnceLock<Option<Color32>> = OnceLock::new();
+    *ACCENT.get_or_init(|| {
+        /* The personalization accent comes from UISettings, as Explorer reads it.
+        DWM's AccentColor is the title-bar colour and can hold a stale value. */
+        #[cfg(windows)]
+        {
+            use windows::UI::ViewManagement::{UIColorType, UISettings};
+            if let Some(c) = UISettings::new()
+                .ok()
+                .and_then(|s| s.GetColorValue(UIColorType::Accent).ok())
+            {
+                return Some(Color32::from_rgb(c.R, c.G, c.B));
+            }
+        }
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Registry::{
+                HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
+            };
+            use windows::core::w;
+            let mut value: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let status = RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\DWM"),
+                w!("AccentColor"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut value as *mut u32 as *mut _),
+                Some(&mut size),
+            );
+            if status.is_ok() {
+                let r = (value & 0xFF) as u8;
+                let g = ((value >> 8) & 0xFF) as u8;
+                let b = ((value >> 16) & 0xFF) as u8;
+                return Some(Color32::from_rgb(r, g, b));
+            }
+            None
+        }
+        #[cfg(not(windows))]
+        None
+    })
+}
+
+/* Loads Segoe Fluent Icons (or Segoe MDL2 Assets on Windows 10) from the
+system font folder at runtime. The font is not bundled. */
+pub fn register_fluent_icons(fonts: &mut egui::FontDefinitions) -> bool {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    for file in ["SegoeIcons.ttf", "segmdl2.ttf"] {
+        let path = std::path::Path::new(&windir).join("Fonts").join(file);
+        if let Ok(bytes) = std::fs::read(&path) {
+            fonts.font_data.insert(
+                FLUENT_FAMILY.to_string(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts.families.insert(
+                FontFamily::Name(FLUENT_FAMILY.into()),
+                vec![FLUENT_FAMILY.to_string()],
+            );
+            return true;
+        }
+    }
+    // No icon font: map the family to the default so glyph lookups still resolve.
+    let fallback = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    fonts
+        .families
+        .insert(FontFamily::Name(FLUENT_FAMILY.into()), fallback);
+    false
+}
+
+/* Paints one Segoe Fluent Icons glyph centered in `rect`. */
+pub fn paint_glyph(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    glyph: char,
+    size: f32,
+    color: Color32,
+) {
+    // The icon font is bound from the second frame on; skip glyphs until then.
+    let family = FontFamily::Name(FLUENT_FAMILY.into());
+    if !painter.fonts(|f| f.families().contains(&family)) {
+        painter.ctx().request_repaint();
+        return;
+    }
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph.to_string(),
+        fluent_font(size),
+        color,
+    );
+}
+
+/* An Explorer two-tone icon: the glyph in `base`, with the part inside `accent_part`
+(fractions of the glyph's square, 0..1) repainted in `accent`. */
+pub fn paint_glyph_two_tone(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    glyph: char,
+    size: f32,
+    base: Color32,
+    accent: Color32,
+    accent_part: egui::Rect,
+) {
+    paint_glyph(painter, rect, glyph, size, base);
+    let square = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(size));
+    let clip = egui::Rect::from_min_max(
+        square.lerp_inside(accent_part.min.to_vec2()),
+        square.lerp_inside(accent_part.max.to_vec2()),
+    );
+    paint_glyph(
+        &painter.with_clip_rect(clip.intersect(painter.clip_rect())),
+        rect,
+        glyph,
+        size,
+        accent,
+    );
+}
+
+/* A flat Explorer toolbar button: transparent until hovered, rounded 4px.
+Returns the response; the caller paints the content. */
+pub fn flat_button(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    enabled: bool,
+    c: &ExplorerColors,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    if enabled {
+        let fill = if resp.is_pointer_button_down_on() {
+            Some(c.pressed)
+        } else if resp.hovered() {
+            Some(c.hover_on(c.tab_strip_or_content(rect, ui)))
+        } else {
+            None
+        };
+        if let Some(fill) = fill {
+            ui.painter().rect_filled(rect, 4.0, fill);
+        }
+    }
+    resp
+}
+
+impl ExplorerColors {
+    /* Group headers read a step quieter than item names. */
+    pub fn group_header_text(&self) -> Color32 {
+        self.text_detail
+    }
+
+    /* Hover fill that reads on whatever surface the button sits on. */
+    pub fn hover_on(&self, surface: Color32) -> Color32 {
+        if surface.a() < 255 {
+            /* A see-through surface (the Mica tab strip): tint whatever shows through. */
+            return if self.text.r() > 128 {
+                Color32::from_white_alpha(0x10)
+            } else {
+                Color32::from_black_alpha(0x0A)
+            };
+        }
+        let lighten = surface.r() < 128;
+        let shift = |c: u8| {
+            if lighten {
+                c.saturating_add(14)
+            } else {
+                c.saturating_sub(10)
+            }
+        };
+        Color32::from_rgb(shift(surface.r()), shift(surface.g()), shift(surface.b()))
+    }
+
+    fn tab_strip_or_content(&self, _rect: egui::Rect, ui: &egui::Ui) -> Color32 {
+        // Buttons know their surface through the ui's stored background.
+        ui.ctx()
+            .data(|d| d.get_temp::<Color32>(egui::Id::new("sexplorer_surface")))
+            .unwrap_or(self.content)
+    }
+}
+
+/* Tells `flat_button` which surface the next buttons sit on. */
+pub fn set_surface(ui: &egui::Ui, surface: Color32) {
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new("sexplorer_surface"), surface));
+}
+
+/* The Windows accent color, or Windows blue (#0078D4) when it cannot be read. */
+pub fn system_accent() -> Color32 {
+    system_accent_opt().unwrap_or(Color32::from_rgb(0, 120, 212))
+}

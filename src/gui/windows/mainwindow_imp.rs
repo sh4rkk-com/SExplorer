@@ -7,7 +7,6 @@ use crate::core::indexer::{
     save_favorites, save_tags, save_theme_settings,
 };
 use crate::core::utils::files::resolve_shortcut_target;
-use crate::core::utils::widgets::{loading_spinner, request_animation_frame};
 use crate::gui::MainWindow;
 use crate::gui::theme::{ThemeMode, ThemePalette, get_default_palette, set_palette};
 use crate::gui::utils::{
@@ -62,25 +61,40 @@ pub(crate) fn default_column_state(settings: &AppSettings) -> ItemViewerColumnSt
     )
 }
 
-pub(crate) fn default_directory_settings_snapshot(directory: PathBuf) -> DirectorySettingsSnapshot {
-    let default_settings = AppSettings::default();
+/* What a folder looks like before the user changes anything: the global column
+layout and sort, except where Explorer has its own folder default (Downloads opens
+grouped by date, newest first). A saved snapshot equal to this is dropped. */
+pub(crate) fn default_directory_settings_snapshot(
+    directory: PathBuf,
+    settings: &AppSettings,
+) -> DirectorySettingsSnapshot {
+    let group_by = crate::gui::windows::containers::grouping::folder_default_group_by(&directory);
+    let (sort_column, sort_ascending) =
+        if group_by == crate::gui::windows::containers::grouping::GroupBy::DateModified {
+            (SortColumn::Modified, false)
+        } else {
+            (settings.sort_column, settings.sort_ascending)
+        };
+    /* Read back through the column state so the comparison sees the same
+    normalized orders a loaded folder ends up with. */
+    let columns = default_column_state(settings);
 
     DirectorySettingsSnapshot {
         directory,
-        item_viewer_file_column_order: default_settings.item_viewer_file_column_order,
-        item_viewer_drive_column_order: default_settings.item_viewer_drive_column_order,
-        recycle_bin_column_order: default_settings.recycle_bin_column_order,
-        item_viewer_file_column_sizes: default_settings.item_viewer_file_column_sizes,
-        item_viewer_drive_column_sizes: default_settings.item_viewer_drive_column_sizes,
-        recycle_bin_column_sizes: default_settings.recycle_bin_column_sizes,
+        item_viewer_file_column_order: columns.file_column_order,
+        item_viewer_drive_column_order: columns.drive_column_order,
+        recycle_bin_column_order: columns.recycle_bin_column_order,
+        item_viewer_file_column_sizes: columns.file_column_sizes,
+        item_viewer_drive_column_sizes: columns.drive_column_sizes,
+        recycle_bin_column_sizes: columns.recycle_bin_column_sizes,
         filter_query: String::new(),
         display_mode: ItemViewerDisplayMode::Details,
         gallery_thumbnail_size: GalleryThumbnailSize::Medium,
-        sort_column: SortColumn::Name,
-        sort_ascending: true,
+        sort_column,
+        sort_ascending,
         sort_keys: vec![SortKey {
-            column: SortColumn::Name,
-            ascending: true,
+            column: sort_column,
+            ascending: sort_ascending,
         }],
     }
 }
@@ -107,80 +121,89 @@ pub(crate) fn apply_directory_settings_to_view(view: &mut TabView, settings: &Ap
     let snapshot = settings
         .directory_settings
         .iter()
-        .find(|entry| entry.directory == view.nav.current);
+        .find(|entry| paths_equal_ignore_case(&entry.directory, &view.nav.current))
+        .cloned()
+        .unwrap_or_else(|| default_directory_settings_snapshot(view.nav.current.clone(), settings));
 
-    if let Some(snapshot) = snapshot {
-        view.column_state = ItemViewerColumnState::from_saved_orders(
-            snapshot.item_viewer_file_column_order.clone(),
-            snapshot.item_viewer_drive_column_order.clone(),
-            snapshot.recycle_bin_column_order.clone(),
-            snapshot.item_viewer_file_column_sizes.clone(),
-            snapshot.item_viewer_drive_column_sizes.clone(),
-            snapshot.recycle_bin_column_sizes.clone(),
-        );
-        view.item_viewer_filter_state = FilterState {
-            active: !snapshot.filter_query.is_empty(),
-            query: snapshot.filter_query.clone(),
-            ..Default::default()
-        };
-        view.display_mode = snapshot.display_mode;
-        view.gallery_state
-            .set_thumbnail_size(snapshot.gallery_thumbnail_size);
-        view.sort_keys = if snapshot.sort_keys.is_empty() {
-            vec![SortKey {
-                column: snapshot.sort_column,
-                ascending: snapshot.sort_ascending,
-            }]
-        } else {
-            snapshot.sort_keys.clone()
-        };
-        let primary = view.sort_keys[0];
-        view.sort_column = primary.column;
-        view.sort_ascending = primary.ascending;
+    view.column_state = ItemViewerColumnState::from_saved_orders(
+        snapshot.item_viewer_file_column_order,
+        snapshot.item_viewer_drive_column_order,
+        snapshot.recycle_bin_column_order,
+        snapshot.item_viewer_file_column_sizes,
+        snapshot.item_viewer_drive_column_sizes,
+        snapshot.recycle_bin_column_sizes,
+    );
+    view.item_viewer_filter_state = FilterState {
+        active: !snapshot.filter_query.is_empty(),
+        query: snapshot.filter_query,
+        ..Default::default()
+    };
+    view.display_mode = snapshot.display_mode;
+    view.gallery_state = Default::default();
+    view.gallery_state
+        .set_thumbnail_size(snapshot.gallery_thumbnail_size);
+    view.sort_keys = if snapshot.sort_keys.is_empty() {
+        vec![SortKey {
+            column: snapshot.sort_column,
+            ascending: snapshot.sort_ascending,
+        }]
     } else {
-        view.column_state = default_column_state(settings);
-        view.item_viewer_filter_state = FilterState::default();
-        view.display_mode = ItemViewerDisplayMode::Details;
-        view.gallery_state = Default::default();
-        view.sort_keys = vec![SortKey {
-            column: settings.sort_column,
-            ascending: settings.sort_ascending,
-        }];
-        view.sort_column = settings.sort_column;
-        view.sort_ascending = settings.sort_ascending;
-    }
+        snapshot.sort_keys
+    };
+    let primary = view.sort_keys[0];
+    view.sort_column = primary.column;
+    view.sort_ascending = primary.ascending;
 }
 
 pub(crate) fn persist_directory_settings_snapshot(
-    entries: &mut Vec<DirectorySettingsSnapshot>,
+    settings: &mut AppSettings,
     snapshot: DirectorySettingsSnapshot,
 ) -> bool {
-    let default_snapshot = default_directory_settings_snapshot(snapshot.directory.clone());
+    let default_snapshot =
+        default_directory_settings_snapshot(snapshot.directory.clone(), settings);
+    let entries = &mut settings.directory_settings;
+    let existing = entries
+        .iter()
+        .position(|entry| paths_equal_ignore_case(&entry.directory, &snapshot.directory));
 
     if snapshot == default_snapshot {
-        if let Some(pos) = entries
-            .iter()
-            .position(|entry| entry.directory == snapshot.directory)
-        {
-            entries.remove(pos);
-            return true;
-        }
-        return false;
+        return match existing {
+            Some(pos) => {
+                entries.remove(pos);
+                true
+            }
+            None => false,
+        };
     }
 
-    if let Some(pos) = entries
-        .iter()
-        .position(|entry| entry.directory == snapshot.directory)
-    {
-        if entries[pos] == snapshot {
-            return false;
+    match existing {
+        Some(pos) if entries[pos] == snapshot => false,
+        Some(pos) => {
+            entries[pos] = snapshot;
+            true
         }
-        entries[pos] = snapshot;
-        true
-    } else {
-        entries.push(snapshot);
-        true
+        None => {
+            entries.push(snapshot);
+            true
+        }
     }
+}
+
+/* Puts a finished re-listing of the same folder in place of the old one. Items
+that are gone leave the selection; positions are recomputed from the new order. */
+pub(crate) fn swap_in_relisted_files(view: &mut TabView, files: Vec<FileItem>) {
+    let present: std::collections::HashSet<&Path> =
+        files.iter().map(|f| f.path.as_path()).collect();
+    view.explorer_state
+        .selected_paths
+        .retain(|path| present.contains(path.as_path()));
+    if view.explorer_state.selected_paths.is_empty() {
+        view.explorer_state.selection_anchor = None;
+        view.explorer_state.selection_focus = None;
+    }
+    drop(present);
+    view.files = files;
+    view.item_viewer_filter_state.dirty = true;
 }
 
 impl Drop for MainWindow {
@@ -393,17 +416,22 @@ impl MainWindow {
             &sort_keys,
             &tag_counts,
         );
+        /* The visible indices point into `files`, so they follow the new order. */
+        self.active_tab_mut()
+            .view_mut(side)
+            .item_viewer_filter_state
+            .dirty = true;
 
         let snapshot = directory_settings_snapshot_for_view(self.active_tab().view(side));
         let _ = persist_directory_settings_snapshot(
-            &mut self.settings_window.current_settings.directory_settings,
+            &mut self.settings_window.current_settings,
             snapshot,
         );
 
         self.save_app_settings_to_disk();
     }
 
-    fn save_app_settings_to_disk(&self) {
+    pub(crate) fn save_app_settings_to_disk(&self) {
         let tabs_to_save = if self.settings_window.current_settings.remember_open_tabs {
             self.tabs
                 .iter()
@@ -489,7 +517,7 @@ impl MainWindow {
         }
     }
 
-    fn save_or_defer_column_settings_to_disk(&mut self, finished: bool) {
+    pub(crate) fn save_or_defer_column_settings_to_disk(&mut self, finished: bool) {
         if finished {
             self.column_settings_save_due = None;
             self.save_app_settings_to_disk();
@@ -528,9 +556,7 @@ impl MainWindow {
     // state, and on completion runs the operation's post-step and reloads.
     pub fn handle_file_op_progress(&mut self, ctx: &egui::Context) {
         enum Outcome {
-            Running {
-                started: bool,
-            },
+            Running,
             Done {
                 cancelled: bool,
                 error: Option<String>,
@@ -541,7 +567,7 @@ impl MainWindow {
             let mut finished = None;
             while let Ok(msg) = state.rx.try_recv() {
                 match msg {
-                    FileOpProgress::Started => state.started = true,
+                    FileOpProgress::Started => {}
                     FileOpProgress::Progress { total, done } => {
                         state.total = total;
                         state.done = done;
@@ -554,9 +580,7 @@ impl MainWindow {
             }
             match finished {
                 Some((cancelled, error)) => Outcome::Done { cancelled, error },
-                None => Outcome::Running {
-                    started: state.started,
-                },
+                None => Outcome::Running,
             }
         } else {
             return;
@@ -575,12 +599,8 @@ impl MainWindow {
                 self.run_file_op_completion(state.completion);
                 ctx.request_repaint();
             }
-            Outcome::Running { started } => {
-                // Keep the progress window animating while it's visible.
-                if started {
-                    request_animation_frame(ctx);
-                }
-            }
+            /* The shell draws progress; the worker's notify wakes the UI. */
+            Outcome::Running => {}
         }
     }
 
@@ -588,7 +608,12 @@ impl MainWindow {
     // Tag bookkeeping differs per operation; the view is always reloaded.
     fn run_file_op_completion(&mut self, completion: FileOpCompletion) {
         match completion {
-            FileOpCompletion::Delete { paths } => {
+            FileOpCompletion::Delete { paths, recycled } => {
+                if recycled {
+                    let gone = crate::core::undo::recycled_paths(&paths, &|p: &Path| p.exists());
+                    self.undo_history
+                        .record(crate::core::undo::UndoOp::Recycled(gone));
+                }
                 // Prune tags only for paths that are actually gone, so a partial
                 // delete or cancellation doesn't drop tags for surviving files.
                 let mut tags_changed = false;
@@ -601,17 +626,38 @@ impl MainWindow {
                     self.persist_tags();
                 }
             }
+            FileOpCompletion::Undo { op, redo } => {
+                let reversal = crate::core::undo::reversal_of(&op, |p| p.exists());
+                self.undo_history.finish(reversal, redo);
+            }
             FileOpCompletion::Paste {
                 sources,
                 target_dir,
                 before_entries,
                 is_cut,
             } => {
+                let record = if is_cut {
+                    crate::core::undo::UndoOp::Moved(crate::core::undo::moved_pairs(
+                        &sources,
+                        &target_dir,
+                        |p| p.exists(),
+                    ))
+                } else {
+                    crate::core::undo::UndoOp::Created(crate::core::undo::created_entries(
+                        &directory_child_paths(&target_dir),
+                        &before_entries,
+                    ))
+                };
+                self.undo_history.record(record);
                 if is_cut && self.move_tagged_paths_to_dir(&sources, &target_dir) {
                     self.persist_tags();
                 }
                 let pasted = selection_paths_after_paste(&target_dir, &before_entries, &sources);
-                if !pasted.is_empty() {
+                let into_current_folder = paths_equal_ignore_case(
+                    &self.active_tab().view(self.focused_split).nav.current,
+                    &target_dir,
+                );
+                if into_current_folder && !pasted.is_empty() {
                     let side = self.focused_split;
                     self.active_tab_mut()
                         .view_mut(side)
@@ -644,18 +690,20 @@ impl MainWindow {
     }
 
     pub(crate) fn load_view(&mut self, side: SplitSide) {
-        self.icon_cache_needs_invalidation = true;
         let (current_path, is_root) = {
             let view = self.active_tab().view(side);
             (view.nav.current.clone(), view.nav.is_root())
         };
 
         let current_settings = self.settings_window.current_settings.clone();
+        let in_place = !is_root
+            && current_path.to_string_lossy() != MY_RECYCLE_BIN_PATH
+            && !is_raw_physical_drive_path(&current_path)
+            && self.active_tab().view(side).loaded_path.as_deref() == Some(current_path.as_path());
 
         {
             let view = self.active_tab_mut().view_mut(side);
-            apply_directory_settings_to_view(view, &current_settings);
-            view.files.clear();
+            view.loaded_path = Some(current_path.clone());
             view.rx = None;
             view.directory_change_rx = None;
             view.directory_watcher = None;
@@ -665,16 +713,25 @@ impl MainWindow {
             view.pending_size_queue.clear();
             view.pending_size_set.clear();
             view.is_loading = false;
-            view.explorer_state.selected_paths.clear();
-            view.explorer_state.selection_anchor = None;
-            view.explorer_state.selection_focus = None;
-            view.item_viewer_filter_state.dirty = true;
-            view.item_viewer_filter_state.cached_indices.clear();
+            if in_place {
+                view.staged_files = Some(Vec::new());
+            } else {
+                view.staged_files = None;
+                apply_directory_settings_to_view(view, &current_settings);
+                view.files.clear();
+                view.explorer_state.selected_paths.clear();
+                view.explorer_state.selection_anchor = None;
+                view.explorer_state.selection_focus = None;
+                view.item_viewer_filter_state.dirty = true;
+                view.item_viewer_filter_state.cached_indices.clear();
+            }
         }
-        self.folder_sizes.clear();
-        self.file_size_text_cache.clear();
-        self.folder_size_text_cache.clear();
-        self.drive_size_text_cache.clear();
+        if !in_place {
+            self.folder_sizes.clear();
+            self.file_size_text_cache.clear();
+            self.folder_size_text_cache.clear();
+            self.drive_size_text_cache.clear();
+        }
 
         if is_raw_physical_drive_path(&current_path) {
             self.active_tab_mut()
@@ -934,20 +991,22 @@ impl MainWindow {
         }
 
         let base = self.current_nav().current.clone();
-        let mut name = "New Folder".to_string();
+        let mut name = "New folder".to_string();
         let mut counter = 1;
         let mut path = base.join(&name);
 
         // Find a valid, non-existent name
         while path.exists() {
             counter += 1;
-            name = format!("New Folder ({})", counter);
+            name = format!("New folder ({})", counter);
             path = base.join(&name);
         }
 
         // Validate the final name before creating
         if Self::is_submitted_filename_valid(&name) {
             if std::fs::create_dir(&path).is_ok() {
+                self.undo_history
+                    .record(crate::core::undo::UndoOp::Created(vec![path.clone()]));
                 let path_for_selection = path.clone();
                 self.load_path();
                 // Immediately start renaming the new folder
@@ -975,29 +1034,113 @@ impl MainWindow {
     }
 
     pub fn create_new_file(&mut self) {
+        /* Explorer's "Text Document": the registered .txt ShellNew entry. */
+        let entry = crate::core::shell_settings::shell_new_entries()
+            .into_iter()
+            .find(|e| e.extension == ".txt")
+            .unwrap_or(crate::core::shell_settings::ShellNewEntry {
+                extension: ".txt".into(),
+                type_name: "Text Document".into(),
+                template: crate::core::shell_settings::ShellNewTemplate::Empty,
+            });
+        self.create_shell_new_item(&entry);
+    }
+
+    pub fn create_shell_new_item(&mut self, entry: &crate::core::shell_settings::ShellNewEntry) {
         if self.current_nav().is_root() || self.current_nav().is_recycle_bin() {
             return;
         }
+        let dir = self.current_nav().current.clone();
+        let created = crate::core::shell_settings::create_shell_new(&dir, entry);
+        self.finish_new_item(created, &entry.type_name);
+    }
 
-        let base = self.current_nav().current.clone();
-        let mut name = "New File.txt".to_string();
-        let mut counter = 1;
-        let mut path = base.join(&name);
-
-        // Find a valid, non-existent name
-        while path.exists() {
-            counter += 1;
-            name = format!("New File ({}).txt", counter);
-            path = base.join(&name);
+    pub fn create_new_of_type(&mut self, type_name: &str) {
+        if self.current_nav().is_root() || self.current_nav().is_recycle_bin() {
+            return;
         }
+        let dir = self.current_nav().current.clone();
+        let created = crate::core::shell_settings::create_new_of_type(&dir, type_name);
+        self.finish_new_item(created, type_name);
+    }
 
-        // Validate the final name before creating
-        if Self::is_submitted_filename_valid(&name) {
-            // Create an empty file
-            if std::fs::write(&path, "").is_ok() {
-                let path_for_selection = path.clone();
+    /* Selects the new item and opens its rename box, as Explorer does. */
+    pub fn run_context_command(
+        &mut self,
+        command: crate::gui::windows::containers::explorer_chrome::ContextCommand,
+    ) {
+        use crate::core::utils::files::{empty_recycle_bin, invoke_shell_verb};
+        use crate::gui::windows::containers::explorer_chrome::ContextCommand;
+        let owner = self.hwnd.map(|h| h.0 as isize).unwrap_or(0);
+        let result = match &command {
+            ContextCommand::ExtractAll(zip) => invoke_shell_verb(zip, "extract", owner),
+            ContextCommand::SetBackground(image) => {
+                invoke_shell_verb(image, "setdesktopwallpaper", owner)
+            }
+            ContextCommand::RotateLeft(image) => invoke_shell_verb(image, "rotate270", owner),
+            ContextCommand::RotateRight(image) => invoke_shell_verb(image, "rotate90", owner),
+            ContextCommand::EmptyRecycleBin => empty_recycle_bin(owner),
+            ContextCommand::RestoreAll | ContextCommand::RestoreSelected => Ok(()),
+        };
+        if let Err(e) = result {
+            eprintln!("Command bar action failed: {e}");
+            return;
+        }
+        match command {
+            /* A rotated image needs its thumbnail read again. */
+            ContextCommand::RotateLeft(_) | ContextCommand::RotateRight(_) => {
+                self.icon_cache_needs_invalidation = true;
                 self.load_path();
-                // Immediately start renaming the new file
+            }
+            ContextCommand::EmptyRecycleBin => self.load_path(),
+            _ => {}
+        }
+    }
+
+    pub fn undo_last(&mut self) {
+        self.reverse_last(false);
+    }
+
+    pub fn redo_last(&mut self) {
+        self.reverse_last(true);
+    }
+
+    fn reverse_last(&mut self, redo: bool) {
+        if self.file_op.is_some() {
+            return;
+        }
+        let op = if redo {
+            self.undo_history.take_redo()
+        } else {
+            self.undo_history.take_undo()
+        };
+        let Some(op) = op else {
+            return;
+        };
+        let (tx, rx) = unbounded();
+        let owner_hwnd = self.hwnd.map(|h| h.0 as isize).unwrap_or(0);
+        let notify: Arc<dyn Fn() + Send + Sync> =
+            Arc::new(crate::gui::windows::windowsoverrides::request_animation_frame);
+        crate::core::undo::undo_async(op.clone(), owner_hwnd, tx, notify);
+        self.file_op = Some(FileOpState {
+            rx,
+            completion: FileOpCompletion::Undo { op, redo },
+            total: 0,
+            done: 0,
+            current_item: String::new(),
+        });
+    }
+
+    fn finish_new_item(&mut self, created: std::io::Result<Option<PathBuf>>, type_name: &str) {
+        match created {
+            Ok(Some(path)) => {
+                self.undo_history
+                    .record(crate::core::undo::UndoOp::Created(vec![path.clone()]));
+                self.load_path();
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 self.rename_state = Some(RenameState {
                     path: path.clone(),
                     new_name: name,
@@ -1008,16 +1151,11 @@ impl MainWindow {
                 self.active_tab_mut()
                     .view_mut(side)
                     .explorer_state
-                    .pending_selection_paths = Some(vec![path_for_selection]);
+                    .pending_selection_paths = Some(vec![path]);
             }
-        } else {
-            // Don't create the file, just start rename with invalid name so user can fix it
-            self.rename_state = Some(RenameState {
-                path: base.clone(), // Use parent directory as the path since we're not creating yet
-                new_name: name,
-                should_focus: true,
-                validation_error_show: true, // Show error immediately
-            });
+            /* A command template creates the file itself; the watcher shows it. */
+            Ok(None) => self.load_path(),
+            Err(err) => eprintln!("New {} failed: {}", type_name, err),
         }
     }
 
@@ -1169,6 +1307,11 @@ impl MainWindow {
                     if path != target {
                         match rename_item_via_shell(&path, trimmed) {
                             Ok(()) => {
+                                self.undo_history
+                                    .record(crate::core::undo::UndoOp::Renamed {
+                                        original: path.clone(),
+                                        current: target.clone(),
+                                    });
                                 // Queue the renamed file for auto-selection after refresh
                                 let side = self.focused_split;
                                 self.active_tab_mut()
@@ -1212,16 +1355,16 @@ impl MainWindow {
                     paths.clone(),
                     owner_hwnd,
                     tx,
-                    cancel.clone(),
+                    cancel,
                     notify,
                 );
 
                 self.file_op = Some(FileOpState {
                     rx,
-                    cancel,
-                    title_key: "delete_progress_title",
-                    completion: FileOpCompletion::Delete { paths },
-                    started: false,
+                    completion: FileOpCompletion::Delete {
+                        paths,
+                        recycled: allow_undo,
+                    },
                     total: 0,
                     done: 0,
                     current_item: String::new(),
@@ -1230,7 +1373,80 @@ impl MainWindow {
             ItemViewerContextAction::Properties(paths) => {
                 self.open_properties_multi(&paths);
             }
+            ItemViewerContextAction::SetPinned(paths, pinned) => {
+                for path in paths.iter().filter(|p| p.is_dir()) {
+                    if let Err(err) = crate::core::quick_access::set_pinned(path, pinned) {
+                        eprintln!("Quick access change failed for {}: {}", path.display(), err);
+                    }
+                }
+            }
         }
+    }
+
+    /* The drag image and its label while a drag started here is still inside the window. */
+    pub(crate) fn draw_internal_drag_image(
+        &self,
+        ctx: &egui::Context,
+        icon_cache: &crate::core::icons::IconCache,
+        drop_targets: &crate::gui::dragdrop::DropTargets,
+        sidebar_action: Option<&SidebarAction>,
+    ) {
+        use crate::gui::windows::containers::explorer_chrome::{
+            DragLabel, NavDropHover, draw_file_drag_image, shell_display_name,
+        };
+        let tab = self.active_tab();
+        let Some(sources) = std::iter::once(&tab.primary_view)
+            .chain(tab.split_view.as_ref())
+            .find(|view| view.drag_state.active && !view.drag_state.source_items.is_empty())
+            .map(|view| view.drag_state.source_items.clone())
+        else {
+            return;
+        };
+        let pointer = ctx.pointer_hover_pos();
+        let region_at = |region: &crate::gui::dragdrop::DropTargetRegion| {
+            pointer
+                .zip(region.rect)
+                .is_some_and(|(p, rect)| rect.contains(p))
+                .then(|| region.target.clone())
+                .flatten()
+        };
+        let nav_hover = sidebar_action.and_then(|a| a.drop_hover.clone());
+        let label = if matches!(nav_hover, Some(NavDropHover::Pin)) {
+            Some(DragLabel::Pin)
+        } else {
+            let target = match nav_hover {
+                Some(NavDropHover::Folder(path)) => Some(path),
+                _ => drop_targets
+                    .item_target
+                    .target
+                    .clone()
+                    .filter(|_| region_at(&drop_targets.item_target).is_some())
+                    .or_else(|| {
+                        drop_targets
+                            .item_background_targets
+                            .iter()
+                            .find_map(region_at)
+                    }),
+            };
+            target
+                .filter(|t| !crate::core::launch::is_virtual_path(t) && t.is_dir())
+                .and_then(|target| {
+                    let modifiers = ctx.input(|i| i.modifiers);
+                    let effect = crate::core::utils::files::drop_effect(
+                        &sources,
+                        &target,
+                        modifiers.ctrl,
+                        modifiers.shift,
+                    )?;
+                    let place = shell_display_name(&target);
+                    Some(match effect {
+                        crate::core::utils::files::DropEffect::Move => DragLabel::Move(place),
+                        crate::core::utils::files::DropEffect::Copy => DragLabel::Copy(place),
+                    })
+                })
+        };
+        let c = crate::gui::explorer_style::colors(self.theme == ThemeMode::Dark);
+        draw_file_drag_image(ctx, &c, icon_cache, &sources, label);
     }
 
     pub fn paste_clipboard_native(&mut self) {
@@ -1250,6 +1466,49 @@ impl MainWindow {
 
         let is_cut = is_clipboard_cut();
         let target_dir = self.current_nav().current.clone();
+        /* Cut and pasted back into the same folder: nothing to do, as in Explorer. */
+        let paths = if is_cut {
+            crate::core::utils::files::sources_outside(&paths, &target_dir)
+        } else {
+            paths
+        };
+        self.start_transfer(paths, target_dir, is_cut);
+    }
+
+    /* Drag and drop uses File Explorer's rule for move or copy, then runs through the
+    same shell operation as paste: Windows' progress and conflict dialogs, and Ctrl+Z. */
+    pub fn drop_items(&mut self, sources: &[PathBuf], target_dir: PathBuf) {
+        if crate::core::launch::is_virtual_path(&target_dir) || !target_dir.is_dir() {
+            return;
+        }
+        let (ctrl, shift) = crate::gui::windows::windowsoverrides::drop_modifier_keys();
+        let Some(effect) =
+            crate::core::utils::files::drop_effect(sources, &target_dir, ctrl, shift)
+        else {
+            return;
+        };
+        self.transfer_items(sources, target_dir, effect);
+    }
+
+    pub fn transfer_items(
+        &mut self,
+        sources: &[PathBuf],
+        target_dir: PathBuf,
+        effect: crate::core::utils::files::DropEffect,
+    ) {
+        let is_cut = effect == crate::core::utils::files::DropEffect::Move;
+        let paths = if is_cut {
+            crate::core::utils::files::sources_outside(sources, &target_dir)
+        } else {
+            sources.to_vec()
+        };
+        self.start_transfer(paths, target_dir, is_cut);
+    }
+
+    fn start_transfer(&mut self, paths: Vec<PathBuf>, target_dir: PathBuf, is_cut: bool) {
+        if self.file_op.is_some() || paths.is_empty() {
+            return;
+        }
         let before_entries = directory_child_paths(&target_dir);
 
         let (tx, rx) = unbounded();
@@ -1258,8 +1517,7 @@ impl MainWindow {
         let notify: Arc<dyn Fn() + Send + Sync> =
             Arc::new(crate::gui::windows::windowsoverrides::request_animation_frame);
 
-        // Collision handling stays with the shell: FOF_SILENT hides only the
-        // progress dialog, not the merge/rename confirmations.
+        // Progress and collision dialogs are the shell's own, as in Explorer.
         let kind = if is_cut {
             FileOpKind::Move {
                 dest: target_dir.clone(),
@@ -1269,25 +1527,16 @@ impl MainWindow {
                 dest: target_dir.clone(),
             }
         };
-        let title_key = if is_cut {
-            "move_progress_title"
-        } else {
-            "copy_progress_title"
-        };
-
-        file_op_async(kind, paths.clone(), owner_hwnd, tx, cancel.clone(), notify);
+        file_op_async(kind, paths.clone(), owner_hwnd, tx, cancel, notify);
 
         self.file_op = Some(FileOpState {
             rx,
-            cancel,
-            title_key,
             completion: FileOpCompletion::Paste {
                 sources: paths,
                 target_dir,
                 before_entries,
                 is_cut,
             },
-            started: false,
             total: 0,
             done: 0,
             current_item: String::new(),
@@ -1331,7 +1580,7 @@ impl MainWindow {
         }
     }
 
-    fn cleanup_resources(&mut self) {
+    pub(crate) fn cleanup_resources(&mut self) {
         println!("Cleaning up resources...");
 
         if self.column_settings_save_due.take().is_some()
@@ -1379,11 +1628,9 @@ impl MainWindow {
                         for view in
                             std::iter::once(&mut tab.primary_view).chain(tab.split_view.iter_mut())
                         {
-                            if !settings
-                                .directory_settings
-                                .iter()
-                                .any(|entry| entry.directory == view.nav.current)
-                            {
+                            if !settings.directory_settings.iter().any(|entry| {
+                                paths_equal_ignore_case(&entry.directory, &view.nav.current)
+                            }) {
                                 view.column_state = default_column_state(&settings);
                             }
                         }
@@ -1426,6 +1673,7 @@ impl MainWindow {
                         .directory_settings
                         .clear();
                     self.save_app_settings_to_disk();
+                    crate::gui::windows::containers::grouping::forget_all_group_choices();
 
                     let settings = self.settings_window.current_settings.clone();
                     for tab in &mut self.tabs {
@@ -1473,7 +1721,7 @@ impl MainWindow {
                         self.active_tab().view(self.focused_split),
                     );
                     let _ = persist_directory_settings_snapshot(
-                        &mut self.settings_window.current_settings.directory_settings,
+                        &mut self.settings_window.current_settings,
                         snapshot,
                     );
                     // Store current path in navigation history before going back
@@ -1493,7 +1741,7 @@ impl MainWindow {
                         self.active_tab().view(self.focused_split),
                     );
                     let _ = persist_directory_settings_snapshot(
-                        &mut self.settings_window.current_settings.directory_settings,
+                        &mut self.settings_window.current_settings,
                         snapshot,
                     );
                     self.current_nav_mut().go_forward();
@@ -1503,7 +1751,7 @@ impl MainWindow {
                         self.active_tab().view(self.focused_split),
                     );
                     let _ = persist_directory_settings_snapshot(
-                        &mut self.settings_window.current_settings.directory_settings,
+                        &mut self.settings_window.current_settings,
                         snapshot,
                     );
                     // Store current path in navigation history before going up
@@ -1542,7 +1790,7 @@ impl MainWindow {
                     self.active_tab().view(self.focused_split),
                 );
                 let _ = persist_directory_settings_snapshot(
-                    &mut self.settings_window.current_settings.directory_settings,
+                    &mut self.settings_window.current_settings,
                     snapshot,
                 );
                 // Store current path in navigation history before navigating
@@ -1565,6 +1813,8 @@ impl MainWindow {
                 .map(|t| t.refresh_current_directory)
                 .unwrap_or(false)
             {
+                /* Only an explicit refresh re-reads icons, as in Explorer. */
+                self.icon_cache_needs_invalidation = true;
                 self.load_path();
             }
             if let Some(target_dir) = tabbar_action
@@ -1634,8 +1884,27 @@ impl MainWindow {
             if let Some(id) = action.activate
                 && let Some(index) = tab_index_for_id(self.tabs.iter().map(|t| t.id), id)
             {
+                /* A drag that switched tabs by hovering keeps going in the new tab. */
+                let carried_drag = {
+                    let old = self.active_tab_mut();
+                    let views =
+                        std::iter::once(&mut old.primary_view).chain(old.split_view.as_mut());
+                    views.into_iter().find(|v| v.drag_state.active).map(|v| {
+                        v.drag_state.active = false;
+                        (
+                            std::mem::take(&mut v.drag_state.source_items),
+                            v.drag_state.start_pos.take(),
+                        )
+                    })
+                };
                 self.active_tab = index;
                 self.focused_split = SplitSide::Primary;
+                if let Some((source_items, start_pos)) = carried_drag {
+                    let drag = &mut self.active_tab_mut().primary_view.drag_state;
+                    drag.active = true;
+                    drag.source_items = source_items;
+                    drag.start_pos = start_pos;
+                }
                 let has_split = {
                     let tab = self.active_tab_mut();
                     tab.primary_view.item_viewer_filter_state.dirty = true;
@@ -1651,7 +1920,15 @@ impl MainWindow {
                 }
             }
             if action.open_new {
-                let cloned_nav = self.current_nav().clone();
+                /* Like Explorer, a new tab opens at the start folder, not a copy of this one. */
+                let start = self
+                    .settings_window
+                    .current_settings
+                    .start_path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(crate::core::fs::MY_PC_PATH));
+                let cloned_nav =
+                    Navigation::new(crate::core::shell_settings::resolve_start_path(&start));
                 let (sort_column, sort_ascending) = {
                     let view = self.active_tab().view(self.focused_split);
                     (view.sort_column, view.sort_ascending)
@@ -1678,13 +1955,13 @@ impl MainWindow {
                         if let Some(tab) = self.tabs.get(idx) {
                             let snapshot = directory_settings_snapshot_for_view(&tab.primary_view);
                             let _ = persist_directory_settings_snapshot(
-                                &mut self.settings_window.current_settings.directory_settings,
+                                &mut self.settings_window.current_settings,
                                 snapshot,
                             );
                             if let Some(split) = tab.split_view.as_ref() {
                                 let snapshot = directory_settings_snapshot_for_view(split);
                                 let _ = persist_directory_settings_snapshot(
-                                    &mut self.settings_window.current_settings.directory_settings,
+                                    &mut self.settings_window.current_settings,
                                     snapshot,
                                 );
                             }
@@ -1703,7 +1980,7 @@ impl MainWindow {
                 } else {
                     let snapshot = directory_settings_snapshot_for_view(&self.tabs[0].primary_view);
                     let _ = persist_directory_settings_snapshot(
-                        &mut self.settings_window.current_settings.directory_settings,
+                        &mut self.settings_window.current_settings,
                         snapshot,
                     );
                     let (
@@ -1733,7 +2010,9 @@ impl MainWindow {
                         _directory_settings,
                         _hotkey_values,
                     ) = load_app_settings();
-                    self.tabs[0].primary_view.nav = Navigation::new(start_path);
+                    self.tabs[0].primary_view.nav = Navigation::new(
+                        crate::core::shell_settings::resolve_start_path(&start_path),
+                    );
                     self.tabs[0].split_view = None;
                     self.active_tab = 0;
                     self.focused_split = SplitSide::Primary;
@@ -1858,22 +2137,9 @@ impl MainWindow {
     }
 
     fn move_selected_paths_to_dir(&mut self, sources: &[PathBuf], target_dir: PathBuf) {
-        if sources.is_empty() {
-            return;
-        }
-
-        if let Err(err) = move_items_via_shell(sources, &target_dir) {
-            eprintln!("Move failed: {err}");
-        }
-
-        {
-            let side = self.focused_split;
-            let explorer_state = &mut self.active_tab_mut().view_mut(side).explorer_state;
-            explorer_state.selected_paths.clear();
-            explorer_state.selection_anchor = None;
-            explorer_state.selection_focus = None;
-        }
-        self.load_path();
+        let sources = sources.to_vec();
+        clear_drag_states(self);
+        self.drop_items(&sources, target_dir);
     }
 
     pub fn handle_sidebar_action(
@@ -1930,6 +2196,27 @@ impl MainWindow {
             }
             if let Some(path) = action.select_favorite {
                 self.sidebar_state.item_clicked = Some(path);
+            }
+            if let Some(context) = action.context {
+                self.handle_context_action(context);
+            }
+            if let Some(path) = action.open_new_window {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe)
+                        .arg("--new-window")
+                        .arg(&path)
+                        .spawn();
+                }
+            }
+            if let Some(path) = action.show_more_options
+                && let Some(hwnd) = self.hwnd
+                && let Ok(menu) =
+                    crate::gui::windows::shell_context_menu::ShellContextMenu::for_paths(
+                        &[path],
+                        hwnd,
+                    )
+            {
+                let _ = menu.show_native(hwnd);
             }
             if let Some(path) = action.remove_favorite {
                 self.remove_favorite(&path);
@@ -2345,18 +2632,29 @@ impl MainWindow {
                 }
             }
 
-            let sort_keys = self.active_tab().view(side).sort_keys.clone();
-            let tag_counts = self.tag_counts_for_sort_keys(&sort_keys);
             let view = self.active_tab_mut().view_mut(side);
-            view.files.extend(batch);
-            sort_files_by_keys(&mut view.files, &sort_keys, &tag_counts);
-            any_change = true;
+            if let Some(staged) = view.staged_files.as_mut() {
+                staged.extend(batch);
+            } else {
+                let sort_keys = view.sort_keys.clone();
+                let tag_counts = self.tag_counts_for_sort_keys(&sort_keys);
+                let view = self.active_tab_mut().view_mut(side);
+                view.files.extend(batch);
+                sort_files_by_keys(&mut view.files, &sort_keys, &tag_counts);
+                any_change = true;
+            }
         }
 
         if disconnected {
+            let sort_keys = self.active_tab().view(side).sort_keys.clone();
+            let tag_counts = self.tag_counts_for_sort_keys(&sort_keys);
             let view = self.active_tab_mut().view_mut(side);
             view.rx = None;
             view.is_loading = false;
+            if let Some(mut staged) = view.staged_files.take() {
+                sort_files_by_keys(&mut staged, &sort_keys, &tag_counts);
+                swap_in_relisted_files(view, staged);
+            }
             any_change = true;
         }
 
@@ -2409,45 +2707,6 @@ fn rename_item_via_shell(source: &Path, new_name: &str) -> windows::core::Result
         file_op.PerformOperations().ok();
     }
     Ok(())
-}
-
-// Moves `sources` into `target_dir`. A source that vanished after the drag started
-// is skipped; a target that cannot be resolved fails the whole call.
-fn move_items_via_shell(
-    sources: &[PathBuf],
-    target_dir: &Path,
-) -> windows::core::Result<Vec<PathBuf>> {
-    unsafe {
-        let file_op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-
-        file_op.SetOperationFlags(FOF_SIMPLEPROGRESS | FOF_ALLOWUNDO | FOFX_SHOWELEVATIONPROMPT)?;
-
-        let target_item: IShellItem = SHCreateItemFromParsingName(
-            &HSTRING::from(target_dir.to_string_lossy().to_string()),
-            None,
-        )?;
-
-        let mut moved_sources = Vec::new();
-        for source in sources {
-            let source_item: IShellItem = match SHCreateItemFromParsingName(
-                &HSTRING::from(source.to_string_lossy().to_string()),
-                None,
-            ) {
-                Ok(item) => item,
-                Err(_) => continue,
-            };
-
-            file_op.MoveItem(&source_item, &target_item, None, None)?;
-            moved_sources.push(source.clone());
-        }
-
-        if moved_sources.is_empty() {
-            return Ok(moved_sources);
-        }
-
-        file_op.PerformOperations()?;
-        Ok(moved_sources)
-    }
 }
 
 #[cfg(test)]
@@ -2569,6 +2828,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                 | ItemViewerAction::StartEdit(_)
                 | ItemViewerAction::FilesDropped(_)
                 | ItemViewerAction::MoveItems { .. }
+                | ItemViewerAction::TransferItems { .. }
                 | ItemViewerAction::Context(ItemViewerContextAction::Copy(_))
                 | ItemViewerAction::Context(ItemViewerContextAction::CopyPath(_))
                 | ItemViewerAction::Context(ItemViewerContextAction::Paste)
@@ -2619,7 +2879,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                         &order,
                     );
                     let _ = persist_directory_settings_snapshot(
-                        &mut explorer.settings_window.current_settings.directory_settings,
+                        &mut explorer.settings_window.current_settings,
                         snapshot.expect("changed column visibility must have a snapshot"),
                     );
                     explorer.save_app_settings_to_disk();
@@ -2645,10 +2905,43 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
             }
             ItemViewerAction::CreateFolder => explorer.create_new_folder(),
             ItemViewerAction::CreateFile => explorer.create_new_file(),
+            ItemViewerAction::CreateShellNew(entry) => explorer.create_shell_new_item(&entry),
+            ItemViewerAction::CreateNewOfType(name) => explorer.create_new_of_type(&name),
+            ItemViewerAction::CreateShortcut => {
+                let dir = explorer.current_nav().current.clone();
+                if let Err(err) = crate::core::shell_settings::start_shortcut_wizard(&dir) {
+                    eprintln!("New shortcut failed: {}", err);
+                }
+            }
             ItemViewerAction::RefreshCurrentDirectory => explorer.load_path(),
             ItemViewerAction::OpenTerminal => {
                 let current_dir = explorer.current_nav().current.clone();
                 open_default_terminal(&current_dir);
+            }
+            ItemViewerAction::SetDisplayMode(mode) => {
+                explorer.active_tab_mut().view_mut(side).display_mode = mode;
+            }
+            ItemViewerAction::SetIconSize(size) => {
+                let view = explorer.active_tab_mut().view_mut(side);
+                view.display_mode =
+                    crate::gui::windows::containers::structs::ItemViewerDisplayMode::Gallery;
+                view.gallery_state.set_thumbnail_size(size);
+            }
+            ItemViewerAction::SetGroupBy(by) => {
+                let view = explorer.active_tab_mut().view_mut(side);
+                crate::gui::windows::containers::grouping::set_group_by_for(&view.nav.current, by);
+                view.item_viewer_filter_state.dirty = true;
+            }
+            ItemViewerAction::ShowShellMenu(path) => {
+                if let Some(hwnd) = explorer.hwnd
+                    && let Ok(menu) =
+                        crate::gui::windows::shell_context_menu::ShellContextMenu::for_paths(
+                            &[path],
+                            hwnd,
+                        )
+                {
+                    let _ = menu.show_native(hwnd);
+                }
             }
             ItemViewerAction::MoveColumnLeft(column) => {
                 let moved = {
@@ -2672,7 +2965,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                     let snapshot =
                         directory_settings_snapshot_for_view(explorer.active_tab().view(side));
                     let _ = persist_directory_settings_snapshot(
-                        &mut explorer.settings_window.current_settings.directory_settings,
+                        &mut explorer.settings_window.current_settings,
                         snapshot,
                     );
                     explorer.save_app_settings_to_disk();
@@ -2700,7 +2993,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                     let snapshot =
                         directory_settings_snapshot_for_view(explorer.active_tab().view(side));
                     let _ = persist_directory_settings_snapshot(
-                        &mut explorer.settings_window.current_settings.directory_settings,
+                        &mut explorer.settings_window.current_settings,
                         snapshot,
                     );
                     explorer.save_app_settings_to_disk();
@@ -2732,7 +3025,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                     let snapshot =
                         directory_settings_snapshot_for_view(explorer.active_tab().view(side));
                     let _ = persist_directory_settings_snapshot(
-                        &mut explorer.settings_window.current_settings.directory_settings,
+                        &mut explorer.settings_window.current_settings,
                         snapshot,
                     );
                     explorer.save_app_settings_to_disk();
@@ -2764,7 +3057,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                     let snapshot =
                         directory_settings_snapshot_for_view(explorer.active_tab().view(side));
                     let _ = persist_directory_settings_snapshot(
-                        &mut explorer.settings_window.current_settings.directory_settings,
+                        &mut explorer.settings_window.current_settings,
                         snapshot,
                     );
                     explorer.save_app_settings_to_disk();
@@ -2810,6 +3103,24 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                 let view = explorer.active_tab_mut().view_mut(side);
                 view.explorer_state.selected_paths.clear();
                 view.explorer_state.selected_paths.extend(selected);
+            }
+            ItemViewerAction::Undo => explorer.undo_last(),
+            ItemViewerAction::Redo => explorer.redo_last(),
+            ItemViewerAction::InvertSelection => {
+                let side = explorer.focused_split;
+                let view = explorer.active_tab_mut().view_mut(side);
+                let visible: Vec<PathBuf> = view
+                    .item_viewer_filter_state
+                    .cached_indices
+                    .iter()
+                    .map(|&idx| view.files[idx].path.clone())
+                    .collect();
+                let selected = &mut view.explorer_state.selected_paths;
+                for path in visible {
+                    if !selected.remove(&path) {
+                        selected.insert(path);
+                    }
+                }
             }
             ItemViewerAction::DeselectAll => {
                 let side = explorer.focused_split;
@@ -2986,13 +3297,15 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                 let valid_files: Vec<PathBuf> =
                     dropped_files.into_iter().filter(|p| p.exists()).collect();
 
+                let current_path = explorer.current_nav().current.clone();
+                /* Dropping items onto the folder they already live in cancels the drop. */
+                let valid_files =
+                    crate::core::utils::files::sources_outside(&valid_files, &current_path);
                 if valid_files.is_empty() {
                     return;
                 }
 
                 explorer.dropped_files = valid_files.clone();
-
-                let current_path = explorer.current_nav().current.clone();
 
                 if let Err(e) = show_copy_move_dialog(valid_files, &current_path) {
                     eprintln!("Failed to show copy/move dialog: {}", e);
@@ -3005,55 +3318,22 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                 sources,
                 target_dir,
             } => {
-                // The source rows can disappear immediately after a successful move. Clear every
-                // view's drag state before touching the file system so a stale release cannot
-                // enqueue the same paths a second time.
-                {
-                    let tab = explorer.active_tab_mut();
-                    tab.primary_view.drag_state.active = false;
-                    tab.primary_view.drag_state.start_pos = None;
-                    tab.primary_view.drag_state.source_items.clear();
-                    if let Some(split) = tab.split_view.as_mut() {
-                        split.drag_state.active = false;
-                        split.drag_state.start_pos = None;
-                        split.drag_state.source_items.clear();
-                    }
-                }
-
-                let move_result = move_items_via_shell(&sources, &target_dir);
-
-                match move_result {
-                    Ok(moved_sources) if moved_sources.is_empty() => {
-                        eprintln!("Skipping move: all dragged sources have already disappeared");
-                    }
-                    Ok(moved_sources) => {
-                        if explorer.move_tagged_paths_to_dir(&moved_sources, &target_dir) {
-                            explorer.persist_tags();
-                        }
-                    }
-                    Err(error) => eprintln!("Failed to move dragged items: {error}"),
-                }
-
-                {
-                    let side = explorer.focused_split;
-                    let view = explorer.active_tab_mut().view_mut(side);
-                    view.explorer_state.selected_paths.clear();
-                    view.explorer_state.selection_anchor = None;
-                    view.explorer_state.selection_focus = None;
-                }
-                // A drag between split panes is handled with focus temporarily
-                // pinned to the primary view. Refresh every visible pane so a
-                // file moved into the secondary pane appears immediately too.
-                explorer.load_view(SplitSide::Primary);
-                if explorer.active_tab().split_view.is_some() {
-                    explorer.load_view(SplitSide::Secondary);
-                }
+                clear_drag_states(explorer);
+                explorer.drop_items(&sources, target_dir);
+            }
+            ItemViewerAction::TransferItems {
+                sources,
+                target_dir,
+                effect,
+            } => {
+                clear_drag_states(explorer);
+                explorer.transfer_items(&sources, target_dir, effect);
             }
             ItemViewerAction::ColumnSizesChanged { finished } => {
                 let snapshot =
                     directory_settings_snapshot_for_view(explorer.active_tab().view(side));
                 let _ = persist_directory_settings_snapshot(
-                    &mut explorer.settings_window.current_settings.directory_settings,
+                    &mut explorer.settings_window.current_settings,
                     snapshot,
                 );
 
@@ -3061,6 +3341,23 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
             }
         }
     }
+}
+
+/* The dragged rows can disappear as soon as the drop runs, so every view's drag state
+is cleared first: a stale release must not queue the same paths twice. */
+fn clear_drag_states(explorer: &mut MainWindow) {
+    let tab = explorer.active_tab_mut();
+    for view in std::iter::once(&mut tab.primary_view).chain(tab.split_view.as_mut()) {
+        view.drag_state.active = false;
+        view.drag_state.start_pos = None;
+        view.drag_state.source_items.clear();
+    }
+}
+
+fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .trim_end_matches('\\')
+        .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'))
 }
 
 fn open_path_in_explorer(explorer: &mut MainWindow, path: PathBuf) {
@@ -3075,7 +3372,7 @@ fn open_path_in_explorer(explorer: &mut MainWindow, path: PathBuf) {
     let snapshot =
         directory_settings_snapshot_for_view(explorer.active_tab().view(explorer.focused_split));
     let _ = persist_directory_settings_snapshot(
-        &mut explorer.settings_window.current_settings.directory_settings,
+        &mut explorer.settings_window.current_settings,
         snapshot,
     );
 
@@ -3140,95 +3437,6 @@ fn prepare_file_location_navigation(
         .pending_selection_paths = Some(targets);
     explorer.current_nav_mut().go_to(folder);
     explorer.mark_tab_infos_dirty();
-}
-
-// Modal progress window for an in-flight background file operation (delete /
-// move / copy). Mirrors the tag popups: a dimming backdrop plus a centered,
-// non-collapsible window. The title comes from `state.title_key`.
-pub fn draw_file_op_window(
-    ctx: &egui::Context,
-    i18n: &I18n,
-    palette: &ThemePalette,
-    state: &FileOpState,
-) {
-    egui::Area::new(egui::Id::new("file_op_modal_bg"))
-        .order(egui::Order::Middle)
-        // Keep the progress backdrop visual only. The operation runs on a
-        // worker thread, so users can continue browsing while it is active;
-        // the centered progress window remains the only interactive part.
-        .interactable(false)
-        .show(ctx, |ui| {
-            let rect = ctx.content_rect();
-            ui.painter()
-                .rect_filled(rect, 0.0, palette.modal_background_effect_color);
-        });
-
-    egui::Window::new(i18n.tr(state.title_key))
-        .collapsible(false)
-        .resizable(false)
-        .default_width(420.0)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .frame(
-            egui::Frame::popup(&ctx.style_of(ctx.theme()))
-                .corner_radius(egui::CornerRadius::same(palette.large_radius)),
-        )
-        .show(ctx, |ui| {
-            let mut style = (**ui.style()).clone();
-            style.text_styles = [
-                (egui::TextStyle::Heading, egui::FontId::proportional(14.0)),
-                (
-                    egui::TextStyle::Body,
-                    egui::FontId::proportional(palette.text_size),
-                ),
-                (
-                    egui::TextStyle::Button,
-                    egui::FontId::proportional(palette.text_size),
-                ),
-                (
-                    egui::TextStyle::Small,
-                    egui::FontId::proportional(palette.text_size),
-                ),
-            ]
-            .into();
-            ui.set_style(style);
-            ui.set_width(380.0);
-
-            if state.total > 0 {
-                let displayed_done = state.done.min(state.total.saturating_sub(1));
-                let fraction = (displayed_done as f32 / state.total as f32).clamp(0.0, 1.0);
-                let progress = egui::ProgressBar::new(fraction)
-                    .desired_height(20.0)
-                    .text(format!("{} / {}", displayed_done, state.total));
-                let bar_width = (ui.available_width() - ui.spacing().item_spacing.x * 2.0).max(0.0);
-                ui.horizontal_centered(|ui| {
-                    ui.add_sized([bar_width, 20.0], progress);
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    let size = ui.spacing().interact_size.y;
-                    loading_spinner(ui, size);
-                    ui.label(i18n.tr("delete_progress_working"));
-                });
-            }
-
-            if !state.current_item.is_empty() {
-                ui.add_space(6.0);
-                let name = Path::new(&state.current_item)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| state.current_item.clone());
-                ui.label(
-                    egui::RichText::new(name)
-                        .size(palette.text_size)
-                        .color(palette.text_normal.linear_multiply(0.85)),
-                );
-            }
-
-            ui.add_space(12.0);
-            if ui.button(i18n.tr("cancel")).clicked() {
-                state.cancel.store(true, Ordering::Relaxed);
-            }
-        });
 }
 
 // True (and clears `pending`) when a deferred theme save should be written
@@ -3399,19 +3607,5 @@ mod performance_tests {
         init_com();
         let source = missing_path("rename.txt");
         assert!(rename_item_via_shell(&source, "renamed.txt").is_err());
-    }
-
-    #[test]
-    fn move_skips_vanished_source_without_error() {
-        init_com();
-        let sources = [missing_path("move.txt")];
-        assert!(move_items_via_shell(&sources, &std::env::temp_dir()).is_ok());
-    }
-
-    #[test]
-    fn move_to_missing_target_returns_error_instead_of_panicking() {
-        init_com();
-        let sources = [missing_path("source.txt")];
-        assert!(move_items_via_shell(&sources, &missing_path("target")).is_err());
     }
 }

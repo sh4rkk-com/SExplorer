@@ -10,11 +10,11 @@ fn main() {
 
         res.set_icon("src/icon.ico");
 
-        res.set("FileDescription", "EdenExplorer");
-        res.set("ProductName", "EdenExplorer");
+        res.set("FileDescription", "SExplorer");
+        res.set("ProductName", "SExplorer");
         res.set("FileVersion", env!("CARGO_PKG_VERSION"));
         res.set("ProductVersion", env!("CARGO_PKG_VERSION"));
-        res.set("OriginalFilename", "EdenExplorer.exe");
+        res.set("OriginalFilename", "SExplorer.exe");
 
         res.set_manifest(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

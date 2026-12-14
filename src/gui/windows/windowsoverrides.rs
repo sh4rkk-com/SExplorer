@@ -35,8 +35,8 @@ const RESIZE_BORDER_FALLBACK: i32 = 8;
 // Title-bar caption button metrics in logical pixels (100% scale). Shared by
 // the drawing code, the layouts that reserve room for the buttons, and the
 // `WM_NCHITTEST` handling so they can never drift apart.
-pub const CAPTION_BUTTON_WIDTH: f32 = 45.0;
-pub const CAPTION_BUTTON_HEIGHT: f32 = 26.0;
+pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
+pub const CAPTION_BUTTON_HEIGHT: f32 = 30.0;
 pub const CAPTION_BUTTON_COUNT: f32 = 3.0;
 pub const CAPTION_CONTROLS_WIDTH: f32 = CAPTION_BUTTON_WIDTH * CAPTION_BUTTON_COUNT;
 pub const TITLE_BAR_HEIGHT: f32 = 32.0;
@@ -157,10 +157,59 @@ lazy_static::lazy_static! {
 
 static CLIPBOARD_DIRTY: AtomicBool = AtomicBool::new(true);
 
+/* The resident instance hides its window on close instead of exiting (see
+`launch::acquire_or_forward`). Closing it for real is reserved for a quit
+request. A `--background` start keeps the window hidden until the first
+request to open one arrives: eframe shows every new window after its first
+frame, so that window is cloaked (drawn by nobody) and then hidden. */
+static RESIDENT: AtomicBool = AtomicBool::new(false);
+static QUITTING: AtomicBool = AtomicBool::new(false);
+static PARK_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STARTS_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_resident(resident: bool, start_hidden: bool) {
+    RESIDENT.store(resident, Ordering::Release);
+    STARTS_HIDDEN.store(resident && start_hidden, Ordering::Release);
+}
+
+pub fn starts_hidden() -> bool {
+    STARTS_HIDDEN.load(Ordering::Acquire)
+}
+
+pub fn set_window_cloaked(hwnd: HWND, cloaked: bool) {
+    const DWMWA_CLOAK: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(13);
+    let value = windows::core::BOOL::from(cloaked);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &value as *const _ as _,
+            std::mem::size_of::<windows::core::BOOL>() as u32,
+        );
+    }
+}
+
+pub fn allow_close() {
+    QUITTING.store(true, Ordering::Release);
+}
+
+pub fn take_park_request() -> bool {
+    PARK_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
 pub fn set_egui_ctx(ctx: &Context) {
     if let Ok(mut guard) = EGUI_CTX.write() {
         *guard = Some(ctx.clone());
     }
+}
+
+/* Ctrl and Shift as they are held right now; a drop reads them at release, as Explorer does. */
+pub fn drop_modifier_keys() -> (bool, bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+    let held = |key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
+        GetKeyState(key.0 as i32) < 0
+    };
+    (held(VK_CONTROL), held(VK_SHIFT))
 }
 
 pub fn request_repaint() {
@@ -317,7 +366,141 @@ pub fn apply_window_theme(hwnd: HWND, palette: &ThemePalette) {
     apply_window_colors(hwnd, palette);
 }
 
+/* The cursor in client coordinates (physical pixels). During an OLE drag from
+another app the window gets no mouse messages, so egui has no pointer position. */
+pub fn cursor_client_pos(hwnd: HWND) -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt).ok()?;
+        windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt)
+            .as_bool()
+            .then_some((pt.x, pt.y))
+    }
+}
+
+/* File Explorer draws its tab strip on the tabbed-window Mica backdrop: tinted
+by the wallpaper while the window is active, solid while inactive. DWM only
+shows it through pixels the swapchain leaves transparent, so the caller enables
+this only when the surface carries alpha. Returns whether DWM accepted it. */
+pub fn apply_system_backdrop(hwnd: HWND, dark: bool) -> bool {
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(20);
+    const DWMWA_SYSTEMBACKDROP_TYPE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(38);
+    const DWMSBT_TABBEDWINDOW: u32 = 4;
+    unsafe {
+        let dark_mode: u32 = dark as u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_mode as *const _ as _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        /* A caption color would paint over the backdrop; hand it back to DWM. */
+        const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+        let default_color = DWMWA_COLOR_DEFAULT;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(35),
+            &default_color as *const _ as _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let backdrop = DWMSBT_TABBEDWINDOW;
+        let applied = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const _ as _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok();
+        if applied {
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        }
+        applied
+    }
+}
+
+/* SExplorer stands in for File Explorer: its window and taskbar button carry
+the system explorer.exe icon, loaded from Windows at runtime. */
+fn apply_explorer_icon(hwnd: HWND) {
+    use windows::Win32::UI::Shell::ExtractIconExW;
+    use windows::Win32::UI::WindowsAndMessaging::{HICON, ICON_BIG, ICON_SMALL, WM_SETICON};
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let path: Vec<u16> = format!("{windir}\\explorer.exe")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut large = HICON::default();
+    let mut small = HICON::default();
+    let count = unsafe {
+        ExtractIconExW(
+            windows::core::PCWSTR(path.as_ptr()),
+            0,
+            Some(&mut large),
+            Some(&mut small),
+            1,
+        )
+    };
+    set_taskbar_identity(hwnd, &format!("{windir}\\explorer.exe,0"));
+    if count == 0 {
+        return;
+    }
+    unsafe {
+        if !large.is_invalid() {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(large.0 as isize)),
+            );
+        }
+        if !small.is_invalid() {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small.0 as isize)),
+            );
+        }
+    }
+}
+
+/* The Windows 11 taskbar draws an app's icon from its identity, not from the
+window, so the window gets its own AppUserModelID with a relaunch icon. */
+fn set_taskbar_identity(hwnd: HWND, icon_resource: &str) {
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
+        PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
+    };
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::UI::Shell::PropertiesSystem::{
+        IPropertyStore, SHGetPropertyStoreForWindow,
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(store) = (unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) }) else {
+        return;
+    };
+    let set = |key, value: &str| unsafe {
+        let _ = store.SetValue(key, &PROPVARIANT::from(value));
+    };
+    set(&PKEY_AppUserModel_ID, "SExplorer.FileExplorer");
+    set(
+        &PKEY_AppUserModel_RelaunchCommand,
+        &format!("\"{}\"", exe.display()),
+    );
+    set(&PKEY_AppUserModel_RelaunchDisplayNameResource, "SExplorer");
+    set(&PKEY_AppUserModel_RelaunchIconResource, icon_resource);
+    let _ = unsafe { store.Commit() };
+}
+
 pub fn apply_window_override(hwnd: HWND, palette: &ThemePalette) {
+    apply_explorer_icon(hwnd);
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_STYLE);
 
@@ -397,6 +580,13 @@ unsafe extern "system" fn custom_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_CLOSE if RESIDENT.load(Ordering::Acquire) && !QUITTING.load(Ordering::Acquire) => {
+            save_manual_window_size(hwnd);
+            PARK_REQUESTED.store(true, Ordering::Release);
+            request_repaint();
+            LRESULT(0)
+        }
+
         WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => unsafe {
             if let Some(result) = forward_active_shell_menu_message(msg, wparam, lparam) {
                 result
@@ -550,6 +740,27 @@ unsafe extern "system" fn custom_wndproc(
         // the resize band available to Windows without taking pixels away
         // from edge controls such as the vertical scrollbar. Maximized
         // windows need the same inset to avoid clipping their outer edge.
+        /* Under Mica the GDI surface must stay black: in a frame-extended window
+        black reads as "show the backdrop" behind the transparent swapchain. */
+        WM_ERASEBKGND if crate::gui::explorer_style::mica_active() => {
+            unsafe {
+                let mut rect = RECT::default();
+                if GetClientRect(hwnd, &mut rect).is_ok() {
+                    let hdc =
+                        windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut core::ffi::c_void);
+                    let brush = windows::Win32::Graphics::Gdi::GetStockObject(
+                        windows::Win32::Graphics::Gdi::BLACK_BRUSH,
+                    );
+                    windows::Win32::Graphics::Gdi::FillRect(
+                        hdc,
+                        &rect,
+                        windows::Win32::Graphics::Gdi::HBRUSH(brush.0),
+                    );
+                }
+            }
+            LRESULT(1)
+        }
+
         WM_NCCALCSIZE if wparam.0 != 0 => {
             unsafe {
                 let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
@@ -908,12 +1119,13 @@ mod tests {
     #[test]
     fn caption_rect_matches_drawn_buttons() {
         let r = caption();
-        assert_eq!(r.right - r.left, 135);
-        assert_eq!(r.bottom - r.top, 26);
+        // SExplorer: Windows 11 caption buttons are 46 x 30 (three of them).
+        assert_eq!(r.right - r.left, 138);
+        assert_eq!(r.bottom - r.top, 30);
         assert_eq!(r.right, CLIENT.right);
         let r2 = caption_buttons_rect(CLIENT, 1.5);
-        assert_eq!(r2.right - r2.left, 203);
-        assert_eq!(r2.bottom - r2.top, 39);
+        assert_eq!(r2.right - r2.left, 207);
+        assert_eq!(r2.bottom - r2.top, 45);
     }
 
     #[test]
@@ -921,7 +1133,7 @@ mod tests {
         // Top 8 px of Close/Max/Min must not start a resize.
         assert_eq!(hit(1050, 100, false), HTCLIENT);
         assert_eq!(hit(1050, 103, false), HTCLIENT);
-        assert_eq!(hit(CLIENT.right - 135, 100, false), HTCLIENT);
+        assert_eq!(hit(CLIENT.right - 138, 100, false), HTCLIENT);
     }
 
     #[test]
@@ -929,7 +1141,7 @@ mod tests {
         assert_eq!(hit(500, 100, false), HTTOP);
         assert_eq!(hit(500, 107, false), HTTOP);
         assert_eq!(hit(500, 108, false), HTCLIENT);
-        assert_eq!(hit(CLIENT.right - 136, 100, false), HTTOP);
+        assert_eq!(hit(CLIENT.right - 139, 100, false), HTTOP);
     }
 
     #[test]

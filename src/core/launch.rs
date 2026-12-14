@@ -1,4 +1,4 @@
-use crate::core::fs::{MY_PC_PATH, MY_RECYCLE_BIN_PATH};
+use crate::core::fs::{MY_HOME_PATH, MY_PC_PATH, MY_RECYCLE_BIN_PATH};
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
 use rust_embed::RustEmbed;
 use std::borrow::Cow;
@@ -19,7 +19,8 @@ use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SW_RESTORE, SendMessageW, SetForegroundWindow, ShowWindow, WM_COPYDATA,
+    FindWindowW, IsIconic, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow,
+    WM_COPYDATA,
 };
 use windows::core::PCWSTR;
 
@@ -27,10 +28,19 @@ use windows::core::PCWSTR;
 #[folder = "locales/"]
 struct LaunchLocalizations;
 
-const INSTANCE_MUTEX: &str = "Local\\EdenExplorer.SingleInstance.v1";
-const WINDOW_TITLE: &str = "EdenExplorer";
+const INSTANCE_MUTEX: &str = "Local\\SExplorer.SingleInstance.v1";
+const WINDOW_TITLE: &str = "SExplorer";
 const COPYDATA_ID: usize = 0x4544_454e;
-static FORWARDED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+const COPYDATA_QUIT_ID: usize = 0x4544_454f;
+static FORWARDED: Mutex<Vec<InstanceRequest>> = Mutex::new(Vec::new());
+
+/* What a later launch asks the running SExplorer to do. An empty Open is a
+plain launch (Win+E, the taskbar): show the window at the start folder. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstanceRequest {
+    Open(Vec<PathBuf>),
+    Quit,
+}
 const LANGUAGE_MAP: &[(u16, &str)] = &[
     // English
     (0x0409, "en-US"),
@@ -64,6 +74,8 @@ pub struct InstanceGuard {
 pub struct LaunchOptions {
     pub paths: Vec<PathBuf>,
     pub new_window: bool,
+    pub background: bool,
+    pub quit: bool,
 }
 
 #[derive(Debug)]
@@ -193,6 +205,10 @@ where
             after_double_dash = true;
         } else if !after_double_dash && arg == "--new-window" {
             options.new_window = true;
+        } else if !after_double_dash && arg == "--background" {
+            options.background = true;
+        } else if !after_double_dash && arg == "--quit" {
+            options.quit = true;
         } else if !after_double_dash && arg.starts_with('-') {
             return Err(LaunchError::UnknownOption(arg));
         } else if !arg.is_empty() {
@@ -217,13 +233,24 @@ pub fn existing_directories(options: &LaunchOptions) -> Result<Vec<PathBuf>, Lau
     Ok(paths)
 }
 
-pub fn acquire_or_forward(paths: &[PathBuf]) -> Result<Option<InstanceGuard>, LaunchError> {
+/* The first SExplorer owns the instance and stays in memory when its window
+is closed; every later launch hands its folders to it and exits, so opening a
+window costs no process, graphics or font start-up. A `--background` launch
+(at sign-in) that finds one running has nothing to do. */
+pub fn acquire_or_forward(
+    paths: &[PathBuf],
+    background: bool,
+) -> Result<Option<InstanceGuard>, LaunchError> {
     let name = wide(INSTANCE_MUTEX);
     let handle = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) }
         .map_err(|e| LaunchError::MutexCreate(e.to_string()))?;
 
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let result = forward_paths(paths);
+        let result = if background {
+            Ok(())
+        } else {
+            forward_paths(paths)
+        };
         unsafe {
             let _ = CloseHandle(handle);
         }
@@ -236,30 +263,83 @@ pub fn acquire_or_forward(paths: &[PathBuf]) -> Result<Option<InstanceGuard>, La
 pub fn receive_copydata(lparam: LPARAM) -> bool {
     let data = unsafe { (lparam.0 as *const COPYDATASTRUCT).as_ref() };
     let Some(data) = data else { return false };
-    if data.dwData != COPYDATA_ID || data.cbData == 0 || data.lpData.is_null() {
+    let request = if data.dwData == COPYDATA_QUIT_ID {
+        InstanceRequest::Quit
+    } else if data.dwData == COPYDATA_ID && data.cbData != 0 && !data.lpData.is_null() {
+        let units = data.cbData as usize / size_of::<u16>();
+        let words = unsafe { std::slice::from_raw_parts(data.lpData as *const u16, units) };
+        InstanceRequest::Open(decode_paths(words))
+    } else {
         return false;
+    };
+    if let Ok(mut pending) = FORWARDED.lock() {
+        pending.push(request);
     }
+    true
+}
 
-    let units = data.cbData as usize / size_of::<u16>();
-    let words = unsafe { std::slice::from_raw_parts(data.lpData as *const u16, units) };
-    let paths = words
+pub(crate) fn encode_paths(paths: &[PathBuf]) -> Vec<u16> {
+    let mut payload: Vec<u16> = Vec::new();
+    for path in paths {
+        payload.extend(path.as_os_str().encode_wide());
+        payload.push(0);
+    }
+    payload.push(0);
+    payload
+}
+
+pub(crate) fn decode_paths(words: &[u16]) -> Vec<PathBuf> {
+    words
         .split(|unit| *unit == 0)
         .take_while(|part| !part.is_empty())
         .map(String::from_utf16_lossy)
         .map(PathBuf::from)
         .filter(|path| is_virtual_path(path) || path.is_dir())
-        .collect::<Vec<_>>();
-    if let Ok(mut pending) = FORWARDED_PATHS.lock() {
-        pending.extend(paths);
-    }
-    true
+        .collect()
 }
 
-pub fn take_forwarded_paths() -> Vec<PathBuf> {
-    FORWARDED_PATHS
+pub fn take_instance_requests() -> Vec<InstanceRequest> {
+    FORWARDED
         .lock()
-        .map(|mut paths| std::mem::take(&mut *paths))
+        .map(|mut pending| std::mem::take(&mut *pending))
         .unwrap_or_default()
+}
+
+/* Asks a running SExplorer to exit for good (used before replacing the exe). */
+pub fn request_quit() {
+    let title = wide(WINDOW_TITLE);
+    let Ok(hwnd) = (unsafe { FindWindowW(None, PCWSTR(title.as_ptr())) }) else {
+        return;
+    };
+    let data = COPYDATASTRUCT {
+        dwData: COPYDATA_QUIT_ID,
+        cbData: 0,
+        lpData: std::ptr::null_mut(),
+    };
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&data as *const COPYDATASTRUCT as isize)),
+        );
+    }
+}
+
+/* A parked SExplorer gives its pages back to Windows; they come back on use. */
+pub fn trim_working_set() {
+    use windows::Win32::System::Memory::{
+        SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -310,12 +390,7 @@ fn load_locale(bundle: &mut FluentBundle<FluentResource>, locale: &str) {
 }
 
 fn forward_paths(paths: &[PathBuf]) -> Result<(), LaunchError> {
-    let mut payload: Vec<u16> = Vec::new();
-    for path in paths {
-        payload.extend(path.as_os_str().encode_wide());
-        payload.push(0);
-    }
-    payload.push(0);
+    let payload = encode_paths(paths);
 
     let title = wide(WINDOW_TITLE);
     let mut hwnd = HWND::default();
@@ -354,8 +429,15 @@ fn forward_paths(paths: &[PathBuf]) -> Result<(), LaunchError> {
     if !delivered {
         return Err(LaunchError::WindowRejected);
     }
+    /* This process was started by the user, so it may bring the window to
+    the front; the parked one may not. Restoring would un-maximize it. */
     unsafe {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let show = if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(hwnd, show);
         let _ = SetForegroundWindow(hwnd);
     }
     Ok(())
@@ -371,6 +453,13 @@ pub fn normalize_path(path: PathBuf) -> PathBuf {
         return PathBuf::from(MY_PC_PATH);
     }
 
+    if value.eq_ignore_ascii_case(MY_HOME_PATH)
+        || value.eq_ignore_ascii_case("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}")
+        || value.eq_ignore_ascii_case("shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}")
+    {
+        return PathBuf::from(MY_HOME_PATH);
+    }
+
     if value.eq_ignore_ascii_case(MY_RECYCLE_BIN_PATH)
         || value.eq_ignore_ascii_case("shell:RecycleBinFolder")
     {
@@ -383,13 +472,8 @@ pub fn normalize_path(path: PathBuf) -> PathBuf {
 pub fn is_virtual_path(path: &Path) -> bool {
     matches!(
         path.to_string_lossy().as_ref(),
-        MY_PC_PATH | MY_RECYCLE_BIN_PATH
+        MY_PC_PATH | MY_RECYCLE_BIN_PATH | MY_HOME_PATH
     )
-}
-
-#[cfg(not(windows))]
-pub fn take_forwarded_paths() -> Vec<PathBuf> {
-    Vec::new()
 }
 
 #[cfg(test)]

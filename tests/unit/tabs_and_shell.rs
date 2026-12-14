@@ -2,11 +2,19 @@
 mod common;
 
 use super::{
-    MainWindow, active_tab_after_close, move_items_via_shell, prepare_file_location_navigation,
-    rename_item_via_shell, tab_index_for_id,
+    MainWindow, active_tab_after_close, apply_directory_settings_to_view,
+    directory_settings_snapshot_for_view, persist_directory_settings_snapshot,
+    prepare_file_location_navigation, rename_item_via_shell, swap_in_relisted_files,
+    tab_index_for_id,
 };
 use crate::core::utils::tabs::update_tab_infos_cache;
+use crate::gui::utils::{SortColumn, SortKey};
+use crate::gui::windows::containers::grouping::{self, GroupBy};
 use crate::gui::windows::containers::structs::SplitSide;
+use crate::gui::windows::containers::structs::{
+    GalleryThumbnailSize, ItemViewerDisplayMode, TabView,
+};
+use crate::gui::windows::structs::{AppSettings, Navigation};
 use std::path::PathBuf;
 
 #[test]
@@ -80,20 +88,127 @@ fn rename_missing_source_returns_error() {
     assert!(rename_item_via_shell(&common::missing_path("rename.txt"), "renamed.txt").is_err());
 }
 
-#[test]
-fn move_skips_vanished_source() {
-    common::init_com();
-    let sources = [common::missing_path("move.txt")];
-    assert!(
-        move_items_via_shell(&sources, &std::env::temp_dir())
-            .unwrap()
-            .is_empty()
-    );
+fn view_for(dir: &str) -> TabView {
+    TabView::new(Navigation::new(PathBuf::from(dir)), SortColumn::Name, true)
+}
+
+fn remember(settings: &mut AppSettings, view: &TabView) -> bool {
+    persist_directory_settings_snapshot(settings, directory_settings_snapshot_for_view(view))
 }
 
 #[test]
-fn move_to_missing_target_returns_error() {
-    common::init_com();
-    let sources = [common::missing_path("source.txt")];
-    assert!(move_items_via_shell(&sources, &common::missing_path("target")).is_err());
+fn each_folder_reopens_with_its_own_sort_view_and_grouping() {
+    let mut settings = AppSettings::default();
+    let mut photos = view_for(r"C:\sx-folder-memory\Photos");
+    photos.sort_keys = vec![SortKey {
+        column: SortColumn::Size,
+        ascending: false,
+    }];
+    photos.sort_column = SortColumn::Size;
+    photos.sort_ascending = false;
+    photos.display_mode = ItemViewerDisplayMode::Gallery;
+    photos
+        .gallery_state
+        .set_thumbnail_size(GalleryThumbnailSize::Large);
+    grouping::set_group_by_for(&photos.nav.current, GroupBy::Type);
+    assert!(remember(&mut settings, &photos));
+
+    let mut other = view_for(r"C:\sx-folder-memory\Music");
+    apply_directory_settings_to_view(&mut other, &settings);
+    assert_eq!(other.sort_column, SortColumn::Name);
+    assert_eq!(other.display_mode, ItemViewerDisplayMode::Details);
+    assert_eq!(grouping::group_by_for(&other.nav.current), GroupBy::None);
+
+    let mut reopened = view_for(r"c:\SX-FOLDER-MEMORY\photos\");
+    apply_directory_settings_to_view(&mut reopened, &settings);
+    assert_eq!(reopened.sort_column, SortColumn::Size);
+    assert!(!reopened.sort_ascending);
+    assert_eq!(reopened.display_mode, ItemViewerDisplayMode::Gallery);
+    assert_eq!(
+        reopened.gallery_state.thumbnail_size,
+        GalleryThumbnailSize::Large
+    );
+    assert_eq!(grouping::group_by_for(&reopened.nav.current), GroupBy::Type);
+}
+
+#[test]
+fn a_folder_left_at_its_default_look_is_not_stored() {
+    let mut settings = AppSettings::default();
+    let mut view = view_for(r"C:\sx-folder-memory\Untouched");
+    apply_directory_settings_to_view(&mut view, &settings);
+    assert!(!remember(&mut settings, &view));
+    assert!(settings.directory_settings.is_empty());
+}
+
+#[test]
+fn resetting_downloads_to_name_order_is_remembered_over_its_date_default() {
+    let Some(downloads) = dirs::download_dir() else {
+        return;
+    };
+    let mut settings = AppSettings::default();
+    let mut view = TabView::new(Navigation::new(downloads.clone()), SortColumn::Name, true);
+    apply_directory_settings_to_view(&mut view, &settings);
+    assert_eq!(view.sort_column, SortColumn::Modified);
+    assert_eq!(grouping::group_by_for(&downloads), GroupBy::DateModified);
+
+    view.sort_keys = vec![SortKey {
+        column: SortColumn::Name,
+        ascending: true,
+    }];
+    view.sort_column = SortColumn::Name;
+    view.sort_ascending = true;
+    grouping::set_group_by_for(&downloads, GroupBy::None);
+    assert!(remember(&mut settings, &view));
+
+    let mut reopened = TabView::new(
+        Navigation::new(downloads.clone()),
+        SortColumn::Modified,
+        false,
+    );
+    apply_directory_settings_to_view(&mut reopened, &settings);
+    assert_eq!(reopened.sort_column, SortColumn::Name);
+    assert!(reopened.sort_ascending);
+    assert_eq!(grouping::group_by_for(&downloads), GroupBy::None);
+}
+
+fn listed(dir: &str, names: &[&str]) -> Vec<crate::core::fs::FileItem> {
+    names
+        .iter()
+        .map(|name| {
+            crate::core::fs::FileItem::new(
+                name.to_string(),
+                PathBuf::from(dir).join(name),
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn relisting_a_folder_keeps_the_selection_that_still_exists() {
+    let dir = r"C:\sx-relist";
+    let mut view = view_for(dir);
+    view.files = listed(dir, &["a.txt", "b.txt", "c.txt"]);
+    view.item_viewer_filter_state.dirty = false;
+    let a = PathBuf::from(dir).join("a.txt");
+    let b = PathBuf::from(dir).join("b.txt");
+    view.explorer_state.selected_paths.insert(a.clone());
+    view.explorer_state.selected_paths.insert(b.clone());
+
+    swap_in_relisted_files(&mut view, listed(dir, &["a.txt", "c.txt", "d.txt"]));
+
+    assert_eq!(view.files.len(), 3);
+    assert!(view.explorer_state.selected_paths.contains(&a));
+    assert!(!view.explorer_state.selected_paths.contains(&b));
+    assert!(view.item_viewer_filter_state.dirty);
 }

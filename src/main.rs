@@ -34,10 +34,15 @@ fn main() -> eframe::Result<()> {
         }
     };
 
-    let _instance_guard = if launch_options.new_window || launch_paths.is_empty() {
+    if launch_options.quit {
+        crate::core::launch::request_quit();
+        return Ok(());
+    }
+
+    let instance_guard = if launch_options.new_window {
         None
     } else {
-        match acquire_or_forward(&launch_paths) {
+        match acquire_or_forward(&launch_paths, launch_options.background) {
             Ok(Some(guard)) => Some(guard),
             Ok(None) => return Ok(()),
             Err(error) => {
@@ -50,6 +55,10 @@ fn main() -> eframe::Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+    crate::gui::windows::windowsoverrides::set_resident(
+        instance_guard.is_some(),
+        launch_options.background,
+    );
 
     let icon = load_icon();
     let window_size_mode = load_windows_size_mode_on_start();
@@ -79,6 +88,7 @@ fn main() -> eframe::Result<()> {
         .with_icon(icon)
         .with_title_shown(false)
         .with_decorations(false)
+        .with_transparent(true)
         .with_clamp_size_to_monitor_size(true);
 
     // Supplying normal-window geometry alongside a maximized viewport can
@@ -90,7 +100,8 @@ fn main() -> eframe::Result<()> {
     }
 
     // Before the graphics device exists, or the driver won't see it this launch.
-    crate::core::nvidia_profile::ensure_gsync_disabled();
+    // SExplorer: disabled, writes a profile into the NVIDIA driver settings.
+    // crate::core::nvidia_profile::ensure_gsync_disabled();
 
     let options = NativeOptions {
         viewport,
@@ -99,7 +110,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "EdenExplorer",
+        "SExplorer",
         options,
         Box::new(|cc| {
             let mut fonts = egui::FontDefinitions::default();
@@ -145,6 +156,18 @@ fn low_latency_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::wgpu;
 
     let mut setup = WgpuSetupCreateNew::without_display_handle();
+    /* A DirectComposition swapchain carries alpha, so the tab strip can show the
+    system Mica backdrop the way File Explorer does. Without DX12 the surface
+    stays opaque and the UI paints a solid tab strip instead. */
+    setup
+        .instance_descriptor
+        .backend_options
+        .dx12
+        .presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    /* Probing Vulkan and OpenGL drivers as well cost hundreds of milliseconds
+    on every launch, and DX12 is the backend chosen anyway. Every Windows 10 and
+    11 PC has a DX12 adapter, if only the WARP software one. */
+    setup.instance_descriptor.backends = wgpu::Backends::DX12;
     setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
         adapters
             .iter()
@@ -177,7 +200,7 @@ fn show_launch_error(error: &LaunchError) {
             .chain(std::iter::once(0))
             .collect();
 
-        let title: Vec<u16> = std::ffi::OsStr::new("EdenExplorer")
+        let title: Vec<u16> = std::ffi::OsStr::new("SExplorer")
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -199,6 +222,20 @@ fn show_launch_error(error: &LaunchError) {
 static ICON_BYTES: &[u8] = include_bytes!("assets/icon.ico");
 
 fn load_icon() -> egui::IconData {
+    /* SExplorer stands in for File Explorer, so its window and taskbar button
+    use the icon of the system's own explorer.exe, read at runtime. */
+    #[cfg(windows)]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        let explorer = std::path::Path::new(&windir).join("explorer.exe");
+        if let Some((rgba, width, height)) = crate::core::icons::icon_rgba_at_size(&explorer, 256) {
+            return egui::IconData {
+                rgba,
+                width,
+                height,
+            };
+        }
+    }
     match image::load_from_memory(ICON_BYTES) {
         Ok(img) => {
             let rgba = img.into_rgba8();

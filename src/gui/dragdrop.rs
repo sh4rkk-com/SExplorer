@@ -13,14 +13,15 @@ pub struct DropTargets {
     pub item_background_targets: Vec<DropTargetRegion>,
     pub tab_target: DropTargetRegion,
     pub breadcrumb_target: DropTargetRegion,
+    pub nav_targets: Vec<DropTargetRegion>,
 }
 
 #[derive(Clone, Debug)]
 pub enum NativeDropCommand {
-    ImportFiles(Vec<PathBuf>),
-    MoveFiles {
+    TransferFiles {
         sources: Vec<PathBuf>,
         target_dir: PathBuf,
+        effect: crate::core::utils::files::DropEffect,
     },
 }
 

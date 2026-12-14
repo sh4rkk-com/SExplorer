@@ -77,6 +77,57 @@ fn get_system_fonts() -> Result<Vec<String>> {
     }
 }
 
+unsafe fn regular_file_of_family(family: &IDWriteFontFamily) -> Option<PathBuf> {
+    unsafe {
+        let font = family
+            .GetFirstMatchingFont(
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+            )
+            .ok()?;
+        let face = font.CreateFontFace().ok()?;
+        let mut num_files: u32 = 0;
+        face.GetFiles(&mut num_files, None).ok()?;
+        if num_files == 0 {
+            return None;
+        }
+        let mut files: Vec<Option<IDWriteFontFile>> = vec![None; num_files as usize];
+        face.GetFiles(
+            &mut num_files,
+            Some(files.as_mut_ptr() as *mut Option<IDWriteFontFile>),
+        )
+        .ok()?;
+        let file = files.into_iter().next().flatten()?;
+        get_file_path_from_font_file(&file).map(PathBuf::from)
+    }
+}
+
+/* Opening every installed font to find one took over half a second on a PC
+with many fonts, and it ran before the first frame. The family is looked up by
+name first; the full scan is only for names DirectWrite does not know. */
+pub(crate) fn system_font_file(font_name: &str) -> Option<PathBuf> {
+    let name: Vec<u16> = font_name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+        let mut collection: Option<IDWriteFontCollection> = None;
+        factory
+            .GetSystemFontCollection(&mut collection, false)
+            .ok()?;
+        let collection = collection?;
+        let mut index = 0u32;
+        let mut exists = windows::core::BOOL::default();
+        collection
+            .FindFamilyName(PCWSTR(name.as_ptr()), &mut index, &mut exists)
+            .ok()?;
+        if !exists.as_bool() {
+            return None;
+        }
+        let family = collection.GetFontFamily(index).ok()?;
+        regular_file_of_family(&family)
+    }
+}
+
 fn get_font_file_paths() -> HashMap<String, PathBuf> {
     let mut paths = HashMap::new();
 
@@ -96,42 +147,10 @@ fn get_font_file_paths() -> HashMap<String, PathBuf> {
 
                     for i in 0..count {
                         if let Ok(family) = collection.GetFontFamily(i) {
-                            if let Ok(font) = family.GetFirstMatchingFont(
-                                DWRITE_FONT_WEIGHT_NORMAL,
-                                DWRITE_FONT_STRETCH_NORMAL,
-                                DWRITE_FONT_STYLE_NORMAL,
-                            ) {
-                                if let Ok(face) = font.CreateFontFace() {
-                                    let mut num_files: u32 = 0;
-                                    if face.GetFiles(&mut num_files, None).is_ok() && num_files > 0
-                                    {
-                                        let mut files: Vec<Option<IDWriteFontFile>> =
-                                            vec![None; num_files as usize];
-                                        if face
-                                            .GetFiles(
-                                                &mut num_files,
-                                                Some(files.as_mut_ptr()
-                                                    as *mut Option<IDWriteFontFile>),
-                                            )
-                                            .is_ok()
-                                        {
-                                            if let Some(Some(file)) = files.into_iter().next() {
-                                                if let Some(path) =
-                                                    get_file_path_from_font_file(&file)
-                                                {
-                                                    if let Ok(localized_names) =
-                                                        family.GetFamilyNames()
-                                                    {
-                                                        if let Ok(name) = extract_localized_string(
-                                                            &localized_names,
-                                                        ) {
-                                                            paths
-                                                                .insert(name, PathBuf::from(&path));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
+                            if let Some(path) = regular_file_of_family(&family) {
+                                if let Ok(localized_names) = family.GetFamilyNames() {
+                                    if let Ok(name) = extract_localized_string(&localized_names) {
+                                        paths.insert(name, path);
                                     }
                                 }
                             }
@@ -190,6 +209,10 @@ pub fn get_font_list() -> &'static [String] {
 }
 
 pub fn get_font_path(font_name: &str) -> Option<PathBuf> {
+    if let Some(path) = system_font_file(font_name) {
+        return Some(path);
+    }
+
     if let Some(path) = FONT_PATHS.get(font_name) {
         return Some(path.clone());
     }
@@ -237,3 +260,7 @@ pub fn apply_custom_font_definitions(fonts: &mut egui::FontDefinitions) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/fonts.rs"]
+mod tests;

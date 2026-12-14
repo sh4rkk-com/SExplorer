@@ -111,21 +111,184 @@ pub fn get_file_type_name<'a>(ext: &str, cache: &'a mut HashMap<String, String>)
     }
 }
 
+/* File Explorer's name for a copy pasted into the folder that already holds the
+original: "name - Copy.ext", then "name - Copy (2).ext" and so on. Folders and
+extensionless files keep their whole name before the suffix. */
+pub fn copy_name_in(dir: &Path, source: &Path) -> PathBuf {
+    copy_name_with(source, source.is_dir(), |candidate| {
+        dir.join(candidate).exists()
+    })
+    .map(|name| dir.join(name))
+    .unwrap_or_else(|| dir.join(source.file_name().unwrap_or_default()))
+}
+
+pub(crate) fn copy_name_with(
+    source: &Path,
+    is_dir: bool,
+    taken: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let file_name = source.file_name()?.to_string_lossy().into_owned();
+    let (stem, ext) = match (is_dir, file_name.rfind('.')) {
+        (false, Some(dot)) if dot > 0 => (&file_name[..dot], &file_name[dot..]),
+        _ => (file_name.as_str(), ""),
+    };
+    (1..10_000)
+        .map(|n| {
+            if n == 1 {
+                format!("{stem} - Copy{ext}")
+            } else {
+                format!("{stem} - Copy ({n}){ext}")
+            }
+        })
+        .find(|candidate| !taken(candidate))
+}
+
+/* Sources that are not already directly inside `dir`. Dropping or moving an item
+onto its own folder does nothing in File Explorer, so callers skip these. */
+pub fn sources_outside(sources: &[PathBuf], dir: &Path) -> Vec<PathBuf> {
+    let same = |a: &Path, b: &Path| {
+        a.as_os_str()
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .eq_ignore_ascii_case(b.as_os_str().to_string_lossy().trim_end_matches('\\'))
+    };
+    sources
+        .iter()
+        .filter(|source| {
+            !source.parent().is_some_and(|parent| same(parent, dir)) && !same(source, dir)
+        })
+        .cloned()
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropEffect {
+    Move,
+    Copy,
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.as_os_str()
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .eq_ignore_ascii_case(b.as_os_str().to_string_lossy().trim_end_matches('\\'))
+}
+
+fn path_within(child: &Path, parent: &Path) -> bool {
+    let child = child.to_string_lossy().to_lowercase();
+    let parent = parent.to_string_lossy().to_lowercase();
+    let parent = parent.trim_end_matches('\\');
+    child.len() > parent.len()
+        && child.starts_with(parent)
+        && child[parent.len()..].starts_with('\\')
+}
+
+fn volume_of(path: &Path) -> Option<String> {
+    match path.components().next()? {
+        std::path::Component::Prefix(prefix) => {
+            Some(prefix.as_os_str().to_string_lossy().to_lowercase())
+        }
+        _ => None,
+    }
+}
+
+/* File Explorer's choice for a drop: Ctrl copies, Shift moves, and otherwise items
+move within one drive and copy to another drive. `None` means the drop does nothing:
+a folder dropped onto itself or into its own subfolder, or a move into the folder the
+items already live in. */
+pub fn drop_effect(
+    sources: &[PathBuf],
+    target_dir: &Path,
+    ctrl: bool,
+    shift: bool,
+) -> Option<DropEffect> {
+    if sources.is_empty()
+        || sources
+            .iter()
+            .any(|source| same_path(source, target_dir) || path_within(target_dir, source))
+    {
+        return None;
+    }
+    let effect = if ctrl && !shift {
+        DropEffect::Copy
+    } else if shift {
+        DropEffect::Move
+    } else {
+        let target_volume = volume_of(target_dir);
+        let same_volume = target_volume.is_some()
+            && sources
+                .iter()
+                .all(|source| volume_of(source) == target_volume);
+        if same_volume {
+            DropEffect::Move
+        } else {
+            DropEffect::Copy
+        }
+    };
+    if effect == DropEffect::Move && sources_outside(sources, target_dir).is_empty() {
+        return None;
+    }
+    Some(effect)
+}
+
 pub fn format_size(size: u64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
+    // SExplorer: the exact text File Explorer shows ("8 bytes", "50.7 KB", "1.19 MB").
+    use windows::Win32::UI::Shell::{
+        SFBS_FLAGS_TRUNCATE_UNDISPLAYED_DECIMAL_DIGITS, StrFormatByteSizeEx,
+    };
+    let mut buf = [0u16; 64];
+    let ok = unsafe {
+        StrFormatByteSizeEx(
+            size,
+            SFBS_FLAGS_TRUNCATE_UNDISPLAYED_DECIMAL_DIGITS,
+            &mut buf,
+        )
+        .is_ok()
+    };
+    if ok {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        return String::from_utf16_lossy(&buf[..len]);
+    }
+    const UNITS: &[&str] = &["bytes", "KB", "MB", "GB", "TB"];
     let mut size_f = size as f64;
     let mut unit_index = 0;
-
     while size_f >= 1024.0 && unit_index < UNITS.len() - 1 {
         size_f /= 1024.0;
         unit_index += 1;
     }
-
     if unit_index == 0 {
         format!("{} {}", size, UNITS[unit_index])
     } else {
         format!("{:.1} {}", size_f, UNITS[unit_index])
     }
+}
+
+/// SExplorer: the localized type name Explorer shows for folders ("File folder").
+pub fn folder_type_name() -> &'static str {
+    use std::sync::OnceLock;
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let wide: Vec<u16> = OsStr::new("folder")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut info = SHFILEINFOW::default();
+        let res = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY,
+                Some(&mut info),
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES,
+            )
+        };
+        let len = info.szTypeName.iter().position(|&c| c == 0).unwrap_or(0);
+        if res == 0 || len == 0 {
+            "File folder".to_string()
+        } else {
+            String::from_utf16_lossy(&info.szTypeName[..len])
+        }
+    })
 }
 
 #[allow(dead_code)]
@@ -447,9 +610,9 @@ impl IFileOperationProgressSink_Impl for FileOpProgressSink_Impl {
 // `tx`; `notify` requests a UI repaint from the worker so updates appear without
 // busy-polling.
 ///
-// Windows' own progress dialog is suppressed (`FOF_SILENT`) in favor of the
-// caller's UI, while confirmation prompts (recycle-bin / merge collisions) are
-// preserved (we do not set `FOF_NOCONFIRMATION`). `owner_hwnd` is the raw pointer
+// Windows draws its own progress and conflict dialogs, as it does for File
+// Explorer; the caller only tracks progress to refresh and select afterwards.
+// Confirmation prompts stay on (no `FOF_NOCONFIRMATION`). `owner_hwnd` is the raw pointer
 // value of the window that should own any shell dialog (0 for none). Setting
 // `cancel` aborts the operation at the next item boundary.
 pub fn file_op_async(
@@ -474,7 +637,7 @@ pub fn file_op_async(
             CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
         };
         use windows::Win32::UI::Shell::{
-            FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_SILENT, FileOperation, IFileOperation,
+            FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FileOperation, IFileOperation,
             SHCreateItemFromParsingName,
         };
         use windows::core::HSTRING;
@@ -487,8 +650,9 @@ pub fn file_op_async(
             let result = (|| -> windows::core::Result<()> {
                 let file_op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
 
-                // FOF_SILENT hides Windows' progress dialog (we render our own);
-                // omitting FOF_NOCONFIRMATION keeps confirmation prompts.
+                /* No FOF_SILENT: the shell's own progress window is what brings the
+                modern Replace or Skip dialog; without it Windows falls back to the
+                legacy conflict prompt. */
                 let allow_undo = match &kind {
                     FileOpKind::Delete { allow_undo } => *allow_undo,
                     FileOpKind::Move { .. } | FileOpKind::Copy { .. } => true,
@@ -498,7 +662,7 @@ pub fn file_op_async(
                 // set FOF_RENAMEONCOLLISION: that flag silently chooses a new
                 // name, while omitting it lets IFileOperation show the Shell's
                 // conflict dialog with the user's available choices.
-                file_op.SetOperationFlags(FILEOPERATION_FLAGS(FOF_SILENT.0 | undo))?;
+                file_op.SetOperationFlags(FILEOPERATION_FLAGS(undo))?;
 
                 if owner_hwnd != 0 {
                     file_op.SetOwnerWindow(HWND(owner_hwnd as *mut core::ffi::c_void))?;
@@ -533,10 +697,29 @@ pub fn file_op_async(
                             file_op.DeleteItem(&item, None)?;
                         }
                         FileOpKind::Move { .. } => {
-                            file_op.MoveItem(&item, dest_item.as_ref().unwrap(), None, None)?;
+                            let Some(dest_item) = dest_item.as_ref() else {
+                                continue;
+                            };
+                            file_op.MoveItem(&item, dest_item, None, None)?;
                         }
-                        FileOpKind::Copy { .. } => {
-                            file_op.CopyItem(&item, dest_item.as_ref().unwrap(), None, None)?;
+                        FileOpKind::Copy { dest } => {
+                            let Some(dest_item) = dest_item.as_ref() else {
+                                continue;
+                            };
+                            /* Pasting into the item's own folder makes "name - Copy", as
+                            Explorer does; anywhere else the shell's conflict dialog stays. */
+                            if sources_outside(std::slice::from_ref(path), dest).is_empty() {
+                                let copy = copy_name_in(dest, path);
+                                let name = HSTRING::from(
+                                    copy.file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .as_ref(),
+                                );
+                                file_op.CopyItem(&item, dest_item, &name, None)?;
+                            } else {
+                                file_op.CopyItem(&item, dest_item, None, None)?;
+                            }
                         }
                     }
                 }
@@ -555,6 +738,43 @@ pub fn file_op_async(
             CoUninitialize();
         }
     });
+}
+
+/* Runs a shell verb on an item the way Explorer's command bar does (for example
+"extract", "setdesktopwallpaper", "rotate90"), so Windows' own handlers and dialogs
+do the work. */
+pub fn invoke_shell_verb(path: &Path, verb: &str, owner_hwnd: isize) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::core::PCWSTR;
+
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let file = wide(path.as_os_str());
+    let verb = wide(std::ffi::OsStr::new(verb));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd: HWND(owner_hwnd as *mut core::ffi::c_void),
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+/* Empties the Recycle Bin of every drive behind Windows' own confirmation. */
+pub fn empty_recycle_bin(owner_hwnd: isize) -> std::io::Result<()> {
+    use windows::Win32::UI::Shell::SHEmptyRecycleBinW;
+    use windows::core::PCWSTR;
+    unsafe {
+        SHEmptyRecycleBinW(
+            Some(HWND(owner_hwnd as *mut core::ffi::c_void)),
+            PCWSTR::null(),
+            0,
+        )
+    }
+    .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 pub fn restore_paths_native(pidls: Vec<Vec<u8>>) -> windows::core::Result<()> {
@@ -629,3 +849,7 @@ pub fn selection_paths_after_paste(
 
     pasted_paths
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/files.rs"]
+mod tests;

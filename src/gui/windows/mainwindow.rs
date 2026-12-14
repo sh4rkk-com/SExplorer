@@ -4,37 +4,38 @@ use crate::core::indexer::{
     load_app_settings, load_favorites, load_tags, load_theme_settings,
     load_window_position_on_start, load_window_was_maximized_on_start,
 };
-use crate::core::launch::take_forwarded_paths;
+use crate::core::launch::{InstanceRequest, take_instance_requests};
 use crate::core::utils::tabs::update_tab_infos_cache;
 use crate::gui::dragdrop::{DragDropBackend, DropTargets};
+use crate::gui::explorer_style as xs;
 use crate::gui::theme::{
     ThemeMode, apply_font_to_context, apply_theme, get_default_palette, get_palette, set_palette,
 };
 use crate::gui::utils::{SortColumn, sort_files_by_keys};
 use crate::gui::windows::containers::enums::ItemViewerAction;
 use crate::gui::windows::containers::explorer::draw_tab_content;
-use crate::gui::windows::containers::sidebar::draw_sidebar;
+use crate::gui::windows::containers::explorer_chrome::{
+    CommandBarOut, NavPaneDrag, NavPaneState, NavRowState, draw_command_bar, draw_nav_pane,
+    draw_nav_row, draw_status_bar, draw_tab_strip,
+};
 use crate::gui::windows::containers::structs::{
     FavoriteItem, FileOpState, ItemViewerColumnState, ItemViewerFolderSizeState,
     ItemViewerNavBarAction, RenameState, SidebarAction, SplitSide, TabInfo, TabState, TabsAction,
     TagsState, UpdateWindow,
 };
-use crate::gui::windows::containers::tabs::draw_tabs;
 use crate::gui::windows::containers::tags::{
     draw_delete_confirmation_popup, draw_tag_picker_popup, draw_tags,
 };
-use crate::gui::windows::containers::topbar::draw_topbar;
 use crate::gui::windows::mainwindow_imp::{
-    apply_directory_settings_to_view, directory_settings_snapshot_for_view, draw_file_op_window,
-    font_needs_reload, handle_draw_customizetheme_window, handle_pending_actions,
-    persist_directory_settings_snapshot,
+    apply_directory_settings_to_view, directory_settings_snapshot_for_view, font_needs_reload,
+    handle_draw_customizetheme_window, handle_pending_actions, persist_directory_settings_snapshot,
 };
 use crate::gui::windows::structs::{
     AboutWindow, AppSettings, Navigation, SettingsWindow, SidebarState, ThemeCustomizer,
 };
 use crate::gui::windows::windowsoverrides::{
     CAPTION_CONTROLS_WIDTH, TITLE_BAR_HEIGHT, apply_window_override, apply_window_theme,
-    consume_clipboard_dirty, handle_draw_windows_buttons, install_wndproc, set_window_position,
+    consume_clipboard_dirty, install_wndproc, set_window_position,
 };
 use eframe::egui;
 use std::collections::HashMap;
@@ -55,6 +56,10 @@ pub struct MainWindow {
     applied_font_name: Option<String>,
     theme_save_pending: bool,
     pub(crate) window_override_set: bool,
+    /* Window hidden and state reset, waiting in memory for the next open. */
+    pub(crate) parked: bool,
+    /* Started with --background: cloaked on the first frame, hidden on the next. */
+    background_start: Option<bool>,
     pub(crate) theme_customizer: ThemeCustomizer,
     pub(crate) settings_window: SettingsWindow,
     pub(crate) about_window: AboutWindow,
@@ -82,6 +87,8 @@ pub struct MainWindow {
     pub(crate) file_type_cache: HashMap<String, String>,
     pub(crate) tags_state: TagsState,
     pub(crate) file_op: Option<FileOpState>,
+    pub(crate) undo_history: crate::core::undo::UndoHistory,
+    pub(crate) ole_drag_countdown: Option<u8>,
     pub(crate) clipboard_paths: Vec<PathBuf>,
     pub(crate) clipboard_set: HashSet<PathBuf>,
     pub(crate) clipboard_is_cut: bool,
@@ -187,7 +194,7 @@ impl Default for MainWindow {
         if pinned_tabs.is_empty() {
             tabs.push(TabState::new(
                 next_tab_id,
-                Navigation::new(start_path),
+                Navigation::new(crate::core::shell_settings::resolve_start_path(&start_path)),
                 loaded_settings.sort_column,
                 loaded_settings.sort_ascending,
             ));
@@ -257,6 +264,8 @@ impl Default for MainWindow {
             sidebar_collapsed: false,
             theme_dirty: true,
             applied_font_name: None,
+            parked: false,
+            background_start: None,
             theme_save_pending: false,
             window_override_set: false,
             dragdrop: None,
@@ -268,6 +277,8 @@ impl Default for MainWindow {
                 .map(TagsState::from_snapshot)
                 .unwrap_or_default(),
             file_op: None,
+            undo_history: Default::default(),
+            ole_drag_countdown: None,
             theme_customizer: Default::default(),
             settings_window: Default::default(),
             about_window: Default::default(),
@@ -348,10 +359,76 @@ impl Default for MainWindow {
 impl MainWindow {
     pub fn new_with_paths(paths: Vec<PathBuf>) -> Self {
         let mut app = Self::default();
+        app.parked = crate::gui::windows::windowsoverrides::starts_hidden();
+        app.background_start = app.parked.then_some(false);
         if !paths.is_empty() {
             app.open_startup_paths(&paths);
         }
         app
+    }
+
+    /* A later launch asked for a window. A parked window comes back as a new
+    one would open; a window already on screen gets the folders as new tabs, or
+    a new tab at the start folder for a plain launch. */
+    fn open_requested(&mut self, paths: &[PathBuf]) {
+        if std::mem::take(&mut self.parked) {
+            if !paths.is_empty() {
+                self.open_startup_paths(paths);
+            }
+            return;
+        }
+        if paths.is_empty() {
+            let start = self
+                .settings_window
+                .current_settings
+                .start_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(crate::core::fs::MY_PC_PATH));
+            self.open_new_tab(crate::core::shell_settings::resolve_start_path(&start));
+        } else {
+            for path in paths {
+                self.open_new_tab(path.clone());
+            }
+        }
+        self.focused_split = SplitSide::Primary;
+        self.load_path();
+    }
+
+    /* Closing the resident window: save as an exit would, then start over
+    from a freshly loaded state, so the next open looks like a new window and
+    the closed folders' listings, watchers and thumbnails are freed. The
+    native window, its hooks, the icon cache, undo and clipboard state stay. */
+    fn park(&mut self) {
+        self.cleanup_resources();
+        let hwnd = self.hwnd.take();
+        let dragdrop = self.dragdrop.take();
+        let icon_cache = self.icon_cache.take();
+        let undo_history = std::mem::take(&mut self.undo_history);
+        let applied_font_name = self.applied_font_name.take();
+        let clipboard = (
+            std::mem::take(&mut self.clipboard_paths),
+            std::mem::take(&mut self.clipboard_set),
+            self.clipboard_is_cut,
+            self.clipboard_has_files,
+        );
+        let theme_dirty = self.theme_dirty;
+
+        *self = Self::default();
+
+        self.parked = true;
+        self.hwnd = hwnd;
+        self.dragdrop = dragdrop;
+        self.icon_cache = icon_cache;
+        self.window_override_set = true;
+        self.undo_history = undo_history;
+        self.applied_font_name = applied_font_name;
+        self.theme_dirty = theme_dirty;
+        (
+            self.clipboard_paths,
+            self.clipboard_set,
+            self.clipboard_is_cut,
+            self.clipboard_has_files,
+        ) = clipboard;
     }
 
     pub fn mark_tab_infos_dirty(&mut self) {
@@ -369,29 +446,61 @@ impl MainWindow {
 
 impl eframe::App for MainWindow {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if xs::mica_active() {
+            return [0.0; 4];
+        }
         get_palette(self.theme)
             .application_bg_color
             .to_normalized_gamma_f32()
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        for request in take_instance_requests() {
+            match request {
+                InstanceRequest::Quit => {
+                    crate::gui::windows::windowsoverrides::allow_close();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                InstanceRequest::Open(paths) => {
+                    if let Some(hwnd) = self.hwnd {
+                        crate::gui::windows::windowsoverrides::set_window_cloaked(hwnd, false);
+                    }
+                    self.open_requested(&paths);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            }
+        }
+        if self.background_start == Some(true) {
+            self.background_start = None;
+            if self.parked {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                crate::core::launch::trim_working_set();
+            }
+        }
+        if crate::gui::windows::windowsoverrides::take_park_request() {
+            self.park();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            crate::core::launch::trim_working_set();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // The watcher thread wakes the UI on each event; no idle heartbeat.
         self.refresh_changed_directories(ui.ctx());
+        xs::set_window_focused(ui.ctx().input(|i| i.viewport().focused.unwrap_or(true)));
 
-        {
-            let forwarded_paths = take_forwarded_paths();
-            for path in &forwarded_paths {
-                self.open_new_tab(path.clone());
-            }
-            if !forwarded_paths.is_empty() {
-                self.load_path();
-            }
-        }
         let palette = get_palette(self.theme);
 
         if self.hwnd.is_none() {
             if let Some(hwnd) = crate::gui::windows::windowsoverrides::get_hwnd_from_frame(frame) {
                 self.hwnd = Some(hwnd);
+
+                if self.background_start == Some(false) {
+                    crate::gui::windows::windowsoverrides::set_window_cloaked(hwnd, true);
+                    self.background_start = Some(true);
+                    ui.ctx().request_repaint();
+                }
 
                 unsafe {
                     if let Err(e) = install_wndproc(hwnd) {
@@ -410,6 +519,16 @@ impl eframe::App for MainWindow {
         if !self.window_override_set {
             if let Some(hwnd) = self.hwnd {
                 apply_window_override(hwnd, &palette);
+                let alpha_surface = frame
+                    .wgpu_render_state()
+                    .is_some_and(|rs| rs.adapter.get_info().backend == eframe::wgpu::Backend::Dx12);
+                xs::set_mica_active(
+                    alpha_surface
+                        && crate::gui::windows::windowsoverrides::apply_system_backdrop(
+                            hwnd,
+                            self.theme == ThemeMode::Dark,
+                        ),
+                );
 
                 let was_maximized = load_window_was_maximized_on_start();
                 let configured_mode = &self.settings_window.current_settings.window_size_mode;
@@ -467,6 +586,12 @@ impl eframe::App for MainWindow {
             }
             if let Some(hwnd) = self.hwnd {
                 apply_window_theme(hwnd, &palette);
+                if xs::mica_active() {
+                    crate::gui::windows::windowsoverrides::apply_system_backdrop(
+                        hwnd,
+                        self.theme == ThemeMode::Dark,
+                    );
+                }
             }
             self.theme_dirty = false;
         }
@@ -500,8 +625,20 @@ impl eframe::App for MainWindow {
                 .is_none_or(|l| l.order == egui::Order::Background)
         });
         if pointer_over_background {
+            /* One wheel notch moves Windows' "lines per notch" setting worth of rows,
+            as in File Explorer; egui's own step is one line_scroll_speed. */
+            let row = if xs::compact_view() {
+                xs::ROW_HEIGHT_COMPACT
+            } else {
+                xs::ROW_HEIGHT_NORMAL
+            };
+            let step = ui
+                .ctx()
+                .options(|o| o.input_options.line_scroll_speed)
+                .max(1.0);
+            let factor = (xs::wheel_scroll_lines() * row / step).max(0.25);
             ui.ctx().input_mut(|i| {
-                i.smooth_scroll_delta *= 6.0;
+                i.smooth_scroll_delta *= factor;
             });
         }
 
@@ -525,537 +662,403 @@ impl eframe::App for MainWindow {
         let mut tags_changed = false;
         let has_split = self.tabs[self.active_tab].split_view.is_some();
 
-        let offset = egui::vec2(8.0, 8.0);
+        // ------------------------------------------------------------------
+        // SExplorer: Windows 11 File Explorer layout.
+        //   tab strip / navigation row / command bar / nav pane + list / status bar
+        // ------------------------------------------------------------------
+        let _ = (&topbar_action, CAPTION_CONTROLS_WIDTH, TITLE_BAR_HEIGHT);
+        let dark = self.theme == ThemeMode::Dark;
+        let xc = xs::colors(dark);
+        let nav_state_id = egui::Id::new("sx_nav_row_state");
+        let pane_state_id = egui::Id::new("sx_nav_pane_state");
+        let preview_id = egui::Id::new("sx_preview_open");
+        let mut nav_state: NavRowState = ui
+            .ctx()
+            .data_mut(|d| d.get_temp(nav_state_id))
+            .unwrap_or_default();
+        let mut pane_state: NavPaneState = ui
+            .ctx()
+            .data_mut(|d| d.get_temp(pane_state_id))
+            .unwrap_or_default();
+        let mut preview_open: bool = ui
+            .ctx()
+            .data_mut(|d| d.get_temp(preview_id))
+            .unwrap_or(false);
+        let mut cmd_out: Option<CommandBarOut> = None;
+        let mut status_mode: Option<
+            crate::gui::windows::containers::structs::ItemViewerDisplayMode,
+        > = None;
+        let focused_side = if has_split {
+            self.focused_split
+        } else {
+            SplitSide::Primary
+        };
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            // CentralPanel available rect
-            let rect = ui.min_rect();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                let full = ui.max_rect();
+                let tab_rect = egui::Rect::from_min_size(
+                    full.min,
+                    egui::vec2(full.width(), xs::TAB_STRIP_HEIGHT),
+                );
+                /* Everything below the tab strip is opaque; the strip itself may be Mica. */
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(full.left(), tab_rect.bottom()), full.max),
+                    0.0,
+                    xc.content,
+                );
+                let nav_rect = egui::Rect::from_min_size(
+                    egui::pos2(full.left(), tab_rect.bottom()),
+                    egui::vec2(full.width(), xs::NAV_ROW_HEIGHT),
+                );
+                let cmd_rect = egui::Rect::from_min_size(
+                    egui::pos2(full.left(), nav_rect.bottom()),
+                    egui::vec2(full.width(), xs::COMMAND_BAR_HEIGHT),
+                );
+                let status_rect = egui::Rect::from_min_max(
+                    egui::pos2(full.left(), full.bottom() - xs::STATUS_BAR_HEIGHT),
+                    full.right_bottom(),
+                );
+                let body = egui::Rect::from_min_max(
+                    egui::pos2(full.left(), cmd_rect.bottom()),
+                    egui::pos2(full.right(), status_rect.top()),
+                );
 
-            // Shift it to compensate for Windows inset
-            let rect = rect.translate(-offset);
+                // ---- Tabs ----
+                update_tab_infos_cache(
+                    &self.tabs,
+                    &mut self.tab_infos_cache,
+                    &mut self.tab_infos_dirty,
+                    &self.settings_window,
+                    &self.i18n,
+                );
+                let active_id = self.tabs[self.active_tab].id;
+                let drag_pointer = if native_inbound_drag_active {
+                    let ppp = ui.ctx().pixels_per_point();
+                    self.hwnd
+                        .and_then(crate::gui::windows::windowsoverrides::cursor_client_pos)
+                        .map(|(x, y)| egui::pos2(x as f32 / ppp, y as f32 / ppp))
+                } else if drag_active {
+                    ui.ctx().input(|i| i.pointer.hover_pos())
+                } else {
+                    None
+                };
+                tabs_action = Some(draw_tab_strip(
+                    ui,
+                    tab_rect,
+                    &self.tab_infos_cache,
+                    active_id,
+                    &xc,
+                    &icon_cache,
+                    self.hwnd,
+                    drag_pointer,
+                ));
 
-            ui.scope_builder(
-                egui::UiBuilder::new().max_rect(rect),
-                |ui| {
-                let avail = ui.available_size();
+                // ---- Navigation row (acts on the focused view) ----
+                let nav_action = {
+                    let view = self.tabs[self.active_tab].view_mut(focused_side);
+                    draw_nav_row(
+                        ui,
+                        nav_rect,
+                        view,
+                        active_id,
+                        &xc,
+                        &icon_cache,
+                        &mut nav_state,
+                    )
+                };
 
-                ui.allocate_ui_with_layout(
-                    avail,
-                    egui::Layout::left_to_right(egui::Align::Min),
-                    |ui| {
-                        // --- Sidebar column ---
-                        let collapsed_width = 38.0;
-                        let sidebar_width_min = 140.0;
-                        let explorer_min_width = 200.0;
-                        let sidebar_width_max =
-                            (avail.x - explorer_min_width).max(sidebar_width_min);
-                        let sidebar_width = if self.sidebar_collapsed {
-                            collapsed_width
-                        } else {
-                            self.sidebar_state
-                                .sidebar_default_width
-                                .max(sidebar_width_min)
-                                .min(sidebar_width_max)
-                        };
+                // ---- Command bar ----
+                let out = draw_command_bar(
+                    ui,
+                    cmd_rect,
+                    self.tabs[self.active_tab].view(focused_side),
+                    &xc,
+                    self.clipboard_has_files,
+                    self.settings_window
+                        .current_settings
+                        .show_hidden_files_folders,
+                    preview_open,
+                    xs::compact_view(),
+                    dark,
+                    has_split,
+                    self.icon_cache.as_ref(),
+                    self.hwnd,
+                );
+                let mut merged = nav_action;
+                merge_nav_actions(&mut merged, &out.nav);
+                if focused_side == SplitSide::Primary {
+                    tabbar_action = Some(merged);
+                } else {
+                    secondary_tabbar_action = Some(merged);
+                }
+                cmd_out = Some(out);
 
-                        let sidebar_frame = egui::Frame::NONE
-                            .stroke(egui::Stroke::new(1.0, palette.borders_default));
-
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(sidebar_width, ui.available_height() + 15.5),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                egui::Frame::NONE.show(ui, |ui| {
-                                    ui.add_space(8.0);
-                                    topbar_action = Some(draw_topbar(
-                                        ui,
-                                        &self.i18n,
-                                        self.theme == ThemeMode::Dark,
-                                        self.display_file_explorer,
-                                        self.sidebar_collapsed,
-                                        self.hwnd,
-                                        &palette,
-                                        has_split,
-                                    ));
-                                });
-                                if !self.sidebar_collapsed {
-                                    sidebar_frame.show(ui, |ui| {
-                                        sidebar_action = Some(draw_sidebar(
-                                            ui,
-                                            &self.i18n,
-                                            &icon_cache,
-                                            &mut self.sidebar_state,
-                                            &palette,
-                                            drag_active,
-                                            drag_hover_target.clone(),
-                                        ));
-                                    });
-                                }
-                            },
-                        );
-
-                        // --- Separator handle (drawn on top, no extra allocation), only when expanded ---
-                        if !self.sidebar_collapsed {
-                            let separator_width = 6.0;
-                            let separator_rect = egui::Rect::from_min_size(
-                                egui::pos2(sidebar_width - separator_width / 2.0, 0.0),
-                                egui::vec2(separator_width, ui.available_height()),
-                            );
-
-                            let separator_response =
-                                ui.allocate_rect(separator_rect, egui::Sense::click_and_drag());
-
-                            if separator_response.hovered() || separator_response.dragged() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-
-                                let handle_height = 25.0;
-                                let handle_width = 6.0;
-                                let center_y = ui.available_height() / 2.0;
-
-                                let handle_rect = egui::Rect::from_center_size(
-                                    egui::pos2(sidebar_width, center_y), // exactly on sidebar right edge
-                                    egui::vec2(handle_width, handle_height),
-                                );
-
-                                ui.painter().rect_filled(
-                                    handle_rect,
-                                    handle_width / 2.0,
-                                    palette.button_seperator_handle_fill,
-                                );
-                            }
-
-                            if separator_response.dragged() {
-                                self.sidebar_state.sidebar_default_width =
-                                    (self.sidebar_state.sidebar_default_width
-                                        + separator_response.drag_delta().x)
-                                        .max(sidebar_width_min)
-                                        .min(sidebar_width_max);
-                            }
-                        }
-
-                        // --- Explorer column ---
-                        if self.display_file_explorer {
-                            update_tab_infos_cache(
-                                &self.tabs,
-                                &mut self.tab_infos_cache,
-                                &mut self.tab_infos_dirty,
-                                &self.settings_window,
-                                &self.i18n,
-                            );
-
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(ui.available_width(), ui.available_height()),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    let active_id = self.tabs[self.active_tab].id;
-
-                                    egui::Frame::NONE.show(ui, |ui| {
-                                        let topbar_rect = ui.allocate_exact_size(
-                                            egui::vec2(ui.available_width(), 32.0),
-                                            egui::Sense::hover(),
-                                        ).0;
-
-                                        // -------------------------
-                                        // Tabs
-                                        // -------------------------
-
-                                        let tabs_rect = egui::Rect::from_min_size(
-                                            topbar_rect.min + egui::vec2(0.0, 4.0),
-                                            egui::vec2(topbar_rect.width(), 24.0),
-                                        );
-
-                                        let scroll_to_id = self.pending_tab_scroll_id;
-
-                                        ui.scope_builder(
-                                            egui::UiBuilder::new().max_rect(tabs_rect),
-                                            |ui| {
-                                                tabs_action = Some(draw_tabs(
-                                                    ui,
-                                                    &self.i18n,
-                                                    &self.tab_infos_cache,
-                                                    self.tab_scroll_offset,
-                                                    active_id,
-                                                    &palette,
-                                                    self.hwnd,
-                                                    scroll_to_id,
-                                                    drag_active,
-                                                    drag_hover_target.clone(),
-                                                ));
-                                            },
-                                        );
-
-                                        if scroll_to_id.is_some() {
-                                            self.pending_tab_scroll_id = None;
-                                        }
-
-                                        // -------------------------
-                                        // Window controls
-                                        // -------------------------
-
-                                        let controls_width = CAPTION_CONTROLS_WIDTH;
-
-                                        let viewport_rect = ui.ctx().viewport_rect();
-
-                                        let controls_rect = egui::Rect::from_min_size(
-                                            egui::pos2(
-                                                viewport_rect.right() - controls_width,
-                                                topbar_rect.top(),
-                                            ),
-                                            egui::vec2(controls_width, TITLE_BAR_HEIGHT),
-                                        );
-
-                                        ui.scope_builder(
-                                            egui::UiBuilder::new().max_rect(controls_rect),
-                                            |ui| {
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Min),
-                                                    |ui| {
-                                                        handle_draw_windows_buttons(&self.i18n, ui, self.hwnd, &palette);
-                                                    },
-                                                );
-                                            },
-                                        );
-                                    });
-                                    let container = egui::Frame::NONE
-                                        .stroke(egui::Stroke::NONE)
-                                        .fill(egui::Color32::TRANSPARENT)
-                                        .inner_margin(egui::Margin {
-                                            left: 3,
-                                            right: 0,
-                                            top: 0,
-                                            bottom: 0,
-                                        });
-
-                                    container.show(ui, |ui| {
-                                        if has_split {
-                                            let split_rect = ui.available_rect_before_wrap();
-                                            let (split_rect, _) = ui.allocate_exact_size(
-                                                split_rect.size(),
-                                                egui::Sense::hover(),
-                                            );
-                                            let split_width = split_rect.width();
-                                            let split_height = split_rect.height();
-                                            const SPLIT_GAP: f32 = 8.0;
-                                            let primary_width = ((split_width - SPLIT_GAP) * 0.5).floor();
-                                            let secondary_width =
-                                                (split_width - primary_width - SPLIT_GAP).max(0.0);
-                                            let primary_rect = egui::Rect::from_min_size(
-                                                split_rect.min,
-                                                egui::vec2(primary_width, split_height),
-                                            );
-
-                                            let secondary_rect = egui::Rect::from_min_size(
-                                                egui::pos2(
-                                                    primary_rect.right() + SPLIT_GAP,
-                                                    split_rect.top(),
-                                                ),
-                                                egui::vec2(secondary_width, split_height),
-                                            );
-
-                                            let (pointer_pos, primary_clicked) = ui.ctx().input(|i| {
-                                                (
-                                                    i.pointer.interact_pos(),
-                                                    i.pointer.primary_clicked(),
-                                                )
-                                            });
-
-                                            if primary_clicked {
-                                                if let Some(pos) = pointer_pos {
-                                                    let in_primary = primary_rect.contains(pos);
-                                                    let in_secondary = secondary_rect.contains(pos);
-
-                                                    if in_primary {
-                                                        self.focused_split = SplitSide::Primary;
-                                                    } else if in_secondary {
-                                                        self.focused_split = SplitSide::Secondary;
-                                                    }
-                                                }
-                                            }
-
-                                            let primary_focused = self.focused_split == SplitSide::Primary;
-                                            let secondary_focused = !primary_focused;
-
-                                            ui.scope_builder(
-                                                egui::UiBuilder::new().max_rect(primary_rect),
-                                                |ui| {
-                                                ui.set_clip_rect(primary_rect);
-                                                ui.push_id("pane_0", |ui| {
-                                                    ui.allocate_ui_with_layout(
-                                                        ui.available_size(),
-                                                        egui::Layout::top_down(egui::Align::Min),
-                                                        |ui| {
-                                                            if primary_focused {
-                                                                let accent_rect =
-                                                                    ui.available_rect_before_wrap();
-                                                                ui.painter().hline(
-                                                                    accent_rect.x_range(),
-                                                                    accent_rect.top(),
-                                                                    egui::Stroke::new(
-                                                                        2.0,
-                                                                        palette.borders_active,
-                                                                    ),
-                                                                );
-                                                            }
-                                                            ui.add_space(2.0);
-
-                                                            let tab_id = self.tabs[self.active_tab].id;
-                                                            let is_favorited = self
-                                                                .sidebar_state
-                                                                .favorites
-                                                                .iter()
-                                                                .any(|fav| {
-                                                                    fav.path
-                                                                        == self.tabs
-                                                                            [self.active_tab]
-                                                                            .primary_view
-                                                                            .nav
-                                                                            .current
-                                                                });
-                                                            let (a, b) = draw_tab_content(
-                                                                ui,
-                                                                &self.i18n,
-                                                                &icon_cache,
-                                                                &palette,
-                                                                self.hwnd,
-                                                                &mut self.tabs[self.active_tab]
-                                                                    .primary_view,
-                                                                tab_id,
-                                                                is_favorited,
-                                                                &self.folder_sizes,
-                                                                self.clipboard_has_files,
-                                                                &self.clipboard_set,
-                                                                self.clipboard_is_cut,
-                                                                self.settings_window
-                                                                    .current_settings
-                                                                    .show_hidden_files_folders,
-                                                                self.settings_window
-                                                                    .current_settings
-                                                                    .show_item_viewer_icons,
-                                                                self.settings_window.current_settings.extra_actions_bar,
-                                                                &mut self.rename_state,
-                                                                &mut self.file_type_cache,
-                                                                &mut self.file_size_text_cache,
-                                                                &mut self.folder_size_text_cache,
-                                                                &mut self.drive_size_text_cache,
-                                                                &mut self.external_drag_to_internal_hover,
-                                                                drag_active,
-                                                                native_inbound_drag_active,
-                                                                drag_hover_target.clone(),
-                                                                &mut self.tags_state,
-                                                                &mut self.theme_customizer,
-                                                                &mut self.settings_window,
-                                                                &mut drop_targets,
-                                                                primary_focused,
-                                                            );
-                                                            tabbar_action = a;
-                                                            pending_action = b;
-                                                            let snapshot =
-                                                                directory_settings_snapshot_for_view(
-                                                                    &self.tabs[self.active_tab]
-                                                                        .primary_view,
-                                                                );
-                                                            let _ =
-                                                                persist_directory_settings_snapshot(
-                                                                    &mut self
-                                                                        .settings_window
-                                                                        .current_settings
-                                                                        .directory_settings,
-                                                                    snapshot,
-                                                                );
-                                                        },
-                                                    );
-                                                });
-                                            });
-
-                                            ui.scope_builder(
-                                                egui::UiBuilder::new().max_rect(secondary_rect),
-                                                |ui| {
-                                                ui.set_clip_rect(secondary_rect);
-                                                ui.push_id("pane_1", |ui| {
-                                                    ui.allocate_ui_with_layout(
-                                                        ui.available_size(),
-                                                        egui::Layout::top_down(egui::Align::Min),
-                                                        |ui| {
-                                                            if secondary_focused {
-                                                                let accent_rect =
-                                                                    ui.available_rect_before_wrap();
-                                                                ui.painter().hline(
-                                                                    accent_rect.x_range(),
-                                                                    accent_rect.top(),
-                                                                    egui::Stroke::new(
-                                                                        2.0,
-                                                                        palette.borders_active,
-                                                                    ),
-                                                                );
-                                                            }
-                                                            ui.add_space(2.0);
-
-                                                            let tab_id = self.tabs[self.active_tab].id;
-                                                            let is_favorited = self.tabs
-                                                                [self.active_tab]
-                                                                .split_view
-                                                                .as_ref()
-                                                                .map(|v| {
-                                                                    self.sidebar_state
-                                                                        .favorites
-                                                                        .iter()
-                                                                        .any(|fav| {
-                                                                            fav.path
-                                                                                == v.nav.current
-                                                                        })
-                                                                })
-                                                                .unwrap_or(false);
-                                                            let (a, b) = draw_tab_content(
-                                                                ui,
-                                                                &self.i18n,
-                                                                &icon_cache,
-                                                                &palette,
-                                                                self.hwnd,
-                                                                self.tabs[self.active_tab]
-                                                                    .split_view
-                                                                    .as_mut()
-                                                                    .unwrap(),
-                                                                tab_id,
-                                                                is_favorited,
-                                                                &self.folder_sizes,
-                                                                self.clipboard_has_files,
-                                                                &self.clipboard_set,
-                                                                self.clipboard_is_cut,
-                                                                self.settings_window
-                                                                    .current_settings
-                                                                    .show_hidden_files_folders,
-                                                                self.settings_window
-                                                                    .current_settings
-                                                                    .show_item_viewer_icons,
-                                                                self.settings_window.current_settings.extra_actions_bar,
-                                                                &mut self.rename_state,
-                                                                &mut self.file_type_cache,
-                                                                &mut self.file_size_text_cache,
-                                                                &mut self.folder_size_text_cache,
-                                                                &mut self.drive_size_text_cache,
-                                                                &mut self.external_drag_to_internal_hover,
-                                                                drag_active,
-                                                                native_inbound_drag_active,
-                                                                drag_hover_target.clone(),
-                                                                &mut self.tags_state,
-                                                                &mut self.theme_customizer,
-                                                                &mut self.settings_window,
-                                                                &mut drop_targets,
-                                                                secondary_focused,
-                                                            );
-                                                            secondary_tabbar_action = a;
-                                                            secondary_pending_action = b;
-                                                            let snapshot =
-                                                                directory_settings_snapshot_for_view(
-                                                                    self.tabs[self.active_tab]
-                                                                        .split_view
-                                                                        .as_ref()
-                                                                        .unwrap(),
-                                                                );
-                                                            let _ =
-                                                                persist_directory_settings_snapshot(
-                                                                    &mut self
-                                                                        .settings_window
-                                                                        .current_settings
-                                                                        .directory_settings,
-                                                                    snapshot,
-                                                                );
-                                                        },
-                                                    );
-                                                });
-                                            });
-                                        } else {
-                                            let tab_id = self.tabs[self.active_tab].id;
-                                            let is_favorited =
-                                                self.sidebar_state.favorites.iter().any(|fav| {
-                                                    fav.path
-                                                        == self.tabs[self.active_tab]
-                                                            .primary_view
-                                                            .nav
-                                                            .current
-                                                });
-                                            let (a, b) = draw_tab_content(
-                                                ui,
-                                                &self.i18n,
-                                                &icon_cache,
-                                                &palette,
-                                                self.hwnd,
-                                                &mut self.tabs[self.active_tab].primary_view,
-                                                tab_id,
-                                                is_favorited,
-                                                &self.folder_sizes,
-                                                self.clipboard_has_files,
-                                                &self.clipboard_set,
-                                                self.clipboard_is_cut,
-                                                self.settings_window
-                                                    .current_settings
-                                                    .show_hidden_files_folders,
-                                                self.settings_window
-                                                    .current_settings
-                                                    .show_item_viewer_icons,
-                                                self.settings_window.current_settings.extra_actions_bar,
-                                                &mut self.rename_state,
-                                                &mut self.file_type_cache,
-                                                &mut self.file_size_text_cache,
-                                                &mut self.folder_size_text_cache,
-                                                &mut self.drive_size_text_cache,
-                                                &mut self.external_drag_to_internal_hover,
-                                                drag_active,
-                                                native_inbound_drag_active,
-                                                drag_hover_target.clone(),
-                                                &mut self.tags_state,
-                                                &mut self.theme_customizer,
-                                                &mut self.settings_window,
-                                                &mut drop_targets,
-                                                true,
-                                            );
-                                            tabbar_action = a;
-                                            pending_action = b;
-                                            let snapshot =
-                                                directory_settings_snapshot_for_view(
-                                                    &self.tabs[self.active_tab].primary_view,
-                                                );
-                                            let _ = persist_directory_settings_snapshot(
-                                                &mut self
-                                                    .settings_window
-                                                    .current_settings
-                                                    .directory_settings,
-                                                snapshot,
-                                            );
-                                        }
-                                    });
-                                },
-                            );
-                        } else if draw_tags(
-                            ui,
-                            &self.i18n,
-                            &icon_cache,
-                            &palette,
-                            self.hwnd,
-                            &mut self.tags_state,
-                        ) {
-                            tags_changed = true;
-                        }
-
-                        if let Some(tags_action) = self.tags_state.pending_action.take() {
-                            pending_action = Some(tags_action);
-                        }
-
-                        if draw_delete_confirmation_popup(
-                            ui.ctx(),
-                            &self.i18n,
-                            &palette,
-                            &mut self.tags_state,
-                        ) {
-                            tags_changed = true;
-                        }
+                // ---- Navigation pane ----
+                let pane_w = self
+                    .sidebar_state
+                    .sidebar_default_width
+                    .clamp(120.0, (body.width() - 200.0).max(120.0));
+                let pane_rect =
+                    egui::Rect::from_min_size(body.min, egui::vec2(pane_w, body.height()));
+                let quick_access = crate::core::quick_access::items(ui.ctx());
+                let drives = crate::core::drives::get_drive_infos();
+                let current = self.tabs[self.active_tab]
+                    .view(focused_side)
+                    .nav
+                    .current
+                    .clone();
+                let nav_drag_sources: Option<Vec<PathBuf>> = {
+                    let tab = &self.tabs[self.active_tab];
+                    std::iter::once(&tab.primary_view)
+                        .chain(tab.split_view.as_ref())
+                        .find(|view| view.drag_state.active)
+                        .map(|view| view.drag_state.source_items.clone())
+                };
+                sidebar_action = Some(draw_nav_pane(
+                    ui,
+                    pane_rect,
+                    &xc,
+                    &icon_cache,
+                    &current,
+                    &quick_access,
+                    &drives,
+                    &mut pane_state,
+                    NavPaneDrag {
+                        sources: nav_drag_sources.as_deref(),
+                        hover_target: drag_hover_target
+                            .as_deref()
+                            .filter(|_| native_inbound_drag_active),
                     },
+                    &mut drop_targets,
+                ));
+
+                // Pane splitter
+                let split_rect = egui::Rect::from_min_size(
+                    egui::pos2(pane_rect.right() - 3.0, body.top()),
+                    egui::vec2(6.0, body.height()),
+                );
+                let split_resp = ui.interact(
+                    split_rect,
+                    egui::Id::new("sx_pane_splitter"),
+                    egui::Sense::drag(),
+                );
+                if split_resp.hovered() || split_resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if split_resp.dragged() {
+                    self.sidebar_state.sidebar_default_width =
+                        (self.sidebar_state.sidebar_default_width + split_resp.drag_delta().x)
+                            .clamp(120.0, (body.width() - 200.0).max(120.0));
+                }
+
+                // ---- Preview pane (right) ----
+                let preview_w = if preview_open {
+                    (body.width() * 0.28).clamp(220.0, 480.0)
+                } else {
+                    0.0
+                };
+                let content_rect = egui::Rect::from_min_max(
+                    egui::pos2(pane_rect.right() + xs::LIST_LEFT_MARGIN, body.top()),
+                    egui::pos2(body.right() - preview_w, body.bottom()),
+                );
+                if preview_open {
+                    let preview_rect = egui::Rect::from_min_max(
+                        egui::pos2(body.right() - preview_w, body.top()),
+                        body.right_bottom(),
+                    );
+                    let view = self.tabs[self.active_tab].view_mut(focused_side);
+                    crate::gui::windows::containers::explorer_preview::draw_preview_pane(
+                        ui,
+                        preview_rect,
+                        view,
+                        &xc,
+                        &icon_cache,
+                    );
+                }
+
+                // ---- File list ----
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                    ui.set_clip_rect(content_rect);
+                    if self.display_file_explorer {
+                        if has_split {
+                            const SPLIT_GAP: f32 = 8.0;
+                            let half = ((content_rect.width() - SPLIT_GAP) * 0.5).floor();
+                            let primary_rect = egui::Rect::from_min_size(
+                                content_rect.min,
+                                egui::vec2(half, content_rect.height()),
+                            );
+                            let secondary_rect = egui::Rect::from_min_max(
+                                egui::pos2(primary_rect.right() + SPLIT_GAP, content_rect.top()),
+                                content_rect.right_bottom(),
+                            );
+                            let (pointer_pos, clicked) = ui
+                                .ctx()
+                                .input(|i| (i.pointer.interact_pos(), i.pointer.primary_clicked()));
+                            if clicked {
+                                if let Some(pos) = pointer_pos {
+                                    if primary_rect.contains(pos) {
+                                        self.focused_split = SplitSide::Primary;
+                                    } else if secondary_rect.contains(pos) {
+                                        self.focused_split = SplitSide::Secondary;
+                                    }
+                                }
+                            }
+                            let primary_focused = self.focused_split == SplitSide::Primary;
+                            for (side, rect, focused) in [
+                                (SplitSide::Primary, primary_rect, primary_focused),
+                                (SplitSide::Secondary, secondary_rect, !primary_focused),
+                            ] {
+                                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                    ui.set_clip_rect(rect);
+                                    if focused {
+                                        ui.painter().hline(
+                                            rect.x_range(),
+                                            rect.top() + 1.0,
+                                            egui::Stroke::new(2.0, xc.accent),
+                                        );
+                                    }
+                                    let (a, b) = self.draw_view_content(
+                                        ui,
+                                        &icon_cache,
+                                        &palette,
+                                        side,
+                                        focused,
+                                        drag_active,
+                                        native_inbound_drag_active,
+                                        drag_hover_target.clone(),
+                                        &mut drop_targets,
+                                    );
+                                    // The shared navigation row owns breadcrumb actions;
+                                    // keep only drops onto this pane's breadcrumbs.
+                                    let _ = a;
+                                    if side == SplitSide::Primary {
+                                        pending_action = b.or(pending_action.take());
+                                    } else {
+                                        secondary_pending_action = b;
+                                    }
+                                });
+                            }
+                        } else {
+                            let (_a, b) = self.draw_view_content(
+                                ui,
+                                &icon_cache,
+                                &palette,
+                                SplitSide::Primary,
+                                true,
+                                drag_active,
+                                native_inbound_drag_active,
+                                drag_hover_target.clone(),
+                                &mut drop_targets,
+                            );
+                            pending_action = b;
+                        }
+                    } else if draw_tags(
+                        ui,
+                        &self.i18n,
+                        &icon_cache,
+                        &palette,
+                        self.hwnd,
+                        &mut self.tags_state,
+                    ) {
+                        tags_changed = true;
+                    }
+
+                    if let Some(tags_action) = self.tags_state.pending_action.take() {
+                        pending_action = Some(tags_action);
+                    }
+                    if draw_delete_confirmation_popup(
+                        ui.ctx(),
+                        &self.i18n,
+                        &palette,
+                        &mut self.tags_state,
+                    ) {
+                        tags_changed = true;
+                    }
+                });
+
+                // ---- Status bar ----
+                status_mode = draw_status_bar(
+                    ui,
+                    status_rect,
+                    self.tabs[self.active_tab].view(focused_side),
+                    &xc,
                 );
             });
+
+        // Apply command-bar / status-bar requests that are not plain navigation actions.
+        if let Some(out) = cmd_out {
+            if out.toggle_preview {
+                preview_open = !preview_open;
+            }
+            if out.toggle_compact {
+                xs::set_compact_view(!xs::compact_view());
+            }
+            if out.toggle_hidden {
+                let s = &mut self.settings_window.current_settings;
+                s.show_hidden_files_folders = !s.show_hidden_files_folders;
+                self.save_app_settings_to_disk();
+                self.load_path();
+            }
+            if let Some(mode) = out.set_display_mode {
+                self.tabs[self.active_tab]
+                    .view_mut(focused_side)
+                    .display_mode = mode;
+            }
+            if let Some(size) = out.set_icon_size {
+                let view = self.tabs[self.active_tab].view_mut(focused_side);
+                view.display_mode =
+                    crate::gui::windows::containers::structs::ItemViewerDisplayMode::Gallery;
+                view.gallery_state.set_thumbnail_size(size);
+            }
+            if let Some(by) = out.set_group_by {
+                let view = self.tabs[self.active_tab].view_mut(focused_side);
+                crate::gui::windows::containers::grouping::set_group_by_for(&view.nav.current, by);
+                view.item_viewer_filter_state.dirty = true;
+            }
+            if let Some(command) = out.context_command {
+                self.run_context_command(command);
+            }
+            if out.open_terminal {
+                let dir = self.tabs[self.active_tab]
+                    .view(focused_side)
+                    .nav
+                    .current
+                    .clone();
+                crate::gui::windows::containers::itemviewer_navbar::open_default_terminal(&dir);
+            }
+            if let Some(item) = out.item {
+                if pending_action.is_none() && focused_side == SplitSide::Primary {
+                    pending_action = Some(item);
+                } else if secondary_pending_action.is_none() {
+                    secondary_pending_action = Some(item);
+                }
+            }
+            topbar_action = Some(out.topbar);
+        }
+        if let Some(mode) = status_mode {
+            self.tabs[self.active_tab]
+                .view_mut(focused_side)
+                .display_mode = mode;
+        }
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(nav_state_id, nav_state);
+            d.insert_temp(pane_state_id, pane_state);
+            d.insert_temp(preview_id, preview_open);
         });
 
         if let Some(backend) = self.dragdrop.as_ref() {
             backend.update_drop_targets(drop_targets.clone());
+        }
+
+        if !native_drag_active && self.ole_drag_countdown.is_none() {
+            self.draw_internal_drag_image(
+                ui.ctx(),
+                &icon_cache,
+                &drop_targets,
+                sidebar_action.as_ref(),
+            );
         }
 
         // ItemViewer emits the drop action itself when the source and target
@@ -1178,6 +1181,9 @@ impl eframe::App for MainWindow {
         }
 
         let primary_drag_active = self.tabs[self.active_tab].primary_view.drag_state.active;
+        if !primary_drag_active {
+            self.ole_drag_countdown = None;
+        }
         if pending_action.is_none() && primary_drag_active && !native_drag_active {
             let pointer_inside = if let Some(hwnd) = self.hwnd {
                 unsafe {
@@ -1210,7 +1216,18 @@ impl eframe::App for MainWindow {
                 true
             };
 
-            if !pointer_inside {
+            /* Windows' drag loop blocks painting, so the window first presents one frame
+            without SExplorer's own drag image, then hands the drag to Windows. */
+            self.ole_drag_countdown = match (pointer_inside, self.ole_drag_countdown) {
+                (true, _) => None,
+                (false, None) => Some(2),
+                (false, Some(n)) => Some(n.saturating_sub(1)),
+            };
+            if self.ole_drag_countdown.is_some_and(|n| n > 0) {
+                ui.ctx().request_repaint();
+            }
+            if !pointer_inside && self.ole_drag_countdown == Some(0) {
+                self.ole_drag_countdown = None;
                 if let Some(backend) = self.dragdrop.as_ref() {
                     if backend.begin_file_drag(
                         &self.tabs[self.active_tab]
@@ -1319,15 +1336,14 @@ impl eframe::App for MainWindow {
                 .and_then(|backend| backend.poll_command())
             {
                 pending_action = Some(match command {
-                    crate::gui::dragdrop::NativeDropCommand::ImportFiles(paths) => {
-                        ItemViewerAction::FilesDropped(paths)
-                    }
-                    crate::gui::dragdrop::NativeDropCommand::MoveFiles {
+                    crate::gui::dragdrop::NativeDropCommand::TransferFiles {
                         sources,
                         target_dir,
-                    } => ItemViewerAction::MoveItems {
+                        effect,
+                    } => ItemViewerAction::TransferItems {
                         sources,
                         target_dir,
+                        effect,
                     },
                 });
             }
@@ -1345,11 +1361,6 @@ impl eframe::App for MainWindow {
         self.focused_split = restore_focus;
         if draw_tag_picker_popup(ui.ctx(), &self.i18n, &palette, &mut self.tags_state) {
             tags_changed = true;
-        }
-        if let Some(state) = &self.file_op {
-            if state.started {
-                draw_file_op_window(ui.ctx(), &self.i18n, &palette, state);
-            }
         }
         handle_draw_customizetheme_window(
             &mut self.i18n,
@@ -1382,6 +1393,10 @@ impl eframe::App for MainWindow {
                         &sort_keys,
                         &tag_counts,
                     );
+                    self.active_tab_mut()
+                        .view_mut(side)
+                        .item_viewer_filter_state
+                        .dirty = true;
                 }
             }
         }
@@ -1395,6 +1410,136 @@ impl eframe::App for MainWindow {
         self.flush_pending_column_settings_save(ui.ctx());
 
         self.icon_cache = Some(icon_cache);
+    }
+}
+
+// SExplorer: copies the command bar's requests into the navigation row's action.
+fn merge_nav_actions(into: &mut ItemViewerNavBarAction, from: &ItemViewerNavBarAction) {
+    if from.create_folder {
+        into.create_folder = true;
+    }
+    if from.create_file {
+        into.create_file = true;
+    }
+    if from.context_action.is_some() {
+        into.context_action = from.context_action.clone();
+    }
+    if from.rename_path.is_some() {
+        into.rename_path = from.rename_path.clone();
+    }
+    if from.refresh_current_directory {
+        into.refresh_current_directory = true;
+    }
+    if from.nav_to.is_some() && into.nav_to.is_none() {
+        into.nav_to = from.nav_to.clone();
+    }
+}
+
+impl MainWindow {
+    /// SExplorer: draws one view's file list (no breadcrumb bar or status bar;
+    /// the Explorer chrome draws those once for the whole window).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_view_content(
+        &mut self,
+        ui: &mut egui::Ui,
+        icon_cache: &IconCache,
+        palette: &crate::gui::theme::ThemePalette,
+        side: SplitSide,
+        is_focused: bool,
+        drag_active: bool,
+        native_inbound_drag_active: bool,
+        drag_hover_target: Option<PathBuf>,
+        drop_targets: &mut DropTargets,
+    ) -> (Option<ItemViewerNavBarAction>, Option<ItemViewerAction>) {
+        let tab_id = self.tabs[self.active_tab].id;
+        let current = self.tabs[self.active_tab].view(side).nav.current.clone();
+        // SExplorer: Home shows Explorer's Quick access tiles and recent files.
+        if current.to_string_lossy() == crate::core::fs::MY_HOME_PATH {
+            let rect = ui.max_rect();
+            let xc = xs::colors(self.theme == ThemeMode::Dark);
+            let a = crate::gui::windows::containers::explorer_chrome::draw_home_page(
+                ui, rect, &xc, icon_cache,
+            );
+            return (None, a);
+        }
+        // SExplorer: This PC shows Explorer's drive tiles.
+        if current.to_string_lossy() == crate::core::fs::MY_PC_PATH {
+            let hwnd = self.hwnd;
+            let rect = ui.max_rect();
+            let xc = xs::colors(self.theme == ThemeMode::Dark);
+            let view = self.tabs[self.active_tab].view_mut(side);
+            let a = crate::gui::windows::containers::explorer_chrome::draw_this_pc_tiles(
+                ui, rect, view, &xc, icon_cache, hwnd,
+            );
+            let _ = (
+                palette,
+                is_focused,
+                drag_active,
+                native_inbound_drag_active,
+                &drag_hover_target,
+                &drop_targets,
+            );
+            return (None, a);
+        }
+        let is_favorited = self
+            .sidebar_state
+            .favorites
+            .iter()
+            .any(|fav| fav.path == current);
+        let show_hidden = self
+            .settings_window
+            .current_settings
+            .show_hidden_files_folders;
+        let show_icons = self.settings_window.current_settings.show_item_viewer_icons;
+        let extra_actions_bar = self.settings_window.current_settings.extra_actions_bar;
+        let view = match side {
+            SplitSide::Primary => &mut self.tabs[self.active_tab].primary_view,
+            SplitSide::Secondary => match self.tabs[self.active_tab].split_view.as_mut() {
+                Some(v) => v,
+                None => return (None, None),
+            },
+        };
+        let result = draw_tab_content(
+            ui,
+            &self.i18n,
+            icon_cache,
+            palette,
+            self.hwnd,
+            view,
+            tab_id,
+            is_favorited,
+            &self.folder_sizes,
+            self.clipboard_has_files,
+            &self.clipboard_set,
+            self.clipboard_is_cut,
+            show_hidden,
+            show_icons,
+            extra_actions_bar,
+            &mut self.rename_state,
+            &mut self.file_type_cache,
+            &mut self.file_size_text_cache,
+            &mut self.folder_size_text_cache,
+            &mut self.drive_size_text_cache,
+            &mut self.external_drag_to_internal_hover,
+            drag_active,
+            native_inbound_drag_active,
+            drag_hover_target,
+            &mut self.tags_state,
+            &mut self.theme_customizer,
+            &mut self.settings_window,
+            drop_targets,
+            is_focused,
+            true,
+        );
+        /* Every change to how this folder is shown (sort, view, icon size, group by,
+        columns) lands here on the next frame; it is written to disk after a short
+        quiet period so a column drag does not save every frame. */
+        let snapshot = directory_settings_snapshot_for_view(self.tabs[self.active_tab].view(side));
+        if persist_directory_settings_snapshot(&mut self.settings_window.current_settings, snapshot)
+        {
+            self.save_or_defer_column_settings_to_disk(false);
+        }
+        result
     }
 }
 

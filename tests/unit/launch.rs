@@ -85,3 +85,29 @@ fn normalizes_virtual_paths_before_directory_validation() {
         ]
     );
 }
+
+#[test]
+fn parses_background_and_quit() {
+    let options = parse_args(["SExplorer.exe", "--background"]).unwrap();
+    assert!(options.background && !options.quit && options.paths.is_empty());
+    let options = parse_args(["SExplorer.exe", "--quit"]).unwrap();
+    assert!(options.quit && !options.background);
+}
+
+#[test]
+fn a_plain_launch_is_forwarded_as_an_open_with_no_folders() {
+    assert_eq!(decode_paths(&encode_paths(&[])), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn forwarded_folders_arrive_in_order() {
+    let dir = std::env::temp_dir();
+    let paths = vec![PathBuf::from(MY_HOME_PATH), dir.clone()];
+    assert_eq!(decode_paths(&encode_paths(&paths)), paths);
+}
+
+#[test]
+fn a_forwarded_folder_that_no_longer_exists_is_dropped() {
+    let gone = std::env::temp_dir().join("sexplorer-no-such-folder-7c2e");
+    assert_eq!(decode_paths(&encode_paths(&[gone])), Vec::<PathBuf>::new());
+}

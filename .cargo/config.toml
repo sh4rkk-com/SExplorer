@@ -1,0 +1,7 @@
+# Link the Visual C++ runtime into the exe, so SExplorer runs as a single portable
+# file on PCs without the VC++ Redistributable and needs no install or admin rights.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

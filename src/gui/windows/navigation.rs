@@ -29,6 +29,10 @@ impl Navigation {
         }
     }
 
+    pub fn is_home(&self) -> bool {
+        self.current.to_string_lossy() == crate::core::fs::MY_HOME_PATH
+    }
+
     pub fn is_recycle_bin(&self) -> bool {
         self.current.to_string_lossy() == MY_RECYCLE_BIN_PATH
     }
@@ -39,7 +43,7 @@ impl Navigation {
             return None;
         }
 
-        if self.is_recycle_bin() {
+        if self.is_recycle_bin() || self.is_home() {
             return None;
         }
 
@@ -75,7 +79,7 @@ impl Navigation {
             return;
         }
 
-        if self.is_recycle_bin() {
+        if self.is_recycle_bin() || self.is_home() {
             return;
         }
 

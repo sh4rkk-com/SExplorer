@@ -20,8 +20,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver as StdReceiver;
 
 #[derive(Default)]
@@ -92,6 +90,11 @@ pub struct TabView {
     pub files: Vec<FileItem>,
     pub drag_state: DragState,
     pub is_loading: bool,
+    /* The folder `files` was listed from. Reloading that same folder (after a drop,
+    a rename, a change on disk) collects the new listing in `staged_files` and swaps
+    it in once complete, so the view never empties and icons never flash. */
+    pub loaded_path: Option<PathBuf>,
+    pub staged_files: Option<Vec<FileItem>>,
     pub rx: Option<Receiver<FileItem>>,
     pub directory_change_rx: Option<Receiver<()>>,
     pub directory_watcher: Option<RecommendedWatcher>,
@@ -132,6 +135,8 @@ impl TabView {
             files: Vec::new(),
             drag_state: DragState::default(),
             is_loading: false,
+            loaded_path: None,
+            staged_files: None,
             rx: None,
             directory_change_rx: None,
             directory_watcher: None,
@@ -175,6 +180,10 @@ pub enum GalleryThumbnailSize {
     Medium,
     Large,
     ExtraLarge,
+    /* Appended so saved folder settings keep their meaning. */
+    List,
+    Tiles,
+    Content,
 }
 
 impl Default for GalleryThumbnailSize {
@@ -186,8 +195,9 @@ impl Default for GalleryThumbnailSize {
 impl GalleryThumbnailSize {
     pub fn pixel_size(self) -> f32 {
         match self {
-            Self::ExtraSmall => 24.0,
-            Self::Small => 48.0,
+            Self::ExtraSmall | Self::List => 16.0,
+            Self::Small | Self::Tiles => 48.0,
+            Self::Content => 32.0,
             Self::Medium => 96.0,
             Self::Large => 128.0,
             Self::ExtraLarge => 256.0,
@@ -201,6 +211,9 @@ impl GalleryThumbnailSize {
             Self::Medium => "Medium",
             Self::Large => "Large",
             Self::ExtraLarge => "Extra Large",
+            Self::List => "List",
+            Self::Tiles => "Tiles",
+            Self::Content => "Content",
         }
     }
 }
@@ -231,6 +244,7 @@ impl GalleryState {
             GalleryThumbnailSize::Medium => 8.0,
             GalleryThumbnailSize::Large => 12.0,
             GalleryThumbnailSize::ExtraLarge => 16.0,
+            _ => 0.0,
         };
         self.thumbnail_padding = match size {
             GalleryThumbnailSize::ExtraSmall => 0.0,
@@ -238,6 +252,7 @@ impl GalleryState {
             GalleryThumbnailSize::Medium => 6.0,
             GalleryThumbnailSize::Large => 8.0,
             GalleryThumbnailSize::ExtraLarge => 10.0,
+            _ => 0.0,
         };
     }
 }
@@ -708,13 +723,12 @@ fn sanitize_column_sizes(sizes: Vec<f32>, defaults: &[f32]) -> Vec<f32> {
 }
 
 fn default_file_column_order() -> Vec<ItemViewerHeaderColumn> {
+    // SExplorer: File Explorer's default Details columns.
     vec![
         ItemViewerHeaderColumn::Name,
+        ItemViewerHeaderColumn::Modified,
         ItemViewerHeaderColumn::Type,
         ItemViewerHeaderColumn::Size,
-        ItemViewerHeaderColumn::Tags,
-        ItemViewerHeaderColumn::Modified,
-        ItemViewerHeaderColumn::Created,
     ]
 }
 
@@ -887,6 +901,10 @@ pub struct SidebarAction {
     pub select_favorite: Option<PathBuf>,
     pub reorder: Option<(usize, usize)>, // from_idx, to_idx
     pub move_files_to_sidebar_dir: Option<PathBuf>,
+    pub context: Option<crate::gui::windows::containers::enums::ItemViewerContextAction>,
+    pub open_new_window: Option<PathBuf>,
+    pub show_more_options: Option<PathBuf>,
+    pub drop_hover: Option<crate::gui::windows::containers::explorer_chrome::NavDropHover>,
 }
 
 #[derive(Default)]
@@ -964,6 +982,10 @@ pub struct FilterState {
     pub last_show_hidden_files_folders: bool,
     pub cached_indices: Vec<usize>,
     pub dirty: bool,
+    /* Group-by headers over cached_indices (empty when not grouped). */
+    pub groups: Vec<crate::gui::windows::containers::grouping::GroupSpan>,
+    pub collapsed_groups: HashSet<String>,
+    pub last_group_by: Option<crate::gui::windows::containers::grouping::GroupBy>,
 }
 
 impl Default for FilterState {
@@ -978,6 +1000,9 @@ impl Default for FilterState {
             last_show_hidden_files_folders: false,
             cached_indices: Vec::new(),
             dirty: true,
+            groups: Vec::new(),
+            collapsed_groups: HashSet::new(),
+            last_group_by: None,
         }
     }
 }
@@ -1003,6 +1028,7 @@ pub enum FileOpCompletion {
     // Delete: prune tags for paths that are actually gone, then reload.
     Delete {
         paths: Vec<PathBuf>,
+        recycled: bool,
     },
     // Clipboard paste: remap tags if it was a cut, reselect the pasted items.
     Paste {
@@ -1011,16 +1037,17 @@ pub enum FileOpCompletion {
         before_entries: HashSet<PathBuf>,
         is_cut: bool,
     },
+    /* Undo or redo: records the step back the other way once its effect is known. */
+    Undo {
+        op: crate::core::undo::UndoOp,
+        redo: bool,
+    },
 }
 
 // UI-side state for an in-flight background file operation and its progress window.
 pub struct FileOpState {
     pub rx: Receiver<FileOpProgress>,
-    pub cancel: Arc<AtomicBool>,
-    // i18n key for the window title (e.g. `delete_progress_title`).
-    pub title_key: &'static str,
     pub completion: FileOpCompletion,
-    pub started: bool,
     pub total: u32,
     pub done: u32,
     pub current_item: String,

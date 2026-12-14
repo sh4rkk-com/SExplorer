@@ -318,7 +318,7 @@ fn stamp_text(exe: &str, driver_modified: u64, driver_size: u64) -> String {
 fn marker_path() -> Option<std::path::PathBuf> {
     Some(
         dirs::data_local_dir()?
-            .join("ExplorerEden")
+            .join("SExplorer")
             .join("nvidia_profile.txt"),
     )
 }

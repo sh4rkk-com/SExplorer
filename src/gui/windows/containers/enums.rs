@@ -32,6 +32,9 @@ pub enum ItemViewerAction {
     FitAllColumns,
     CreateFolder,
     CreateFile,
+    CreateShellNew(crate::core::shell_settings::ShellNewEntry),
+    CreateShortcut,
+    CreateNewOfType(String),
     RefreshCurrentDirectory,
     OpenTerminal,
     MoveColumnLeft(ItemViewerHeaderColumn),
@@ -42,6 +45,13 @@ pub enum ItemViewerAction {
     Deselect(PathBuf),
     SelectAll,
     DeselectAll,
+    InvertSelection,
+    Undo,
+    Redo,
+    SetDisplayMode(crate::gui::windows::containers::structs::ItemViewerDisplayMode),
+    SetIconSize(crate::gui::windows::containers::structs::GalleryThumbnailSize),
+    SetGroupBy(crate::gui::windows::containers::grouping::GroupBy),
+    ShowShellMenu(PathBuf),
     RangeSelect(Vec<PathBuf>),
     Open(PathBuf),
     OpenWithDefault(Vec<PathBuf>),
@@ -56,6 +66,12 @@ pub enum ItemViewerAction {
     MoveItems {
         sources: Vec<PathBuf>,
         target_dir: PathBuf,
+    },
+    /* A drop from another program, with the move or copy already decided. */
+    TransferItems {
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+        effect: crate::core::utils::files::DropEffect,
     },
     ColumnSizesChanged {
         finished: bool,
@@ -77,4 +93,5 @@ pub enum ItemViewerContextAction {
         permanent: bool,
     },
     Properties(Vec<PathBuf>),
+    SetPinned(Vec<PathBuf>, bool),
 }

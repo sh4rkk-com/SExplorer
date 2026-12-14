@@ -50,6 +50,10 @@ fn tab_title_for(nav: &Navigation, i18n: &I18n) -> String {
         return i18n.tr("recycle_bin");
     }
 
+    if nav.is_home() {
+        return "Home".to_string();
+    }
+
     nav.current
         .file_name()
         .map(|n| n.to_string_lossy().to_string())

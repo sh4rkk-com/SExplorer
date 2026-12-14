@@ -1,5 +1,5 @@
 use crate::core::fs::FileItem;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
 use lru::LruCache;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -47,6 +47,8 @@ impl ThumbnailCacheKey {
 pub struct ThumbnailImage {
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
+    /* False when the shell gave the item's icon rather than a picture of it. */
+    pub is_thumbnail: bool,
 }
 
 struct ThumbnailEntry {
@@ -72,6 +74,10 @@ pub struct ThumbnailService {
     tx: Sender<ThumbnailResult>,
     rx: Receiver<ThumbnailResult>,
     pool: Arc<ThreadPool>,
+    /* Finished jobs wake the window themselves: the UI repaints only on events, so
+    a thumbnail that lands while the mouse is still would otherwise wait for the
+    next input before it shows. */
+    repaint: Option<egui::Context>,
 }
 
 impl Default for ThumbnailService {
@@ -82,7 +88,7 @@ impl Default for ThumbnailService {
 
 impl ThumbnailService {
     pub fn new(capacity: usize) -> Self {
-        let (tx, rx) = bounded(256);
+        let (tx, rx) = unbounded();
         let threads = num_cpus::get().clamp(2, 4);
         let pool = ThreadPoolBuilder::new()
             .num_threads(threads)
@@ -97,10 +103,14 @@ impl ThumbnailService {
             tx,
             rx,
             pool: Arc::new(pool),
+            repaint: None,
         }
     }
 
     pub fn pump_completed(&mut self, ctx: &egui::Context) {
+        if self.repaint.is_none() {
+            self.repaint = Some(ctx.clone());
+        }
         while let Ok(result) = self.rx.try_recv() {
             self.pending.remove(&result.key);
 
@@ -134,10 +144,17 @@ impl ThumbnailService {
             path: file.path.clone(),
         };
         let tx = self.tx.clone();
+        let repaint = self.repaint.clone();
+        let run = move || {
+            run_thumbnail_job(job, tx);
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        };
 
         match priority {
-            ThumbnailPriority::Visible => self.pool.spawn_fifo(move || run_thumbnail_job(job, tx)),
-            ThumbnailPriority::Nearby => self.pool.spawn(move || run_thumbnail_job(job, tx)),
+            ThumbnailPriority::Visible => self.pool.spawn_fifo(run),
+            ThumbnailPriority::Nearby => self.pool.spawn(run),
         }
     }
 
@@ -159,9 +176,18 @@ impl ThumbnailService {
                 color_image,
                 egui::TextureOptions::LINEAR,
             ));
+            /* The texture now holds the picture; the 256 KB pixel copy is not needed
+            again while the entry lives. */
+            entry.image.rgba = Vec::new();
         }
 
         entry.texture.clone()
+    }
+
+    pub fn is_thumbnail(&mut self, file: &FileItem) -> bool {
+        self.cache
+            .get_mut(&ThumbnailCacheKey::from_file(file))
+            .is_some_and(|entry| entry.image.is_thumbnail)
     }
 }
 
@@ -190,7 +216,9 @@ impl Drop for ComGuard {
 }
 
 fn run_thumbnail_job(job: ThumbnailJob, tx: Sender<ThumbnailResult>) {
-    let image = extract_thumbnail(&job.path).or_else(|_| decode_image_fallback(&job.path));
+    let image = shell_item_image(&job.path)
+        .or_else(|_| extract_thumbnail(&job.path))
+        .or_else(|_| decode_image_fallback(&job.path));
     let _ = tx.send(ThumbnailResult {
         key: job.key,
         image: image.ok(),
@@ -218,6 +246,93 @@ fn extract_thumbnail(path: &Path) -> Result<ThumbnailImage> {
     }
 
     Err(thumbnail_error("thumbnail unavailable"))
+}
+
+/* What File Explorer itself shows in its icon views: the item's thumbnail when it
+has one (images, videos, folders with contents), otherwise its jumbo icon. */
+/* The picture Explorer shows for an item: its thumbnail when it has one,
+otherwise its jumbo icon. When the shell only has a small icon it pads it
+onto a square, which is refused so the item keeps its regular shell icon
+instead of a dark tile. */
+fn shell_item_image(path: &Path) -> Result<ThumbnailImage> {
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+        SIIGBF_THUMBNAILONLY,
+    };
+
+    let _com = ComGuard::init()?;
+    let factory: IShellItemImageFactory = unsafe {
+        SHCreateItemFromParsingName(&HSTRING::from(path.to_string_lossy().as_ref()), None)?
+    };
+    let side = THUMBNAIL_SOURCE_SIZE as i32;
+    let size = SIZE { cx: side, cy: side };
+    if let Ok(hbitmap) =
+        unsafe { factory.GetImage(size, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY) }
+    {
+        return shell_bitmap_to_image(hbitmap, false);
+    }
+    let hbitmap = unsafe { factory.GetImage(size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) }?;
+    shell_bitmap_to_image(hbitmap, true).or_else(|_| {
+        /* The shell only had a small icon to frame: scale the icon resource up
+        instead, which is what Explorer's large views show. */
+        let (rgba, w, h) = crate::core::icons::icon_rgba_at_size(path, THUMBNAIL_SOURCE_SIZE)
+            .ok_or_else(|| thumbnail_error("no icon resource"))?;
+        Ok(ThumbnailImage {
+            size: [w as usize, h as usize],
+            rgba,
+            is_thumbnail: false,
+        })
+    })
+}
+
+fn shell_bitmap_to_image(hbitmap: HBITMAP, require_alpha: bool) -> Result<ThumbnailImage> {
+    use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HGDIOBJ};
+
+    let mut info = BITMAP::default();
+    let read = unsafe {
+        GetObjectW(
+            HGDIOBJ(hbitmap.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut info as *mut BITMAP as *mut _),
+        )
+    };
+    let result = if read == 0 {
+        Err(thumbnail_error("shell image has no bitmap header"))
+    } else {
+        hbitmap_to_rgba(
+            hbitmap,
+            SIZE {
+                cx: info.bmWidth,
+                cy: info.bmHeight.abs(),
+            },
+        )
+        .and_then(|mut image| {
+            image.is_thumbnail = !require_alpha;
+            if require_alpha {
+                let pixels = image.rgba.len() / 4;
+                let opaque = image.rgba.chunks_exact(4).filter(|px| px[3] == 255).count();
+                /* Fully opaque: a small icon padded onto a square. Almost empty: a small
+                icon centred in a frame. Neither is the large icon Explorer shows. */
+                if opaque == pixels || opaque * 25 < pixels {
+                    return Err(thumbnail_error("shell has no large icon for this item"));
+                }
+            }
+            /* The shell hands back premultiplied alpha; egui wants it straight. */
+            for px in image.rgba.chunks_exact_mut(4) {
+                let a = px[3] as u32;
+                if a > 0 && a < 255 {
+                    for c in &mut px[..3] {
+                        *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+                    }
+                }
+            }
+            Ok(image)
+        })
+    };
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+    }
+    result
 }
 
 struct ExtractedThumbnail {
@@ -321,6 +436,7 @@ fn hbitmap_to_rgba(hbitmap: HBITMAP, size: SIZE) -> Result<ThumbnailImage> {
     Ok(ThumbnailImage {
         size: [width, height],
         rgba,
+        is_thumbnail: true,
     })
 }
 
@@ -333,9 +449,14 @@ fn decode_image_fallback(path: &Path) -> Result<ThumbnailImage> {
     Ok(ThumbnailImage {
         size: [width as usize, height as usize],
         rgba: rgba.into_raw(),
+        is_thumbnail: true,
     })
 }
 
 fn thumbnail_error(message: &str) -> Error {
     Error::new(HRESULT(0x80004005u32 as i32), message)
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/thumbnails.rs"]
+mod tests;

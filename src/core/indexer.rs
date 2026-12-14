@@ -210,11 +210,30 @@ impl From<LegacyWindowSizeMode> for WindowSizeMode {
     }
 }
 
+/* SExplorer opens at a File Explorer-like 1050 x 620 unless the user picked a size.
+Settings saved while an older default was in force still hold that value, so it
+is read as "no choice made" and follows the current default. */
+pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1050.0, 620.0);
+const PREVIOUS_DEFAULT_WINDOW_SIZES: [(f32, f32); 2] = [(1200.0, 800.0), (1134.0, 616.0)];
+
 impl Default for WindowSizeMode {
     fn default() -> Self {
         Self::Custom {
-            width: 1200.0,
-            height: 800.0,
+            width: DEFAULT_WINDOW_SIZE.0,
+            height: DEFAULT_WINDOW_SIZE.1,
+        }
+    }
+}
+
+impl WindowSizeMode {
+    pub fn migrated(self) -> Self {
+        match self {
+            Self::Custom { width, height }
+                if PREVIOUS_DEFAULT_WINDOW_SIZES.contains(&(width, height)) =>
+            {
+                Self::default()
+            }
+            other => other,
         }
     }
 }
@@ -257,12 +276,11 @@ fn default_language() -> String {
 }
 
 fn default_item_viewer_file_column_order() -> Vec<ItemViewerHeaderColumn> {
+    // SExplorer: File Explorer's Details columns.
     vec![
+        ItemViewerHeaderColumn::Modified,
         ItemViewerHeaderColumn::Type,
         ItemViewerHeaderColumn::Size,
-        ItemViewerHeaderColumn::Tags,
-        ItemViewerHeaderColumn::Modified,
-        ItemViewerHeaderColumn::Created,
     ]
 }
 
@@ -285,11 +303,12 @@ fn default_recycle_bin_column_order() -> Vec<ItemViewerHeaderColumn> {
 }
 
 pub fn default_item_viewer_file_column_size() -> Vec<f32> {
-    vec![180.0, 60.0, 75.0, 100.0, 100.0, 100.0]
+    // SExplorer: Explorer's widths. Index order: Name, Type, Size, Tags, Modified, Created.
+    vec![260.0, 120.0, 80.0, 100.0, 144.0, 144.0]
 }
 
 pub fn default_item_viewer_drive_column_size() -> Vec<f32> {
-    vec![180.0, 120.0, 150.0]
+    vec![260.0, 150.0, 150.0]
 }
 
 pub fn default_recycle_bin_column_size() -> Vec<f32> {
@@ -319,7 +338,7 @@ fn default_next_tag_group_id() -> u64 {
 fn favorites_cache_path(drive: char) -> Option<PathBuf> {
     let base = dirs::data_local_dir()?;
     Some(
-        base.join("ExplorerEden")
+        base.join("SExplorer")
             .join("favorites")
             .join(format!("drive_{}.bin", drive)),
     )
@@ -327,17 +346,17 @@ fn favorites_cache_path(drive: char) -> Option<PathBuf> {
 
 fn settings_cache_path() -> Option<PathBuf> {
     let base = dirs::data_local_dir()?;
-    Some(base.join("ExplorerEden").join("settings.bin"))
+    Some(base.join("SExplorer").join("settings.bin"))
 }
 
 fn window_position_cache_path() -> Option<PathBuf> {
     let base = dirs::data_local_dir()?;
-    Some(base.join("ExplorerEden").join("window_position.bin"))
+    Some(base.join("SExplorer").join("window_position.bin"))
 }
 
 fn window_state_cache_path() -> Option<PathBuf> {
     let base = dirs::data_local_dir()?;
-    Some(base.join("ExplorerEden").join("window_state.bin"))
+    Some(base.join("SExplorer").join("window_state.bin"))
 }
 
 pub fn load_window_position_on_start() -> Option<(i32, i32)> {
@@ -379,12 +398,45 @@ pub fn save_window_was_maximized(was_maximized: bool) {
 
 fn theme_cache_path() -> Option<PathBuf> {
     let base = dirs::data_local_dir()?;
-    Some(base.join("ExplorerEden").join("theme.bin"))
+    Some(base.join("SExplorer").join("theme.bin"))
+}
+
+/* Group by choices live in their own file: settings.bin is postcard, which is
+positional, so a new field in its folder snapshots would make older files unreadable. */
+fn folder_groups_cache_path() -> Option<PathBuf> {
+    let base = dirs::data_local_dir()?;
+    Some(base.join("SExplorer").join("folder_groups.bin"))
+}
+
+#[derive(Serialize, Deserialize)]
+struct FolderGroupsSnapshot {
+    choices: Vec<(String, crate::gui::windows::containers::grouping::GroupBy)>,
+}
+
+pub fn load_folder_groups() -> Vec<(String, crate::gui::windows::containers::grouping::GroupBy)> {
+    folder_groups_cache_path()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|data| postcard::from_bytes::<FolderGroupsSnapshot>(&data).ok())
+        .map(|snapshot| snapshot.choices)
+        .unwrap_or_default()
+}
+
+pub fn save_folder_groups(
+    choices: Vec<(String, crate::gui::windows::containers::grouping::GroupBy)>,
+) -> std::io::Result<()> {
+    let path = folder_groups_cache_path()
+        .ok_or_else(|| std::io::Error::other("no local app data folder"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let data =
+        postcard::to_allocvec(&FolderGroupsSnapshot { choices }).map_err(std::io::Error::other)?;
+    std::fs::write(path, data)
 }
 
 fn tags_cache_path() -> Option<PathBuf> {
     let base = dirs::data_local_dir()?;
-    Some(base.join("ExplorerEden").join("tags.bin"))
+    Some(base.join("SExplorer").join("tags.bin"))
 }
 
 pub fn load_favorites(drive: char) -> Vec<String> {
@@ -444,7 +496,7 @@ pub fn load_windows_size_mode_on_start() -> WindowSizeMode {
         None => return WindowSizeMode::default(),
     };
 
-    snapshot.window_size_mode
+    snapshot.window_size_mode.migrated()
 }
 
 pub fn load_app_settings() -> (
@@ -497,7 +549,7 @@ pub fn load_app_settings() -> (
         snapshot.show_item_viewer_icons,
         snapshot.windows_context_menu_enabled,
         snapshot.extra_actions_bar,
-        snapshot.window_size_mode,
+        snapshot.window_size_mode.migrated(),
         snapshot.start_path.unwrap_or(default_path),
         snapshot.theme,
         snapshot.pinned_tabs,

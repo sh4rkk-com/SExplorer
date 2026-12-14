@@ -25,7 +25,8 @@ use windows::{
             Shell::{
                 SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON,
                 SHGSI_LARGEICON, SHGetFileInfoW, SHGetImageList, SHGetStockIconInfo,
-                SHIL_EXTRALARGE, SHSTOCKICONINFO, SIID_DRIVEUNKNOWN,
+                SHIL_EXTRALARGE, SHIL_SMALL, SHSTOCKICONID, SHSTOCKICONINFO, SIID_DRIVEUNKNOWN,
+                SIID_LINK,
             },
             WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO},
         },
@@ -37,6 +38,11 @@ struct IconRequest {
     path: PathBuf,
     is_dir: bool,
     generation: u64,
+    // SExplorer: 16 px system icons for lists and the navigation pane.
+    small: bool,
+    /* A refresh asks again for an icon that is already shown; the old texture stays on
+    screen until the new one replaces it, so icons never blank out. */
+    replace: bool,
 }
 
 type IconKey = String;
@@ -44,9 +50,12 @@ type IconKey = String;
 pub struct IconCache {
     textures: Arc<Mutex<HashMap<IconKey, egui::TextureHandle>>>,
     #[allow(dead_code)]
+    stale: Mutex<std::collections::HashSet<String>>,
     icon_indices: Arc<Mutex<HashMap<IconKey, i32>>>,
     sender: Sender<IconRequest>,
     generation: Arc<AtomicU64>,
+    ctx: egui::Context,
+    shortcut_overlay: Mutex<Option<Option<egui::TextureHandle>>>,
 }
 
 impl IconCache {
@@ -66,16 +75,22 @@ impl IconCache {
                 Ok(list) => list,
                 Err(_) => return,
             };
+            let small_list: Option<IImageList> = unsafe { SHGetImageList(SHIL_SMALL as i32) }.ok();
 
             while let Ok(req) = rx.recv() {
                 if req.generation != generation_bg.load(Ordering::Acquire) {
                     continue;
                 }
 
-                let key = icon_key(&req.path, req.is_dir);
+                let base_key = icon_key(&req.path, req.is_dir);
+                let key = if req.small {
+                    format!("s|{}", base_key)
+                } else {
+                    base_key.clone()
+                };
 
-                if key.starts_with("portable_device") {
-                    if textures_bg.lock().unwrap().contains_key(&key) {
+                if base_key.starts_with("portable_device") {
+                    if !req.replace && textures_bg.lock().unwrap().contains_key(&key) {
                         continue;
                     }
                     if let Some((pixels, w, h)) = get_portable_device_icon_rgba()
@@ -99,11 +114,12 @@ impl IconCache {
                     if req.generation != generation_bg.load(Ordering::Acquire) {
                         continue;
                     }
-                    if let Some(&idx) = idx_cache.get(&key) {
+                    if let Some(&idx) = idx_cache.get(&base_key) {
                         idx
                     } else {
-                        let idx = get_icon_index_for_key(&key, &req.path, req.is_dir).unwrap_or(0);
-                        idx_cache.insert(key.clone(), idx);
+                        let idx =
+                            get_icon_index_for_key(&base_key, &req.path, req.is_dir).unwrap_or(0);
+                        idx_cache.insert(base_key.clone(), idx);
                         idx
                     }
                 };
@@ -113,12 +129,17 @@ impl IconCache {
                 }
 
                 // 2️⃣ Skip if texture already exists
-                if textures_bg.lock().unwrap().contains_key(&key) {
+                if !req.replace && textures_bg.lock().unwrap().contains_key(&key) {
                     continue;
                 }
 
                 // 3️⃣ Fetch icon from system image list
-                if let Some(icon) = get_icon_from_list(&image_list, icon_index) {
+                let list = if req.small {
+                    small_list.as_ref().unwrap_or(&image_list)
+                } else {
+                    &image_list
+                };
+                if let Some(icon) = get_icon_from_list(list, icon_index) {
                     if let Some((pixels, w, h)) = icon_to_rgba(icon) {
                         let _ = unsafe { DestroyIcon(icon) };
 
@@ -140,17 +161,54 @@ impl IconCache {
 
         Self {
             textures,
+            stale: Mutex::new(std::collections::HashSet::new()),
             icon_indices,
             sender: tx,
             generation,
+            ctx,
+            shortcut_overlay: Mutex::new(None),
         }
     }
 
+    /* The arrow Windows draws on shortcut icons. */
+    pub fn shortcut_overlay(&self) -> Option<egui::TextureHandle> {
+        let mut slot = self.shortcut_overlay.lock().ok()?;
+        slot.get_or_insert_with(|| {
+            let (rgba, w, h) = stock_icon_rgba(SIID_LINK)?;
+            let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            Some(self.ctx.load_texture(
+                "shell:shortcut_overlay",
+                image,
+                egui::TextureOptions::LINEAR,
+            ))
+        })
+        .clone()
+    }
+
     pub fn get(&self, path: &Path, is_dir: bool) -> Option<egui::TextureHandle> {
-        let key = icon_key(path, is_dir);
+        self.get_sized(path, is_dir, false)
+    }
+
+    /// SExplorer: crisp 16 px system icon (details view, tabs, navigation pane).
+    pub fn get_small(&self, path: &Path, is_dir: bool) -> Option<egui::TextureHandle> {
+        self.get_sized(path, is_dir, true)
+    }
+
+    fn get_sized(&self, path: &Path, is_dir: bool, small: bool) -> Option<egui::TextureHandle> {
+        let base = icon_key(path, is_dir);
+        let key = if small { format!("s|{}", base) } else { base };
 
         // Return cached if ready
         if let Some(tex) = self.textures.lock().unwrap().get(&key) {
+            if self.stale.lock().unwrap().remove(&key) {
+                let _ = self.sender.send(IconRequest {
+                    path: path.to_path_buf(),
+                    is_dir,
+                    generation: self.generation.load(Ordering::Acquire),
+                    small,
+                    replace: true,
+                });
+            }
             return Some(tex.clone());
         }
 
@@ -159,22 +217,26 @@ impl IconCache {
             path: path.to_path_buf(),
             is_dir,
             generation: self.generation.load(Ordering::Acquire),
+            small,
+            replace: false,
         });
 
         None
     }
 
-    // Discard cached shell icons so changes made through Windows folder
-    // properties are visible without restarting the application.
+    // Re-read shell icons so changes made through Windows folder properties show
+    // after a refresh; each icon keeps its old texture until its new one is ready.
     pub fn invalidate_all(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        self.textures.lock().unwrap().clear();
         self.icon_indices.lock().unwrap().clear();
+        let keys: Vec<String> = self.textures.lock().unwrap().keys().cloned().collect();
+        self.stale.lock().unwrap().extend(keys);
     }
 
     // Returns a custom application icon for folders with a recognized name.
     pub fn get_custom_folder_icon(&self, path: &Path, is_dir: bool) -> Option<AppIcon> {
-        if !is_dir {
+        // SExplorer: always use the real shell icon, like File Explorer.
+        if !is_dir || EXPLORER_SHELL_ICONS_ONLY {
             return None;
         }
 
@@ -186,7 +248,14 @@ impl IconCache {
 
 // ---------------- helpers ----------------
 
+const EXPLORER_SHELL_ICONS_ONLY: bool = true;
+
 fn icon_key(path: &Path, is_dir: bool) -> String {
+    // SExplorer: shell virtual folders such as "::{20D04FE0-...}" (This PC).
+    let text = path.to_string_lossy();
+    if text.starts_with("::{") {
+        return format!("shell:{}", text.to_lowercase());
+    }
     if portable::is_portable_device_path(&path.to_path_buf()) {
         if let Some((device_id, _)) = portable::parse_portable_path(&path.to_path_buf()) {
             return format!("portable_device:stock:{}", device_id);
@@ -201,6 +270,9 @@ fn icon_key(path: &Path, is_dir: bool) -> String {
             // path in the cache key so each directory gets its own shell icon.
             format!("dir:{}", path.to_string_lossy().to_lowercase())
         }
+    } else if crate::core::shell_settings::has_per_file_icon(path) {
+        /* Programs, shortcuts and icon files each carry their own icon. */
+        format!("file:{}", path.to_string_lossy().to_lowercase())
     } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         format!("ext:{}", ext.to_lowercase())
     } else {
@@ -222,7 +294,11 @@ fn get_icon_index_for_key(key: &str, path: &Path, is_dir: bool) -> Option<i32> {
         FILE_ATTRIBUTE_NORMAL
     };
 
-    if key.starts_with("drive:") {
+    if key.starts_with("shell:") {
+        return shell_namespace_icon_index(path);
+    }
+
+    if key.starts_with("drive:") || key.starts_with("file:") {
         wide = path.as_os_str().encode_wide().chain(Some(0)).collect();
     } else if key.starts_with("portable_device") {
         let fake = PathBuf::from("C:\\");
@@ -255,15 +331,85 @@ fn get_icon_index_for_key(key: &str, path: &Path, is_dir: bool) -> Option<i32> {
     }
 }
 
+// Icon index for a shell namespace item given by its parsing name.
+fn shell_namespace_icon_index(path: &Path) -> Option<i32> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{SHGFI_PIDL, SHParseDisplayName};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).ok()?;
+        if pidl.is_null() {
+            return None;
+        }
+        let mut info = std::mem::zeroed::<SHFILEINFOW>();
+        let res = SHGetFileInfoW(
+            PCWSTR(pidl as *const u16),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_PIDL | SHGFI_SYSICONINDEX,
+        );
+        CoTaskMemFree(Some(pidl as *const _));
+        if res == 0 { None } else { Some(info.iIcon) }
+    }
+}
+
 fn get_icon_from_list(list: &IImageList, index: i32) -> Option<HICON> {
     unsafe { list.GetIcon(index, 0).ok() }
 }
 
+/* An item's icon drawn at `size` straight from its icon resource, as Explorer
+does for its large icon views: the best size the resource has, scaled. */
+pub fn icon_rgba_at_size(path: &Path, size: u32) -> Option<(Vec<u8>, u32, u32)> {
+    use windows::Win32::UI::Shell::{SHDefExtractIconW, SHGFI_ICONLOCATION};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let mut info = std::mem::zeroed::<SHFILEINFOW>();
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICONLOCATION,
+        );
+        if res == 0 {
+            return None;
+        }
+        let len = info.szDisplayName.iter().position(|&c| c == 0).unwrap_or(0);
+        if len == 0 || info.szDisplayName[0] == u16::from(b'*') {
+            return None;
+        }
+        let mut large = HICON::default();
+        SHDefExtractIconW(
+            PCWSTR(info.szDisplayName.as_ptr()),
+            info.iIcon,
+            0,
+            Some(&mut large),
+            None,
+            size,
+        )
+        .ok()
+        .ok()?;
+        if large.0.is_null() {
+            return None;
+        }
+        let rgba = icon_to_rgba(large);
+        let _ = DestroyIcon(large);
+        rgba
+    }
+}
+
 fn get_portable_device_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    stock_icon_rgba(SIID_DRIVEUNKNOWN)
+}
+
+fn stock_icon_rgba(id: SHSTOCKICONID) -> Option<(Vec<u8>, u32, u32)> {
     unsafe {
         let mut info = SHSTOCKICONINFO::default();
         info.cbSize = std::mem::size_of::<SHSTOCKICONINFO>() as u32;
-        SHGetStockIconInfo(SIID_DRIVEUNKNOWN, SHGSI_ICON | SHGSI_LARGEICON, &mut info).ok()?;
+        SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_LARGEICON, &mut info).ok()?;
 
         if info.hIcon.0.is_null() {
             return None;

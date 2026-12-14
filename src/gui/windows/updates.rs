@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 const LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/mtucciarone/EdenExplorer/releases/latest";
+    "https://api.github.com/repos/sh4rkk-com/SExplorer/releases/latest";
 
 #[derive(Deserialize)]
 struct GithubRelease {
@@ -57,7 +57,7 @@ pub fn start_update_check(settings: &mut UpdateWindow) {
 fn fetch_latest_release() -> Result<GithubRelease, String> {
     ureq::get(LATEST_RELEASE_API)
         .set("Accept", "application/vnd.github+json")
-        .set("User-Agent", "EdenExplorer")
+        .set("User-Agent", "SExplorer")
         .call()
         .map_err(|error| error.to_string())?
         .into_json::<GithubRelease>()

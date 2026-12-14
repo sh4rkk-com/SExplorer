@@ -34,6 +34,8 @@ pub struct ShellContextMenuItem {
     pub disabled: bool,
     pub children: Vec<ShellContextMenuItem>,
     pub send_to_path: Option<PathBuf>,
+    /* Premultiplied RGBA of the item's menu bitmap, when the shell supplies one. */
+    pub icon_rgba: Option<(usize, usize, Vec<u8>)>,
 }
 
 pub struct ShellContextMenu {
@@ -77,7 +79,92 @@ impl ShellContextMenu {
         dcm.aKeys = std::ptr::null();
 
         let context_menu: IContextMenu = unsafe { SHCreateDefaultContextMenu(&dcm)? };
+        Self::build(context_menu, hwnd, paths.to_vec(), full_pidls, parent_pidl)
+    }
 
+    /* The folder background's own shell menu (no item selected): shell
+    extensions such as Open in Terminal, the classic "Show more options". */
+    pub fn for_background(dir: &Path, hwnd: HWND) -> windows::core::Result<Self> {
+        let folder_pidl = pidl_from_path(dir)?;
+        let folder: IShellFolder = match unsafe {
+            windows::Win32::UI::Shell::SHBindToObject::<_, _, IShellFolder>(
+                None::<&IShellFolder>,
+                folder_pidl,
+                None::<&windows::Win32::System::Com::IBindCtx>,
+            )
+        } {
+            Ok(folder) => folder,
+            Err(err) => {
+                unsafe { CoTaskMemFree(Some(folder_pidl as _)) };
+                return Err(err);
+            }
+        };
+        let mut dcm = DEFCONTEXTMENU::default();
+        dcm.hwnd = hwnd;
+        dcm.pcmcb = ManuallyDrop::new(None);
+        dcm.pidlFolder = folder_pidl;
+        dcm.psf = ManuallyDrop::new(Some(folder));
+        dcm.cidl = 0;
+        dcm.apidl = std::ptr::null_mut();
+        dcm.punkAssociationInfo = ManuallyDrop::new(None);
+        let context_menu: IContextMenu = unsafe { SHCreateDefaultContextMenu(&dcm)? };
+        Self::build(
+            context_menu,
+            hwnd,
+            vec![dir.to_path_buf()],
+            Vec::new(),
+            folder_pidl,
+        )
+    }
+
+    /* Windows' New menu handler, the one Explorer puts under New: every
+    registered type, packaged apps included, with the shell's own icons. */
+    pub fn for_new_menu(dir: &Path, hwnd: HWND) -> windows::core::Result<Self> {
+        const CLSID_NEW_MENU: windows::core::GUID =
+            windows::core::GUID::from_u128(0xD969A300_E7FF_11d0_A93B_00A0C90F2719);
+        let folder_pidl = pidl_from_path(dir)?;
+        let init = unsafe {
+            CoCreateInstance::<_, windows::Win32::UI::Shell::IShellExtInit>(
+                &CLSID_NEW_MENU,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .and_then(|init| init.Initialize(Some(folder_pidl), None, None).map(|_| init))
+        };
+        let init = match init {
+            Ok(init) => init,
+            Err(err) => {
+                unsafe { CoTaskMemFree(Some(folder_pidl as _)) };
+                return Err(err);
+            }
+        };
+        let context_menu: IContextMenu = init.cast()?;
+        Self::build(
+            context_menu,
+            hwnd,
+            vec![dir.to_path_buf()],
+            Vec::new(),
+            folder_pidl,
+        )
+    }
+
+    /* The New handler's entries (Folder, Shortcut, then the file types). */
+    pub fn new_menu_entries(&self) -> Vec<ShellContextMenuItem> {
+        /* Depending on the Windows build the entries come flat or under "New". */
+        match self.items.as_slice() {
+            [single] if !single.children.is_empty() => single.children.clone(),
+            items => items.to_vec(),
+        }
+    }
+
+    fn build(
+        context_menu: IContextMenu,
+        hwnd: HWND,
+        selected_paths: Vec<PathBuf>,
+        full_pidls: Vec<*mut ITEMIDLIST>,
+        parent_pidl: *mut ITEMIDLIST,
+    ) -> windows::core::Result<Self> {
+        let paths = selected_paths;
         let menu = unsafe { CreatePopupMenu()? };
 
         unsafe {
@@ -477,6 +564,7 @@ fn collect_menu_items(menu: HMENU) -> Vec<ShellContextMenuItem> {
                         || info.fState.contains(MFS_GRAYED),
                     children,
                     send_to_path: None,
+                    icon_rgba: None,
                 });
             }
             continue;
@@ -494,6 +582,7 @@ fn collect_menu_items(menu: HMENU) -> Vec<ShellContextMenuItem> {
             disabled,
             children: Vec::new(),
             send_to_path: None,
+            icon_rgba: menu_item_bitmap(menu, index as u32),
         });
     }
 
@@ -546,6 +635,7 @@ fn enumerate_send_to_items() -> Vec<ShellContextMenuItem> {
                 disabled: false,
                 children: Vec::new(),
                 send_to_path: Some(path),
+                icon_rgba: None,
             })
         })
         .collect::<Vec<_>>();
@@ -704,4 +794,117 @@ fn sanitize_label(raw: &str) -> String {
         .unwrap_or_default()
         .trim()
         .to_string()
+}
+
+/* Reads a menu item's 32-bit bitmap (the icon Explorer shows beside it) as
+premultiplied RGBA. Owner-drawn and system bitmaps are skipped. */
+fn menu_item_bitmap(menu: HMENU, index: u32) -> Option<(usize, usize, Vec<u8>)> {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, GetDIBits, GetObjectW,
+        HBITMAP, HGDIOBJ, ReleaseDC,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::MIIM_BITMAP;
+
+    let mut info = MENUITEMINFOW {
+        cbSize: size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_BITMAP,
+        ..Default::default()
+    };
+    unsafe { GetMenuItemInfoW(menu, index, true, &mut info) }.ok()?;
+    let handle = info.hbmpItem;
+    /* Values up to 11 are HBMMENU_* placeholders, not real bitmaps. */
+    if handle.is_invalid() || (handle.0 as isize) <= 11 {
+        return None;
+    }
+    let bitmap = HBITMAP(handle.0);
+    let mut header = BITMAP::default();
+    let read = unsafe {
+        GetObjectW(
+            HGDIOBJ(bitmap.0),
+            size_of::<BITMAP>() as i32,
+            Some(&mut header as *mut _ as *mut _),
+        )
+    };
+    if read == 0 || header.bmWidth <= 0 || header.bmHeight == 0 || header.bmBitsPixel != 32 {
+        return None;
+    }
+    let (width, height) = (
+        header.bmWidth as usize,
+        header.bmHeight.unsigned_abs() as usize,
+    );
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pixels = vec![0u8; width * height * 4];
+    let dc = unsafe { GetDC(None) };
+    let lines = unsafe {
+        GetDIBits(
+            dc,
+            bitmap,
+            0,
+            height as u32,
+            Some(pixels.as_mut_ptr() as *mut _),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    unsafe { ReleaseDC(None, dc) };
+    if lines == 0 {
+        return None;
+    }
+    for px in pixels.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    Some((width, height, pixels))
+}
+
+/* The New menu is built once per folder visit and kept on the UI thread, so the
+egui menu can list it every frame and invoke the entry the user picks. */
+struct CachedNewMenu {
+    dir: PathBuf,
+    built: std::time::Instant,
+    menu: ShellContextMenu,
+    entries: Vec<ShellContextMenuItem>,
+}
+
+thread_local! {
+    static NEW_MENU: std::cell::RefCell<Option<CachedNewMenu>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn new_menu_entries_for(dir: &Path, hwnd: HWND) -> Vec<ShellContextMenuItem> {
+    NEW_MENU.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let stale = cache
+            .as_ref()
+            .is_none_or(|c| c.dir != dir || c.built.elapsed().as_secs() > 30);
+        if stale {
+            let built = ShellContextMenu::for_new_menu(dir, hwnd);
+            if let Err(err) = &built {
+                eprintln!("[shell-menu] New menu unavailable: {err}");
+            }
+            *cache = built.ok().map(|menu| {
+                let entries = menu.new_menu_entries();
+                CachedNewMenu {
+                    dir: dir.to_path_buf(),
+                    built: std::time::Instant::now(),
+                    menu,
+                    entries,
+                }
+            });
+        }
+        cache
+            .as_ref()
+            .map(|c| c.entries.clone())
+            .unwrap_or_default()
+    })
 }

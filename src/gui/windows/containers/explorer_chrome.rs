@@ -1,0 +1,3739 @@
+/* SExplorer: the Windows 11 File Explorer chrome.
+
+Tab strip, navigation row (back / forward / up / refresh, breadcrumb
+address bar, search box), command bar, navigation pane and status bar.
+Each part only draws and returns the same action structs the rest of the
+app already handles, so file logic stays in one place. */
+
+use crate::core::drives::DriveInfo;
+use crate::core::fs::{MY_HOME_PATH, MY_PC_PATH, MY_RECYCLE_BIN_PATH};
+use crate::core::icons::IconCache;
+use crate::core::quick_access::QuickAccessItem;
+use crate::gui::explorer_style::{
+    self as xs, ExplorerColors, glyph, paint_glyph, paint_glyph_two_tone,
+};
+use crate::gui::utils::SortColumn;
+use crate::gui::utils::expand_environment_variables;
+use crate::gui::windows::containers::enums::{
+    ItemViewerAction, ItemViewerContextAction, ItemViewerNavAction,
+};
+use crate::gui::windows::containers::structs::{
+    ItemViewerDisplayMode, ItemViewerNavBarAction, SidebarAction, TabInfo, TabView, TabsAction,
+    TopbarAction,
+};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use windows::Win32::Foundation::HWND;
+
+/* Shell paths for the virtual folders Explorer shows in its navigation pane. */
+pub const SHELL_HOME: &str = "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}";
+pub const SHELL_GALLERY: &str = "::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}";
+pub const SHELL_THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+pub const SHELL_NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
+pub const SHELL_RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+
+// ------------------------------------------------------------------
+// Shell display names ("Local Disk (C:)", localized known folders)
+// ------------------------------------------------------------------
+
+static DISPLAY_NAMES: LazyLock<Mutex<HashMap<PathBuf, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/* The name Explorer shows for a path (drive labels, localized folder names). */
+pub fn shell_display_name(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s == MY_PC_PATH {
+        return "This PC".to_string();
+    }
+    if s == MY_RECYCLE_BIN_PATH {
+        return "Recycle Bin".to_string();
+    }
+    if s == MY_HOME_PATH {
+        return "Home".to_string();
+    }
+    if let Ok(cache) = DISPLAY_NAMES.lock() {
+        if let Some(name) = cache.get(path) {
+            return name.clone();
+        }
+    }
+    let name = query_display_name(path).unwrap_or_else(|| {
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| s.trim_end_matches('\\').to_string())
+    });
+    if let Ok(mut cache) = DISPLAY_NAMES.lock() {
+        cache.insert(path.to_path_buf(), name.clone());
+    }
+    name
+}
+
+fn query_display_name(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+    use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW};
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let mut info = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_DISPLAYNAME,
+        );
+        if res == 0 {
+            return None;
+        }
+        let len = info
+            .szDisplayName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDisplayName.len());
+        let name = String::from_utf16_lossy(&info.szDisplayName[..len]);
+        if name.is_empty() { None } else { Some(name) }
+    }
+}
+
+/* Opens a shell location (Network, phones) in the real File Explorer. */
+pub fn open_in_windows_explorer(target: &str) {
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(target)
+        .spawn();
+}
+
+// ------------------------------------------------------------------
+// Small drawing helpers
+// ------------------------------------------------------------------
+
+fn text_width(ui: &egui::Ui, text: &str) -> f32 {
+    ui.fonts_mut(|f| {
+        f.layout_no_wrap(text.to_string(), xs::text_font(), Color32::WHITE)
+            .size()
+            .x
+    })
+}
+
+fn paint_text(painter: &egui::Painter, pos: Pos2, align: Align2, text: &str, color: Color32) {
+    painter.text(pos, align, text, xs::text_font(), color);
+}
+
+/* Hover / pressed background for a flat button on `surface`. */
+fn button_fill(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    rect: Rect,
+    c: &ExplorerColors,
+    surface: Color32,
+) {
+    if resp.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(rect, 4.0, c.hover_on(c.hover_on(surface)));
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, c.hover_on(surface));
+    }
+}
+
+fn icon_image(
+    painter: &egui::Painter,
+    icon_cache: &IconCache,
+    path: &Path,
+    is_dir: bool,
+    rect: Rect,
+) {
+    // Eden's virtual locations use the shell's own icons.
+    let mapped;
+    let path = match path.to_string_lossy().as_ref() {
+        p if p == MY_PC_PATH => {
+            mapped = PathBuf::from(SHELL_THIS_PC);
+            mapped.as_path()
+        }
+        p if p == MY_HOME_PATH => {
+            mapped = PathBuf::from(SHELL_HOME);
+            mapped.as_path()
+        }
+        p if p == MY_RECYCLE_BIN_PATH => {
+            mapped = PathBuf::from(SHELL_RECYCLE_BIN);
+            mapped.as_path()
+        }
+        _ => path,
+    };
+    if let Some(tex) = icon_cache.get_small(path, is_dir) {
+        painter.image(
+            (&tex).into(),
+            rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+}
+
+fn tooltip(resp: egui::Response, text: &str) -> egui::Response {
+    resp.on_hover_text(text)
+}
+
+/* Explorer-style popup menu frame. */
+fn menu_frame(c: &ExplorerColors) -> egui::Frame {
+    egui::Frame::new()
+        .fill(c.nav_row)
+        .stroke(Stroke::new(1.0, c.divider))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::same(4))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(90),
+        })
+}
+
+/* One row in an Explorer popup menu: optional glyph, label, optional check. */
+/* Windows 11 menus are as wide as their longest row. Every row reports the width its
+label needs; rows read the widest of the previous frame, so a long entry further down
+also widens the rows drawn before it. */
+fn menu_row_width(ui: &egui::Ui, label: &str, text_left: f32, trailing: f32) -> f32 {
+    let label_width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), xs::text_font(), Color32::WHITE)
+        .size()
+        .x;
+    let needed = (text_left + label_width + trailing).ceil();
+    let id = ui.id().with("sx_menu_row_width");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (stored_frame, current, previous) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(u64, f32, f32)>(id))
+        .unwrap_or((frame, 0.0, 0.0));
+    let (current, previous) = if stored_frame == frame {
+        (current, previous)
+    } else if stored_frame + 1 == frame {
+        (0.0, current)
+    } else {
+        (0.0, 0.0)
+    };
+    let current = current.max(needed);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(id, (frame, current, previous)));
+    ui.available_width().max(200.0).max(current).max(previous)
+}
+
+/* A menu row whose icon is a shell icon texture rather than a glyph. */
+fn menu_icon_item(
+    ui: &mut egui::Ui,
+    c: &ExplorerColors,
+    icon: Option<egui::TextureHandle>,
+    fallback: char,
+    label: &str,
+) -> bool {
+    let width = menu_row_width(ui, label, 40.0, 16.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, c.hover_on(c.nav_row));
+    }
+    let icon_rect =
+        Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0));
+    match icon {
+        Some(tex) => {
+            ui.painter().image(
+                tex.id(),
+                icon_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        None => paint_glyph(ui.painter(), icon_rect, fallback, 16.0, c.text),
+    }
+    paint_text(
+        ui.painter(),
+        pos2(rect.left() + 40.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        c.text,
+    );
+    resp.clicked()
+}
+
+/* Explorer's New menu: Folder, Shortcut, then every registered ShellNew type. */
+pub(crate) fn new_menu_items(
+    ui: &mut egui::Ui,
+    c: &ExplorerColors,
+    icon_cache: Option<&IconCache>,
+    dir: &Path,
+    hwnd: Option<windows::Win32::Foundation::HWND>,
+    action: &mut Option<ItemViewerAction>,
+) {
+    /* Windows' own New handler gives Explorer's exact list and icons. */
+    let entries = hwnd
+        .map(|h| crate::gui::windows::shell_context_menu::new_menu_entries_for(dir, h))
+        .unwrap_or_default();
+    if !entries.is_empty() {
+        for (i, entry) in entries.iter().enumerate() {
+            if i == 2 {
+                menu_separator(ui, c);
+            }
+            let icon = entry.icon_rgba.as_ref().map(|(w, h, px)| {
+                let key = egui::Id::new(("sx_new_icon", dir, entry.id, &entry.label));
+                ui.ctx()
+                    .data_mut(|d| d.get_temp::<egui::TextureHandle>(key))
+                    .unwrap_or_else(|| {
+                        let tex = ui.ctx().load_texture(
+                            format!("sx_new_icon_{}", entry.id),
+                            egui::ColorImage::from_rgba_premultiplied([*w, *h], px),
+                            egui::TextureOptions::LINEAR,
+                        );
+                        ui.ctx().data_mut(|d| d.insert_temp(key, tex.clone()));
+                        tex
+                    })
+            });
+            if menu_icon_item(ui, c, icon, '\u{E8A5}', &entry.label) {
+                *action = Some(match i {
+                    0 => ItemViewerAction::CreateFolder,
+                    1 => ItemViewerAction::CreateShortcut,
+                    _ => ItemViewerAction::CreateNewOfType(entry.label.clone()),
+                });
+                ui.close();
+            }
+        }
+        return;
+    }
+    let icon = |p: PathBuf, is_dir: bool| icon_cache.and_then(|ic| ic.get_small(&p, is_dir));
+    if menu_icon_item(
+        ui,
+        c,
+        icon(dir.to_path_buf(), true),
+        glyph::FOLDER_NEW,
+        "Folder",
+    ) {
+        *action = Some(ItemViewerAction::CreateFolder);
+        ui.close();
+    }
+    if menu_icon_item(
+        ui,
+        c,
+        icon(dir.join("x.lnk"), false),
+        '\u{E71B}',
+        "Shortcut",
+    ) {
+        *action = Some(ItemViewerAction::CreateShortcut);
+        ui.close();
+    }
+    menu_separator(ui, c);
+    for entry in crate::core::shell_settings::shell_new_entries() {
+        let sample = dir.join(format!("x{}", entry.extension));
+        if menu_icon_item(ui, c, icon(sample, false), '\u{E8A5}', &entry.type_name) {
+            *action = Some(ItemViewerAction::CreateShellNew(entry.clone()));
+            ui.close();
+        }
+    }
+}
+
+/* Explorer's pin: the outline glyph carries the needle, the filled one the head. */
+fn paint_pin(painter: &egui::Painter, rect: Rect, size: f32, color: Color32) {
+    paint_glyph(painter, rect, glyph::PIN_OUTLINE, size, color);
+    paint_glyph(painter, rect, glyph::PIN, size, color);
+}
+
+fn menu_item(
+    ui: &mut egui::Ui,
+    c: &ExplorerColors,
+    g: Option<char>,
+    label: &str,
+    checked: bool,
+    enabled: bool,
+) -> bool {
+    let width = menu_row_width(ui, label, 40.0, 16.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(width, 30.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, c.hover_on(c.nav_row));
+    }
+    let color = if enabled { c.text } else { c.text_disabled };
+    let painter = ui.painter();
+    if checked {
+        paint_glyph(
+            painter,
+            Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0)),
+            glyph::CHECK,
+            12.0,
+            color,
+        );
+    } else if let Some(g) = g {
+        paint_glyph(
+            painter,
+            Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0)),
+            g,
+            16.0,
+            color,
+        );
+    }
+    paint_text(
+        painter,
+        pos2(rect.left() + 40.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        color,
+    );
+    enabled && resp.clicked()
+}
+
+fn menu_separator(ui: &mut egui::Ui, c: &ExplorerColors) {
+    let width = menu_row_width(ui, "", 0.0, 0.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 9.0), Sense::hover());
+    ui.painter().hline(
+        rect.left() + 4.0..=rect.right() - 4.0,
+        rect.center().y,
+        Stroke::new(1.0, c.divider),
+    );
+}
+
+/* A View/Sort menu choice: a dot marks the current one, beside its glyph. */
+fn menu_radio_item(
+    ui: &mut egui::Ui,
+    c: &ExplorerColors,
+    g: Option<char>,
+    label: &str,
+    selected: bool,
+) -> bool {
+    let width = menu_row_width(ui, label, 58.0, 16.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, c.hover_on(c.nav_row));
+    }
+    let painter = ui.painter();
+    if selected {
+        painter.circle_filled(pos2(rect.left() + 14.0, rect.center().y), 2.5, c.text);
+    }
+    let text_x = if let Some(g) = g {
+        paint_glyph(
+            painter,
+            Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), Vec2::splat(16.0)),
+            g,
+            16.0,
+            c.text,
+        );
+        rect.left() + 58.0
+    } else {
+        rect.left() + 30.0
+    };
+    paint_text(
+        painter,
+        pos2(text_x, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        c.text,
+    );
+    resp.clicked()
+}
+
+/* A menu row that opens a submenu to its right when hovered. */
+fn menu_submenu_item(
+    ui: &mut egui::Ui,
+    c: &ExplorerColors,
+    g: Option<char>,
+    label: &str,
+) -> egui::Response {
+    submenu_row(ui, c, g, label, 38.0)
+}
+
+/* A submenu row lined up with plain `menu_item` rows (menus without radio dots). */
+fn menu_submenu_item_plain(
+    ui: &mut egui::Ui,
+    c: &ExplorerColors,
+    g: Option<char>,
+    label: &str,
+) -> egui::Response {
+    submenu_row(ui, c, g, label, 18.0)
+}
+
+fn submenu_row(
+    ui: &mut egui::Ui,
+    c: &ExplorerColors,
+    g: Option<char>,
+    label: &str,
+    glyph_x: f32,
+) -> egui::Response {
+    let width = menu_row_width(ui, label, glyph_x + 22.0, 40.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, c.hover_on(c.nav_row));
+    }
+    let painter = ui.painter();
+    if let Some(g) = g {
+        paint_glyph(
+            painter,
+            Rect::from_center_size(
+                pos2(rect.left() + glyph_x, rect.center().y),
+                Vec2::splat(16.0),
+            ),
+            g,
+            16.0,
+            c.text,
+        );
+    }
+    paint_text(
+        painter,
+        pos2(rect.left() + glyph_x + 22.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        c.text,
+    );
+    paint_glyph(
+        painter,
+        Rect::from_center_size(
+            pos2(rect.right() - 16.0, rect.center().y),
+            Vec2::splat(12.0),
+        ),
+        glyph::CHEVRON_RIGHT,
+        10.0,
+        c.text,
+    );
+    resp
+}
+
+/* Shows `content` beside `row` while the row or the submenu itself is hovered. */
+fn submenu(
+    ui: &mut egui::Ui,
+    row: &egui::Response,
+    c: &ExplorerColors,
+    key: &str,
+    content: impl FnOnce(&mut egui::Ui),
+) {
+    let id = egui::Id::new(key);
+    let last_rect: Option<Rect> = ui.ctx().data(|d| d.get_temp(id.with("rect")));
+    let pointer = ui.ctx().pointer_hover_pos();
+    let over_sub = pointer
+        .zip(last_rect)
+        .is_some_and(|(p, r)| r.expand(4.0).contains(p));
+    let parent = ui.min_rect();
+    let over_other_row = pointer.is_some_and(|p| parent.contains(p) && !row.rect.contains(p));
+    let mut open: bool = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(false);
+    if row.hovered() || row.clicked() {
+        open = true;
+    } else if over_other_row && !over_sub {
+        open = false;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, open));
+    if !open {
+        return;
+    }
+    let shown = egui::Popup::from_response(row)
+        .id(id.with("popup"))
+        .open(true)
+        .align(egui::RectAlign::RIGHT_START)
+        .gap(6.0)
+        .frame(menu_frame(c))
+        .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+        .show(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.set_min_width(200.0);
+            ui.set_max_width(200.0);
+            content(ui);
+        });
+    if let Some(r) = shown {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(id.with("rect"), r.response.rect));
+    }
+}
+
+// ------------------------------------------------------------------
+// Tab strip
+// ------------------------------------------------------------------
+
+/* Draws the tab strip plus the caption buttons. Returns tab actions. */
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tab_strip(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    tabs: &[TabInfo],
+    active_id: u64,
+    c: &ExplorerColors,
+    icon_cache: &IconCache,
+    hwnd: Option<HWND>,
+    drag_pointer: Option<Pos2>,
+) -> TabsAction {
+    let mut action = TabsAction::default();
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, c.tab_strip);
+    painter.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, c.tab_strip_line),
+    );
+
+    let caption_w = xs::CAPTION_BUTTON_WIDTH * 3.0;
+    let plus_w = 40.0;
+    let min_drag = 46.0;
+    let left = rect.left() + 8.0;
+    let avail = (rect.width() - 8.0 - caption_w - plus_w - min_drag).max(0.0);
+    let n = tabs.len().max(1) as f32;
+    let tab_w = (avail / n)
+        .clamp(xs::TAB_MIN_WIDTH, xs::TAB_MAX_WIDTH)
+        .floor();
+    let visible = ((avail / tab_w).floor() as usize).max(1).min(tabs.len());
+
+    let reorder_key = egui::Id::new("sx_tab_reorder");
+    let mut tab_rects: Vec<(u64, Rect)> = Vec::with_capacity(visible);
+    let active_index = tabs.iter().position(|t| t.id == active_id);
+    let mut hovered_index: Option<usize> = None;
+
+    // First pass: interaction, so hover state is known before painting separators.
+    let mut responses = Vec::with_capacity(visible);
+    for (i, tab) in tabs.iter().take(visible).enumerate() {
+        let r = Rect::from_min_size(
+            pos2(left + i as f32 * tab_w, rect.top() + xs::TAB_TOP),
+            vec2(tab_w, xs::TAB_HEIGHT),
+        );
+        let resp = ui.interact(r, ui.id().with(("sx_tab", tab.id)), Sense::click_and_drag());
+        if resp.hovered() {
+            hovered_index = Some(i);
+        }
+        tab_rects.push((tab.id, r));
+        responses.push(resp);
+    }
+
+    /* Holding a dragged item over another tab for a moment switches to it, so the
+    item can be dropped into that tab's folder, as in File Explorer. */
+    let hover_key = egui::Id::new("sx_tab_drag_hover");
+    let drag_over = drag_pointer.and_then(|p| {
+        tab_rects
+            .iter()
+            .find(|(id, r)| *id != active_id && r.contains(p))
+            .map(|(id, _)| *id)
+    });
+    match drag_over {
+        Some(id) => {
+            let now = ui.input(|i| i.time);
+            let since = ui.ctx().data_mut(|d| {
+                let entry = d.get_temp_mut_or_insert_with(hover_key, || (id, now));
+                if entry.0 != id {
+                    *entry = (id, now);
+                }
+                entry.1
+            });
+            const DRAG_HOVER_SWITCH_SECS: f64 = 0.5;
+            if now - since >= DRAG_HOVER_SWITCH_SECS {
+                action.activate = Some(id);
+                ui.ctx().data_mut(|d| d.remove::<(u64, f64)>(hover_key));
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(
+                        DRAG_HOVER_SWITCH_SECS - (now - since),
+                    ));
+            }
+        }
+        None => ui.ctx().data_mut(|d| d.remove::<(u64, f64)>(hover_key)),
+    }
+
+    for (i, tab) in tabs.iter().take(visible).enumerate() {
+        let r = tab_rects[i].1;
+        let resp = &responses[i];
+        let is_active = Some(i) == active_index;
+        let is_hovered = Some(i) == hovered_index;
+
+        if is_active {
+            let radius = xs::TAB_RADIUS as f32;
+            painter.rect_filled(
+                r,
+                CornerRadius {
+                    nw: xs::TAB_RADIUS,
+                    ne: xs::TAB_RADIUS,
+                    sw: 0,
+                    se: 0,
+                },
+                c.nav_row,
+            );
+            // Concave "feet" joining the tab to the navigation row.
+            for (corner_x, sign) in [(r.left(), -1.0f32), (r.right(), 1.0f32)] {
+                /* The square under the corner minus a quarter circle, as a fan from the
+                tab's bottom corner, so the strip behind (possibly Mica) shows through. */
+                let center = pos2(corner_x + sign * radius, r.bottom() - radius);
+                let mut mesh = egui::epaint::Mesh::default();
+                mesh.colored_vertex(pos2(corner_x, r.bottom()), c.nav_row);
+                const STEPS: usize = 8;
+                for step in 0..=STEPS {
+                    let t = step as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_2;
+                    /* From the tab edge (angle 0) down to the row (angle 90 degrees). */
+                    let p = pos2(
+                        center.x - sign * radius * t.cos(),
+                        center.y + radius * t.sin(),
+                    );
+                    mesh.colored_vertex(p, c.nav_row);
+                }
+                for step in 0..STEPS as u32 {
+                    mesh.add_triangle(0, step + 1, step + 2);
+                }
+                painter.add(egui::Shape::mesh(mesh));
+            }
+        } else if is_hovered {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(r.left() + 2.0, r.top() + 2.0),
+                    pos2(r.right() - 2.0, r.bottom() - 6.0),
+                ),
+                6.0,
+                c.tab_hover,
+            );
+        } else {
+            // Separator between two resting inactive tabs.
+            let next = i + 1;
+            let next_is_active = Some(next) == active_index;
+            let next_is_hovered = Some(next) == hovered_index;
+            if next < visible && !next_is_active && !next_is_hovered {
+                painter.vline(
+                    r.right(),
+                    r.top() + 8.0..=r.bottom() - 12.0,
+                    Stroke::new(1.0, c.divider),
+                );
+            }
+        }
+
+        // Icon
+        let icon_rect = Rect::from_min_size(
+            pos2(
+                r.left() + 12.0,
+                r.center().y - 8.0 - if is_active { 0.0 } else { 2.0 },
+            ),
+            vec2(16.0, 16.0),
+        );
+        icon_image(&painter, icon_cache, &tab.full_path, true, icon_rect);
+
+        // Close button (active or hovered tab)
+        let close_rect = Rect::from_center_size(
+            pos2(r.right() - 17.0, icon_rect.center().y),
+            vec2(28.0, 24.0),
+        );
+        let show_close = is_active || is_hovered;
+        let close_resp = if show_close {
+            Some(ui.interact(
+                close_rect,
+                ui.id().with(("sx_tab_close", tab.id)),
+                Sense::click(),
+            ))
+        } else {
+            None
+        };
+
+        // Title
+        let text_left = icon_rect.right() + 12.0;
+        let text_right = if show_close {
+            close_rect.left() - 2.0
+        } else {
+            r.right() - 12.0
+        };
+        let max_w = (text_right - text_left).max(0.0);
+        let title = elide(ui, &tab.title, max_w);
+        paint_text(
+            &painter,
+            pos2(text_left, icon_rect.center().y),
+            Align2::LEFT_CENTER,
+            &title,
+            c.text,
+        );
+
+        if let Some(close_resp) = close_resp {
+            let surface = if is_active { c.nav_row } else { c.tab_hover };
+            if close_resp.hovered() {
+                painter.rect_filled(close_rect, 4.0, c.hover_on(surface));
+            }
+            paint_glyph(&painter, close_rect, glyph::CLOSE, 10.0, c.text);
+            if close_resp.clicked() {
+                action.close = Some(tab.id);
+                continue;
+            }
+        }
+
+        if resp.middle_clicked() {
+            action.close = Some(tab.id);
+        } else if resp.clicked() || resp.drag_started() {
+            action.activate = Some(tab.id);
+        }
+        if resp.drag_started() {
+            ui.ctx().data_mut(|d| d.insert_temp(reorder_key, tab.id));
+        }
+        if resp.hovered() && tab.full_path.to_string_lossy() != tab.title {
+            // Explorer shows the folder path as the tab tooltip.
+            let _ = resp.clone().on_hover_text(tab.full_path.to_string_lossy());
+        }
+    }
+
+    // Tab reordering by drag.
+    let dragged: Option<u64> = ui.ctx().data(|d| d.get_temp(reorder_key));
+    if let Some(dragged_id) = dragged {
+        let released = ui.input(|i| i.pointer.any_released() || !i.pointer.any_down());
+        if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+            let from = tab_rects.iter().position(|(id, _)| *id == dragged_id);
+            let insertion = tab_rects
+                .iter()
+                .filter(|(_, r)| pointer.x > r.center().x)
+                .count();
+            if let Some(from) = from {
+                if insertion != from && insertion != from + 1 && tab_rects.len() > 1 {
+                    let x = if insertion < tab_rects.len() {
+                        tab_rects[insertion].1.left()
+                    } else {
+                        tab_rects[tab_rects.len() - 1].1.right()
+                    };
+                    painter.vline(
+                        x,
+                        rect.top() + 10.0..=rect.bottom() - 6.0,
+                        Stroke::new(2.0, c.accent),
+                    );
+                    if released {
+                        action.reorder = Some((dragged_id, insertion));
+                    }
+                }
+            }
+        }
+        if released {
+            ui.ctx().data_mut(|d| d.remove::<u64>(reorder_key));
+        }
+    }
+
+    // "+" new tab
+    let plus_left = left + visible as f32 * tab_w + 4.0;
+    let plus_rect = Rect::from_min_size(
+        pos2(plus_left, rect.top() + xs::TAB_TOP),
+        vec2(plus_w, xs::TAB_HEIGHT - 4.0),
+    );
+    let plus_resp = ui.interact(plus_rect, ui.id().with("sx_tab_plus"), Sense::click());
+    button_fill(ui, &plus_resp, plus_rect, c, c.tab_strip);
+    paint_glyph(&painter, plus_rect, glyph::ADD, 12.0, c.text);
+    if tooltip(plus_resp, "Add new tab").clicked() {
+        action.open_new = true;
+    }
+
+    // Window drag area
+    let caption_left = rect.right() - caption_w;
+    let drag_rect = Rect::from_min_max(
+        pos2(plus_rect.right() + 2.0, rect.top()),
+        pos2(caption_left, rect.bottom()),
+    );
+    if drag_rect.width() > 2.0 {
+        let drag_resp = ui.interact(
+            drag_rect,
+            ui.id().with("sx_tab_drag"),
+            Sense::click_and_drag(),
+        );
+        if drag_resp.double_clicked() {
+            if let Some(hwnd) = hwnd {
+                crate::gui::windows::windowsoverrides::toggle_window_fullscreen(hwnd);
+            }
+        } else if drag_resp.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+
+    draw_caption_buttons(
+        ui,
+        Rect::from_min_max(pos2(caption_left, rect.top()), rect.right_bottom()),
+        c,
+        hwnd,
+    );
+    action
+}
+
+fn elide(ui: &egui::Ui, text: &str, max_w: f32) -> String {
+    if text_width(ui, text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let candidate: String = chars[..mid].iter().collect::<String>() + "...";
+        if text_width(ui, &candidate) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    chars[..lo].iter().collect::<String>() + "..."
+}
+
+/* Minimize / maximize / close, 46 px wide like Windows 11. */
+fn draw_caption_buttons(ui: &mut egui::Ui, rect: Rect, c: &ExplorerColors, hwnd: Option<HWND>) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsZoomed, PostMessageW, SW_MINIMIZE, ShowWindow, WM_CLOSE,
+    };
+    let Some(hwnd) = hwnd else { return };
+    let maximized = unsafe { IsZoomed(hwnd).as_bool() };
+    let painter = ui.painter_at(rect);
+    let h = xs_caption_height();
+    for (i, (g, kind)) in [
+        (glyph::MINIMIZE, 0),
+        (
+            if maximized {
+                glyph::RESTORE
+            } else {
+                glyph::MAXIMIZE
+            },
+            1,
+        ),
+        (glyph::CLOSE, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Rect::from_min_size(
+            pos2(
+                rect.left() + i as f32 * xs::CAPTION_BUTTON_WIDTH,
+                rect.top(),
+            ),
+            vec2(xs::CAPTION_BUTTON_WIDTH, h),
+        );
+        let resp = ui.interact(r, ui.id().with(("sx_caption", i)), Sense::click());
+        let mut glyph_color = c.text;
+        if resp.hovered() || resp.is_pointer_button_down_on() {
+            if kind == 2 {
+                let fill = if resp.is_pointer_button_down_on() {
+                    Color32::from_rgb(0x94, 0x1F, 0x13)
+                } else {
+                    c.close_hover
+                };
+                painter.rect_filled(r, 0.0, fill);
+                glyph_color = Color32::WHITE;
+            } else {
+                painter.rect_filled(r, 0.0, c.hover_on(c.tab_strip));
+            }
+        }
+        paint_glyph(&painter, r, g, 10.0, glyph_color);
+        if resp.clicked() {
+            unsafe {
+                match kind {
+                    0 => {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    }
+                    1 => crate::gui::windows::windowsoverrides::toggle_window_fullscreen(hwnd),
+                    _ => {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn xs_caption_height() -> f32 {
+    crate::gui::windows::windowsoverrides::CAPTION_BUTTON_HEIGHT
+}
+
+// ------------------------------------------------------------------
+// Navigation row: back / forward / up / refresh, address bar, search
+// ------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Crumb {
+    label: String,
+    path: PathBuf,
+}
+
+fn build_crumbs(current: &Path) -> Vec<Crumb> {
+    let s = current.to_string_lossy();
+    if s == MY_PC_PATH {
+        return vec![Crumb {
+            label: "This PC".into(),
+            path: PathBuf::from(MY_PC_PATH),
+        }];
+    }
+    if s == MY_RECYCLE_BIN_PATH {
+        return vec![Crumb {
+            label: "Recycle Bin".into(),
+            path: PathBuf::from(MY_RECYCLE_BIN_PATH),
+        }];
+    }
+    if s == MY_HOME_PATH {
+        return vec![Crumb {
+            label: "Home".into(),
+            path: PathBuf::from(MY_HOME_PATH),
+        }];
+    }
+    /* Explorer roots known folders (Downloads, Documents, the profile...) at the
+    folder itself instead of spelling out This PC > Local Disk > Users > ... */
+    let known_root = known_folder_roots()
+        .into_iter()
+        .filter(|root| current.starts_with(root))
+        .max_by_key(|root| root.components().count());
+    let mut chain: Vec<PathBuf> = current
+        .ancestors()
+        .take_while(|p| known_root.as_ref().is_none_or(|root| p.starts_with(root)))
+        .map(|p| p.to_path_buf())
+        .collect();
+    chain.reverse();
+    let mut crumbs = if known_root.is_some() {
+        Vec::new()
+    } else {
+        vec![Crumb {
+            label: "This PC".into(),
+            path: PathBuf::from(MY_PC_PATH),
+        }]
+    };
+    for p in chain {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        crumbs.push(Crumb {
+            label: shell_display_name(&p),
+            path: p,
+        });
+    }
+    crumbs
+}
+
+/* Paths typed into the address bar this session, newest first. Explorer's own
+TypedPaths follow them; SExplorer reads that list but never writes it. */
+static TYPED_THIS_SESSION: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn remember_address(path: &str) {
+    if let Ok(mut list) = TYPED_THIS_SESSION.lock() {
+        list.retain(|p| !p.eq_ignore_ascii_case(path));
+        list.insert(0, path.to_string());
+        list.truncate(25);
+    }
+}
+
+fn address_history() -> Vec<String> {
+    let mut out: Vec<String> = TYPED_THIS_SESSION
+        .lock()
+        .map(|l| l.clone())
+        .unwrap_or_default();
+    for path in crate::core::shell_settings::typed_paths() {
+        if !out.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/* Where a history entry leads: a folder, or one of SExplorer's virtual places. */
+fn launch_target(path: &str) -> PathBuf {
+    let expanded = PathBuf::from(expand_environment_variables(path));
+    crate::core::launch::normalize_path(expanded)
+}
+
+fn known_folder_roots() -> Vec<PathBuf> {
+    [
+        dirs::home_dir(),
+        dirs::desktop_dir(),
+        dirs::document_dir(),
+        dirs::download_dir(),
+        dirs::audio_dir(),
+        dirs::picture_dir(),
+        dirs::video_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/* Persistent per-window state for the navigation row. */
+#[derive(Default, Clone)]
+pub struct NavRowState {
+    pub focus_search: bool,
+    pub focus_address: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_nav_row(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    view: &mut TabView,
+    tab_id: u64,
+    c: &ExplorerColors,
+    icon_cache: &IconCache,
+    state: &mut NavRowState,
+) -> ItemViewerNavBarAction {
+    let mut action = ItemViewerNavBarAction::default();
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, c.nav_row);
+
+    let is_root = view.nav.is_root();
+    let is_recycle = view.nav.is_recycle_bin();
+    let cy = rect.top() + 24.0;
+    let buttons: [(char, bool, &str); 4] = [
+        (
+            glyph::BACK,
+            view.nav.can_go_back(),
+            "Back (Alt + Left Arrow)",
+        ),
+        (
+            glyph::FORWARD,
+            view.nav.can_go_forward(),
+            "Forward (Alt + Right Arrow)",
+        ),
+        (
+            glyph::UP,
+            !is_root && !is_recycle,
+            "Up to parent folder (Alt + Up Arrow)",
+        ),
+        (glyph::REFRESH, true, "Refresh (F5)"),
+    ];
+    for (i, (g, enabled, tip)) in buttons.into_iter().enumerate() {
+        let center = pos2(rect.left() + 28.0 + i as f32 * 48.0, cy);
+        let r = Rect::from_center_size(center, vec2(40.0, 32.0));
+        let resp = ui.interact(
+            r,
+            ui.id().with(("sx_nav_btn", i)),
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        if enabled {
+            button_fill(ui, &resp, r, c, c.nav_row);
+        }
+        paint_glyph(
+            &painter,
+            r,
+            g,
+            16.0,
+            if enabled { c.icon } else { c.text_disabled },
+        );
+        let resp = tooltip(resp, tip);
+        if enabled && resp.clicked() {
+            match i {
+                0 => action.nav = Some(ItemViewerNavAction::Back),
+                1 => action.nav = Some(ItemViewerNavAction::Forward),
+                2 => action.nav = Some(ItemViewerNavAction::Up),
+                _ => action.refresh_current_directory = true,
+            }
+        }
+    }
+
+    // Keyboard shortcuts owned by the navigation row.
+    let (alt_left, alt_right, alt_up, f5, focus_addr, focus_search) = ui.input(|i| {
+        let alt = i.modifiers.alt;
+        (
+            alt && i.key_pressed(egui::Key::ArrowLeft),
+            alt && i.key_pressed(egui::Key::ArrowRight),
+            alt && i.key_pressed(egui::Key::ArrowUp),
+            i.key_pressed(egui::Key::F5),
+            (i.modifiers.ctrl && i.key_pressed(egui::Key::L))
+                || (alt && i.key_pressed(egui::Key::D))
+                || i.key_pressed(egui::Key::F4),
+            (i.modifiers.ctrl && i.key_pressed(egui::Key::E))
+                || (i.modifiers.ctrl && i.key_pressed(egui::Key::F))
+                || i.key_pressed(egui::Key::F3),
+        )
+    });
+    if action.nav.is_none() {
+        if alt_left && view.nav.can_go_back() {
+            action.nav = Some(ItemViewerNavAction::Back);
+        } else if alt_right && view.nav.can_go_forward() {
+            action.nav = Some(ItemViewerNavAction::Forward);
+        } else if alt_up && !is_root && !is_recycle {
+            action.nav = Some(ItemViewerNavAction::Up);
+        }
+    }
+    if f5 {
+        action.refresh_current_directory = true;
+    }
+    if focus_addr {
+        state.focus_address = true;
+    }
+    if focus_search {
+        state.focus_search = true;
+    }
+
+    // Layout: address bar fills the space between the buttons and the search box.
+    let search_w = (rect.width() * 0.2386).clamp(140.0, 302.0).floor();
+    let input_top = rect.top() + 8.0;
+    let search_rect = Rect::from_min_size(
+        pos2(rect.right() - 12.0 - search_w, input_top),
+        vec2(search_w, xs::INPUT_HEIGHT),
+    );
+    let addr_rect = Rect::from_min_max(
+        pos2(rect.left() + 202.0, input_top),
+        pos2(search_rect.left() - 8.0, input_top + xs::INPUT_HEIGHT),
+    );
+
+    draw_address_bar(
+        ui,
+        addr_rect,
+        view,
+        tab_id,
+        c,
+        icon_cache,
+        state,
+        &mut action,
+    );
+    draw_search_box(ui, search_rect, view, tab_id, c, state);
+
+    // Mouse back/forward buttons work anywhere in the window.
+    if action.nav.is_none() {
+        let (b, f) = ui.input(|i| {
+            (
+                i.pointer.button_pressed(egui::PointerButton::Extra1),
+                i.pointer.button_pressed(egui::PointerButton::Extra2),
+            )
+        });
+        if b && view.nav.can_go_back() {
+            action.nav = Some(ItemViewerNavAction::Back);
+        } else if f && view.nav.can_go_forward() {
+            action.nav = Some(ItemViewerNavAction::Forward);
+        }
+    }
+    action
+}
+
+fn input_fill(
+    painter: &egui::Painter,
+    rect: Rect,
+    c: &ExplorerColors,
+    hovered: bool,
+    focused: bool,
+) {
+    let fill = if focused {
+        c.content
+    } else if hovered {
+        c.input_hover
+    } else {
+        c.input
+    };
+    painter.rect_filled(rect, xs::INPUT_RADIUS as f32, fill);
+    if focused {
+        painter.rect_stroke(
+            rect,
+            xs::INPUT_RADIUS as f32,
+            Stroke::new(1.0, c.divider),
+            egui::StrokeKind::Inside,
+        );
+        let line = Rect::from_min_max(
+            pos2(rect.left() + 1.0, rect.bottom() - 2.0),
+            pos2(rect.right() - 1.0, rect.bottom()),
+        );
+        painter.rect_filled(
+            line,
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: xs::INPUT_RADIUS,
+                se: xs::INPUT_RADIUS,
+            },
+            c.input_focus_line,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_address_bar(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    view: &mut TabView,
+    tab_id: u64,
+    c: &ExplorerColors,
+    icon_cache: &IconCache,
+    state: &mut NavRowState,
+    action: &mut ItemViewerNavBarAction,
+) {
+    let edit_id = egui::Id::new(("sx_address_edit", tab_id));
+    if state.focus_address && !view.breadcrumb_path_editing {
+        view.breadcrumb_path_editing = true;
+        view.breadcrumb_path_buffer = editable_path(&view.nav.current);
+        view.breadcrumb_select_all_on_focus = true;
+        view.breadcrumb_just_started_editing = false;
+    }
+    state.focus_address = false;
+
+    let hovered = ui.rect_contains_pointer(rect);
+    let painter = ui.painter_at(rect.expand(1.0));
+
+    if view.breadcrumb_path_editing {
+        input_fill(&painter, rect, c, hovered, true);
+        if view.breadcrumb_select_all_on_focus {
+            let mut st = egui::widgets::text_edit::TextEditState::load(ui.ctx(), edit_id)
+                .unwrap_or_default();
+            let end = egui::text::CCursor::new(view.breadcrumb_path_buffer.chars().count());
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                end,
+            )));
+            st.store(ui.ctx(), edit_id);
+            view.breadcrumb_select_all_on_focus = false;
+        }
+        let inner = Rect::from_min_max(
+            pos2(rect.left() + 10.0, rect.top() + 1.0),
+            pos2(rect.right() - 10.0, rect.bottom() - 2.0),
+        );
+        let resp = ui.put(
+            inner,
+            egui::TextEdit::singleline(&mut view.breadcrumb_path_buffer)
+                .id(edit_id)
+                .frame(egui::Frame::NONE)
+                .font(xs::address_font())
+                .text_color(c.text)
+                .vertical_align(egui::Align::Center)
+                .desired_width(inner.width()),
+        );
+        if !view.breadcrumb_just_started_editing {
+            resp.request_focus();
+            view.breadcrumb_just_started_editing = true;
+        }
+        action.is_breadcrumb_path_edit_active = resp.has_focus();
+        let (enter, escape) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        let mut exit = false;
+        /* Explorer's history dropdown: typed paths, filtered once the text changes. */
+        let typed = view.breadcrumb_path_buffer.trim().to_string();
+        let unchanged = typed.eq_ignore_ascii_case(&editable_path(&view.nav.current));
+        let history: Vec<String> = address_history()
+            .into_iter()
+            .filter(|p| unchanged || p.to_lowercase().starts_with(&typed.to_lowercase()))
+            .take(12)
+            .collect();
+        if !history.is_empty() {
+            let row_h = 30.0;
+            let list_rect = Rect::from_min_size(
+                pos2(rect.left(), rect.bottom() + 2.0),
+                vec2(rect.width(), history.len() as f32 * row_h + 8.0),
+            );
+            let pressed = ui.input(|i| i.pointer.primary_pressed());
+            let pointer = ui.input(|i| i.pointer.interact_pos());
+            egui::Area::new(egui::Id::new(("sx_address_history", tab_id)))
+                .order(egui::Order::Foreground)
+                .fixed_pos(list_rect.min)
+                .show(ui.ctx(), |ui| {
+                    let painter = ui.painter().clone();
+                    painter.rect_filled(list_rect, 8.0, c.hover_on(c.nav_row));
+                    painter.rect_stroke(
+                        list_rect,
+                        8.0,
+                        Stroke::new(1.0, c.divider),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.allocate_rect(list_rect, Sense::hover());
+                    for (i, path) in history.iter().enumerate() {
+                        let row = Rect::from_min_size(
+                            pos2(
+                                list_rect.left() + 4.0,
+                                list_rect.top() + 4.0 + i as f32 * row_h,
+                            ),
+                            vec2(list_rect.width() - 8.0, row_h),
+                        );
+                        let over = pointer.is_some_and(|p| row.contains(p));
+                        if over {
+                            painter.rect_filled(row, 4.0, c.hover_on(c.hover_on(c.nav_row)));
+                        }
+                        paint_text(
+                            &painter,
+                            pos2(row.left() + 12.0, row.center().y),
+                            Align2::LEFT_CENTER,
+                            &elide(ui, path, row.width() - 24.0),
+                            c.text,
+                        );
+                        /* Picked on press: the text box loses focus on the same click. */
+                        if over && pressed {
+                            action.nav_to = Some(launch_target(path));
+                            exit = true;
+                        }
+                    }
+                });
+        }
+        if exit {
+        } else if enter {
+            let input = view
+                .breadcrumb_path_buffer
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            let lower = input.to_lowercase();
+            if lower == "this pc" || lower == "computer" {
+                action.nav_to = Some(PathBuf::from(MY_PC_PATH));
+                exit = true;
+            } else if lower == "recycle bin" || lower == "shell:recyclebinfolder" {
+                action.nav_to = Some(PathBuf::from(MY_RECYCLE_BIN_PATH));
+                exit = true;
+            } else {
+                let expanded = PathBuf::from(expand_environment_variables(&input));
+                if expanded.exists() {
+                    remember_address(&input);
+                    action.nav_to = Some(expanded);
+                    exit = true;
+                } else if input.contains("://") || input.starts_with("shell:") {
+                    // URLs and shell: commands go to Windows, like Explorer does.
+                    open_in_windows_explorer(&input);
+                    exit = true;
+                } else {
+                    view.breadcrumb_path_error = true;
+                    view.breadcrumb_path_error_animation_time = ui.input(|i| i.time);
+                }
+            }
+        } else if escape || resp.lost_focus() {
+            exit = true;
+        }
+        if exit {
+            view.breadcrumb_path_editing = false;
+            view.breadcrumb_just_started_editing = false;
+            view.breadcrumb_path_error = false;
+            view.breadcrumb_path_buffer = editable_path(&view.nav.current);
+            ui.memory_mut(|m| m.surrender_focus(edit_id));
+        }
+        if view.breadcrumb_path_error {
+            painter.rect_stroke(
+                rect,
+                xs::INPUT_RADIUS as f32,
+                Stroke::new(1.0, crate::gui::theme::error_color(true)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        return;
+    }
+
+    input_fill(&painter, rect, c, hovered, false);
+
+    // Leading location icon.
+    let icon_rect = Rect::from_min_size(
+        pos2(rect.left() + 12.0, rect.center().y - 8.0),
+        vec2(16.0, 16.0),
+    );
+    let crumbs = build_crumbs(&view.nav.current);
+    if view.nav.is_recycle_bin() {
+        icon_image(
+            &painter,
+            icon_cache,
+            &PathBuf::from(SHELL_RECYCLE_BIN),
+            true,
+            icon_rect,
+        );
+    } else {
+        // Explorer draws a monochrome "This PC" glyph here.
+        paint_glyph(&painter, icon_rect, '\u{E7F4}', 16.0, c.text);
+    }
+
+    // Fit crumbs: drop leading ones until they fit.
+    /* Explorer's crumb chevrons are 20 px cells; a label has 13 px before it and 9 after. */
+    const CHEVRON_W: f32 = 20.0;
+    const PAD: f32 = 13.0;
+    const PAD_AFTER: f32 = 9.0;
+    let crumb_width = |label: &str| {
+        ui.fonts_mut(|f| {
+            f.layout_no_wrap(label.to_string(), xs::address_font(), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    let widths: Vec<f32> = crumbs
+        .iter()
+        .map(|cr| crumb_width(&cr.label) + PAD + PAD_AFTER)
+        .collect();
+    let avail = rect.right() - 8.0 - (icon_rect.right() + 11.0);
+    let mut first = 0usize;
+    let total = |from: usize| -> f32 {
+        (from..crumbs.len())
+            .map(|i| widths[i] + CHEVRON_W)
+            .sum::<f32>()
+            + CHEVRON_W
+    };
+    while first + 1 < crumbs.len() && total(first) > avail {
+        first += 1;
+    }
+
+    let mut x = icon_rect.right() + 11.0;
+    // Leading chevron: lists the hidden levels (or This PC's drives).
+    let lead_chev = Rect::from_min_size(
+        pos2(x, rect.top() + 4.0),
+        vec2(CHEVRON_W, rect.height() - 8.0),
+    );
+    let lead_target = if first > 0 {
+        crumbs[first - 1].path.clone()
+    } else {
+        PathBuf::from(MY_PC_PATH)
+    };
+    let lead_glyph = if first > 0 {
+        '\u{E76B}'
+    } else {
+        glyph::CHEVRON_RIGHT
+    };
+    chevron_with_menu(
+        ui,
+        lead_chev,
+        &lead_target,
+        ("sx_crumb_lead", tab_id),
+        lead_glyph,
+        c,
+        action,
+        if first > 0 {
+            Some(&crumbs[..first])
+        } else {
+            None
+        },
+    );
+    x += CHEVRON_W;
+
+    for i in first..crumbs.len() {
+        let cr = &crumbs[i];
+        let r = Rect::from_min_size(
+            pos2(x, rect.top() + 4.0),
+            vec2(widths[i], rect.height() - 8.0),
+        );
+        let resp = ui.interact(r, ui.id().with(("sx_crumb", tab_id, i)), Sense::click());
+        button_fill(ui, &resp, r, c, c.input);
+        painter.text(
+            pos2(r.left() + PAD, r.center().y),
+            Align2::LEFT_CENTER,
+            &cr.label,
+            xs::address_font(),
+            c.text,
+        );
+        if resp.clicked() {
+            action.nav_to = Some(cr.path.clone());
+        }
+        if resp.middle_clicked() {
+            action.nav_to = None;
+        }
+        x += widths[i];
+        let chev = Rect::from_min_size(
+            pos2(x, rect.top() + 4.0),
+            vec2(CHEVRON_W, rect.height() - 8.0),
+        );
+        chevron_with_menu(
+            ui,
+            chev,
+            &cr.path,
+            ("sx_crumb_chev", tab_id, i),
+            glyph::CHEVRON_RIGHT,
+            c,
+            action,
+            None,
+        );
+        x += CHEVRON_W;
+    }
+
+    // Empty area: click to type a path.
+    let empty = Rect::from_min_max(pos2(x, rect.top()), rect.right_bottom());
+    if empty.width() > 4.0 {
+        let resp = ui.interact(
+            empty,
+            ui.id().with(("sx_addr_empty", tab_id)),
+            Sense::click(),
+        );
+        if resp.clicked() {
+            view.breadcrumb_path_editing = true;
+            view.breadcrumb_path_buffer = editable_path(&view.nav.current);
+            view.breadcrumb_select_all_on_focus = true;
+            view.breadcrumb_just_started_editing = false;
+        }
+    }
+}
+
+fn editable_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s == MY_PC_PATH {
+        "This PC".to_string()
+    } else if s == MY_RECYCLE_BIN_PATH {
+        "Recycle Bin".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/* A breadcrumb chevron; clicking it lists the subfolders of `parent`. */
+#[allow(clippy::too_many_arguments)]
+fn chevron_with_menu(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    parent: &Path,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    g: char,
+    c: &ExplorerColors,
+    action: &mut ItemViewerNavBarAction,
+    hidden_levels: Option<&[Crumb]>,
+) {
+    let resp = ui.interact(rect, ui.id().with(id_salt), Sense::click());
+    let popup_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    button_fill(ui, &resp, rect, c, c.input);
+    let shown = if popup_open && g == glyph::CHEVRON_RIGHT {
+        glyph::CHEVRON_DOWN
+    } else {
+        g
+    };
+    paint_glyph(ui.painter(), rect, shown, 8.0, c.text);
+
+    egui::Popup::menu(&resp)
+        .frame(menu_frame(c))
+        .gap(4.0)
+        .show(|ui| {
+            ui.set_min_width(220.0);
+            ui.set_max_width(220.0);
+            egui::ScrollArea::vertical()
+                .max_height(420.0)
+                .show(ui, |ui| {
+                    if let Some(levels) = hidden_levels {
+                        for cr in levels.iter().rev() {
+                            if menu_item(ui, c, None, &cr.label, false, true) {
+                                action.nav_to = Some(cr.path.clone());
+                                ui.close();
+                            }
+                        }
+                        return;
+                    }
+                    for (label, path) in list_child_folders(parent) {
+                        if menu_item(ui, c, None, &label, false, true) {
+                            action.nav_to = Some(path);
+                            ui.close();
+                        }
+                    }
+                });
+        });
+}
+
+/* Subfolders of a folder for the breadcrumb dropdown (drives for This PC). */
+fn list_child_folders(parent: &Path) -> Vec<(String, PathBuf)> {
+    if parent.to_string_lossy() == MY_PC_PATH {
+        return crate::core::drives::get_drive_infos()
+            .into_iter()
+            .map(|d| (shell_display_name(&d.path), d.path))
+            .collect();
+    }
+    let mut out: Vec<(String, PathBuf)> = std::fs::read_dir(parent)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .filter(|e| !is_hidden_or_system(&e.path()))
+                .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by_key(|(n, _)| n.to_lowercase());
+    out.truncate(500);
+    out
+}
+
+fn is_hidden_or_system(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::metadata(path)
+        .map(|m| m.file_attributes() & (0x2 | 0x4) != 0)
+        .unwrap_or(false)
+}
+
+fn draw_search_box(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    view: &mut TabView,
+    tab_id: u64,
+    c: &ExplorerColors,
+    state: &mut NavRowState,
+) {
+    let id = egui::Id::new(("sx_search", tab_id));
+    let focused = ui.memory(|m| m.has_focus(id));
+    let hovered = ui.rect_contains_pointer(rect);
+    let painter = ui.painter_at(rect.expand(1.0));
+    input_fill(&painter, rect, c, hovered, focused);
+
+    let folder_name = shell_display_name(&view.nav.current);
+    let hint = format!("Search {}", folder_name);
+    let glyph_rect =
+        Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), vec2(20.0, 20.0));
+    let inner = Rect::from_min_max(
+        pos2(rect.left() + 15.0, rect.top() + 1.0),
+        pos2(glyph_rect.left() - 4.0, rect.bottom() - 2.0),
+    );
+
+    let filter = &mut view.item_viewer_filter_state;
+    let before = filter.query.clone();
+    let resp = ui.put(
+        inner,
+        egui::TextEdit::singleline(&mut filter.query)
+            .id(id)
+            .frame(egui::Frame::NONE)
+            .font(xs::address_font())
+            .text_color(c.text)
+            .hint_text(
+                egui::RichText::new(elide(ui, &hint, inner.width() * 0.85))
+                    .font(xs::address_font())
+                    .color(c.text_secondary),
+            )
+            .vertical_align(egui::Align::Center)
+            .desired_width(inner.width()),
+    );
+    if state.focus_search {
+        resp.request_focus();
+        state.focus_search = false;
+    }
+    if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        filter.query.clear();
+        ui.memory_mut(|m| m.surrender_focus(id));
+    }
+    if filter.query != before {
+        filter.active = !filter.query.is_empty();
+        filter.dirty = true;
+        filter.last_input_time = ui.input(|i| i.time);
+    }
+
+    if !filter.query.is_empty() {
+        // Clear button replaces the magnifier while searching.
+        let resp = ui.interact(
+            glyph_rect,
+            ui.id().with(("sx_search_clear", tab_id)),
+            Sense::click(),
+        );
+        button_fill(ui, &resp, glyph_rect, c, c.input);
+        paint_glyph(&painter, glyph_rect, glyph::CLOSE, 9.0, c.text_secondary);
+        if resp.clicked() {
+            filter.query.clear();
+            filter.active = false;
+            filter.dirty = true;
+        }
+    } else {
+        paint_glyph(&painter, glyph_rect, glyph::SEARCH, 14.0, c.text_secondary);
+    }
+}
+
+// ------------------------------------------------------------------
+// Command bar
+// ------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct CommandBarOut {
+    pub nav: ItemViewerNavBarAction,
+    pub topbar: TopbarAction,
+    pub item: Option<ItemViewerAction>,
+    pub toggle_hidden: bool,
+    pub toggle_preview: bool,
+    pub toggle_compact: bool,
+    pub set_display_mode: Option<ItemViewerDisplayMode>,
+    pub set_icon_size: Option<crate::gui::windows::containers::structs::GalleryThumbnailSize>,
+    pub set_group_by: Option<crate::gui::windows::containers::grouping::GroupBy>,
+    pub open_terminal: bool,
+    pub context_command: Option<ContextCommand>,
+}
+
+/* The extra command bar buttons Explorer shows for what is selected or open. */
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextCommand {
+    ExtractAll(PathBuf),
+    SetBackground(PathBuf),
+    RotateLeft(PathBuf),
+    RotateRight(PathBuf),
+    EmptyRecycleBin,
+    RestoreAll,
+    RestoreSelected,
+}
+
+impl ContextCommand {
+    fn label(&self) -> &'static str {
+        match self {
+            ContextCommand::ExtractAll(_) => "Extract all",
+            ContextCommand::SetBackground(_) => "Set as background",
+            ContextCommand::RotateLeft(_) => "Rotate left",
+            ContextCommand::RotateRight(_) => "Rotate right",
+            ContextCommand::EmptyRecycleBin => "Empty Recycle Bin",
+            ContextCommand::RestoreAll => "Restore all items",
+            ContextCommand::RestoreSelected => "Restore the selected items",
+        }
+    }
+
+    fn glyph(&self) -> char {
+        match self {
+            ContextCommand::ExtractAll(_) => glyph::EXTRACT_ALL,
+            ContextCommand::SetBackground(_) => glyph::SET_BACKGROUND,
+            ContextCommand::RotateLeft(_) => glyph::ROTATE_LEFT,
+            ContextCommand::RotateRight(_) => glyph::ROTATE_RIGHT,
+            ContextCommand::EmptyRecycleBin => glyph::DELETE,
+            ContextCommand::RestoreAll | ContextCommand::RestoreSelected => glyph::RESTORE_ITEMS,
+        }
+    }
+}
+
+const WALLPAPER_IMAGE_EXTENSIONS: [&str; 8] =
+    ["jpg", "jpeg", "jfif", "png", "bmp", "gif", "tif", "tiff"];
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+pub fn contextual_commands(
+    current: &Path,
+    is_recycle_bin: bool,
+    selected: &[PathBuf],
+    is_file: impl Fn(&Path) -> bool,
+) -> Vec<ContextCommand> {
+    if is_recycle_bin {
+        let restore = if selected.is_empty() {
+            ContextCommand::RestoreAll
+        } else {
+            ContextCommand::RestoreSelected
+        };
+        return vec![ContextCommand::EmptyRecycleBin, restore];
+    }
+    if let [only] = selected
+        && is_file(only)
+    {
+        if has_extension(only, &["zip"]) {
+            return vec![ContextCommand::ExtractAll(only.clone())];
+        }
+        if has_extension(only, &WALLPAPER_IMAGE_EXTENSIONS) {
+            return vec![
+                ContextCommand::SetBackground(only.clone()),
+                ContextCommand::RotateLeft(only.clone()),
+                ContextCommand::RotateRight(only.clone()),
+            ];
+        }
+    }
+    /* Inside a compressed folder Explorer offers to extract the whole archive. */
+    current
+        .ancestors()
+        .find(|p| has_extension(p, &["zip"]) && is_file(p))
+        .map(|zip| vec![ContextCommand::ExtractAll(zip.to_path_buf())])
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_command_bar(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    view: &TabView,
+    c: &ExplorerColors,
+    clipboard_has_files: bool,
+    show_hidden: bool,
+    preview_open: bool,
+    compact: bool,
+    dark_mode: bool,
+    has_split: bool,
+    icon_cache: Option<&IconCache>,
+    hwnd: Option<windows::Win32::Foundation::HWND>,
+) -> CommandBarOut {
+    let mut out = CommandBarOut::default();
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, c.content);
+    painter.hline(
+        rect.x_range(),
+        rect.top() + 0.5,
+        Stroke::new(1.0, c.divider),
+    );
+    painter.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, c.divider),
+    );
+
+    let is_recycle = view.nav.is_recycle_bin();
+    let is_root = view.nav.is_root();
+    let mut selected: Vec<PathBuf> = view.explorer_state.selected_paths.iter().cloned().collect();
+    selected.sort();
+    let has_sel = !selected.is_empty();
+    let can_edit = has_sel && !is_recycle && !is_root;
+    let can_paste = clipboard_has_files && !is_recycle && !is_root;
+    /* Positions below are measured on Explorer's command bar, whose content sits
+    one pixel below the bar's centre. */
+    let cy = rect.center().y + 1.0;
+
+    // "New" dropdown
+    let new_rect = Rect::from_min_size(pos2(rect.left() + 8.0, cy - 16.0), vec2(81.0, 32.0));
+    let new_enabled = !is_recycle && !is_root;
+    let new_resp = labeled_button(
+        ui,
+        new_rect,
+        c,
+        glyph::NEW,
+        "New",
+        true,
+        new_enabled,
+        ("sx_cmd_new",),
+    );
+    if new_enabled {
+        egui::Popup::menu(&new_resp)
+            .frame(menu_frame(c))
+            .gap(4.0)
+            .show(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.set_min_width(280.0);
+                ui.set_max_width(280.0);
+                new_menu_items(ui, c, icon_cache, &view.nav.current, hwnd, &mut out.item);
+            });
+    }
+    vsep(&painter, rect.left() + 96.0, cy, c);
+
+    // Cut / copy / paste / rename / share / delete
+    let icons: [(char, bool, &str); 6] = [
+        (glyph::CUT, can_edit, "Cut (Ctrl+X)"),
+        (glyph::COPY, has_sel && !is_recycle, "Copy (Ctrl+C)"),
+        (glyph::PASTE, can_paste, "Paste (Ctrl+V)"),
+        (
+            glyph::RENAME,
+            can_edit && selected.len() == 1,
+            "Rename (F2)",
+        ),
+        (glyph::SHARE, false, "Share (not available yet)"),
+        (glyph::DELETE, has_sel && !is_root, "Delete (Delete)"),
+    ];
+    for (i, (g, enabled, tip)) in icons.into_iter().enumerate() {
+        let center = pos2(rect.left() + 123.0 + i as f32 * 48.0, cy);
+        let r = Rect::from_center_size(center, vec2(40.0, 32.0));
+        let resp = ui.interact(
+            r,
+            ui.id().with(("sx_cmd_icon", i)),
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        if enabled {
+            button_fill(ui, &resp, r, c, c.content);
+        }
+        let accent = if enabled {
+            c.icon_accent
+        } else {
+            c.icon_accent.lerp_to_gamma(c.content, 0.65)
+        };
+        let base = if enabled { c.icon } else { c.text_disabled };
+        match command_icon_accent(g) {
+            Some(part) => paint_glyph_two_tone(&painter, r, g, 16.0, base, accent, part),
+            None => paint_glyph(&painter, r, g, 16.0, base),
+        }
+        let resp = tooltip(resp, tip);
+        if enabled && resp.clicked() {
+            match i {
+                0 => out.nav.context_action = Some(ItemViewerContextAction::Cut(selected.clone())),
+                1 => out.nav.context_action = Some(ItemViewerContextAction::Copy(selected.clone())),
+                2 => out.nav.context_action = Some(ItemViewerContextAction::Paste),
+                3 => out.nav.rename_path = selected.first().cloned(),
+                _ => {
+                    let permanent = is_recycle || ui.input(|i| i.modifiers.shift);
+                    out.nav.context_action = Some(ItemViewerContextAction::Delete {
+                        paths: selected.clone(),
+                        permanent,
+                    });
+                }
+            }
+        }
+    }
+    vsep(&painter, rect.left() + 389.0, cy, c);
+
+    // Sort
+    let sort_rect = Rect::from_min_size(pos2(rect.left() + 396.0, cy - 16.0), vec2(79.0, 32.0));
+    let sort_resp = labeled_button(
+        ui,
+        sort_rect,
+        c,
+        glyph::SORT,
+        "Sort",
+        true,
+        true,
+        ("sx_cmd_sort",),
+    );
+    let group_by = crate::gui::windows::containers::grouping::group_by_for(&view.nav.current);
+    egui::Popup::menu(&sort_resp)
+        .frame(menu_frame(c))
+        .gap(4.0)
+        .show(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.set_min_width(220.0);
+            ui.set_max_width(220.0);
+            let current = view.sort_keys.first().map(|k| (k.column, k.ascending));
+            /* Explorer lists the folder's main columns and moves the rest under More. */
+            let mut sort_choice = |ui: &mut egui::Ui, label: &str, col: SortColumn| {
+                let selected = current.map(|(c0, _)| c0 == col).unwrap_or(false);
+                if menu_radio_item(ui, c, None, label, selected) && !selected {
+                    out.item = Some(ItemViewerAction::Sort {
+                        column: col,
+                        additive: false,
+                        remove: false,
+                    });
+                    ui.close();
+                }
+            };
+            sort_choice(ui, "Name", SortColumn::Name);
+            sort_choice(ui, "Date modified", SortColumn::Modified);
+            sort_choice(ui, "Type", SortColumn::Type);
+            let more = menu_submenu_item(ui, c, None, "More");
+            submenu(ui, &more, c, "sx_sort_more", |ui| {
+                sort_choice(ui, "Size", SortColumn::Size);
+                sort_choice(ui, "Date created", SortColumn::Created);
+            });
+            menu_separator(ui, c);
+            let asc = current.map(|(_, a)| a).unwrap_or(true);
+            for (label, want_asc) in [("Ascending", true), ("Descending", false)] {
+                if menu_radio_item(ui, c, None, label, asc == want_asc) {
+                    if asc != want_asc
+                        && let Some((col, _)) = current
+                    {
+                        out.item = Some(ItemViewerAction::Sort {
+                            column: col,
+                            additive: false,
+                            remove: false,
+                        });
+                    }
+                    ui.close();
+                }
+            }
+            menu_separator(ui, c);
+            let sub = menu_submenu_item(ui, c, Some('\u{E8C4}'), "Group by");
+            submenu(ui, &sub, c, "sx_sort_group_by", |ui| {
+                for (by, label) in crate::gui::windows::containers::grouping::GroupBy::MENU {
+                    if by == crate::gui::windows::containers::grouping::GroupBy::None {
+                        menu_separator(ui, c);
+                    }
+                    if menu_radio_item(ui, c, None, label, group_by == by) {
+                        out.set_group_by = Some(by);
+                        ui.close();
+                    }
+                }
+            });
+        });
+
+    // View
+    let view_rect = Rect::from_min_size(pos2(rect.left() + 484.0, cy - 16.0), vec2(82.0, 32.0));
+    let view_resp = labeled_button(
+        ui,
+        view_rect,
+        c,
+        glyph::VIEW_LINES,
+        "View",
+        true,
+        true,
+        ("sx_cmd_view",),
+    );
+    egui::Popup::menu(&view_resp)
+        .frame(menu_frame(c))
+        .gap(4.0)
+        .show(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.set_min_width(240.0);
+            ui.set_max_width(240.0);
+            use crate::gui::windows::containers::structs::GalleryThumbnailSize as S;
+            let is_details = view.display_mode == ItemViewerDisplayMode::Details;
+            let size = view.gallery_state.thumbnail_size;
+            let modes: [(Option<S>, char, &str); 8] = [
+                (Some(S::ExtraLarge), '\u{E739}', "Extra large icons"),
+                (Some(S::Medium), '\u{E739}', "Large icons"),
+                (Some(S::Small), '\u{E739}', "Medium icons"),
+                (Some(S::ExtraSmall), '\u{F0E2}', "Small icons"),
+                (Some(S::List), '\u{E8FD}', "List"),
+                (None, '\u{E292}', "Details"),
+                (Some(S::Tiles), '\u{E71D}', "Tiles"),
+                (Some(S::Content), '\u{E15C}', "Content"),
+            ];
+            for (mode, g, label) in modes {
+                let selected = match mode {
+                    None => is_details,
+                    Some(S::Medium) => !is_details && matches!(size, S::Medium | S::Large),
+                    Some(m) => !is_details && size == m,
+                };
+                if menu_radio_item(ui, c, Some(g), label, selected) {
+                    match mode {
+                        None => out.set_display_mode = Some(ItemViewerDisplayMode::Details),
+                        Some(m) => out.set_icon_size = Some(m),
+                    }
+                    ui.close();
+                }
+            }
+            menu_separator(ui, c);
+            if menu_radio_item(ui, c, Some(glyph::PREVIEW), "Preview pane", preview_open) {
+                out.toggle_preview = true;
+                ui.close();
+            }
+            menu_separator(ui, c);
+            let sub = menu_submenu_item(ui, c, Some('\u{E7B3}'), "Show");
+            submenu(ui, &sub, c, "sx_view_show", |ui| {
+                if menu_item(ui, c, Some('\u{E73F}'), "Compact view", compact, true) {
+                    out.toggle_compact = true;
+                    ui.close();
+                }
+                if menu_item(ui, c, Some('\u{E7B3}'), "Hidden items", show_hidden, true) {
+                    out.toggle_hidden = true;
+                    ui.close();
+                }
+            });
+        });
+    vsep(&painter, rect.left() + 573.0, cy, c);
+
+    /* Context buttons follow View: Explorer puts each icon 19 px after the separator
+    and 24 px before its label, 25 px between buttons, and a separator 20 px after the
+    last label. Buttons that would reach the Preview button move into See more. */
+    let commands = contextual_commands(&view.nav.current, is_recycle, &selected, |p| p.is_file());
+    let right_limit = rect.right() - 12.0 - 86.0 - 12.0 - 52.0;
+    let mut sep_x = rect.left() + 573.0;
+    let mut overflow: Vec<ContextCommand> = Vec::new();
+    let mut x = sep_x + 9.0;
+    for (i, command) in commands.iter().enumerate() {
+        let w = 34.0 + text_width(ui, command.label()) + 21.0;
+        if !overflow.is_empty() || x + w > right_limit {
+            overflow.push(command.clone());
+            continue;
+        }
+        let r = Rect::from_min_size(pos2(x, cy - 16.0), vec2(w, 32.0));
+        let resp = labeled_button(
+            ui,
+            r,
+            c,
+            command.glyph(),
+            command.label(),
+            false,
+            true,
+            ("sx_cmd_context", i),
+        );
+        if resp.clicked() {
+            run_context_button(command, view, &selected, &mut out);
+        }
+        x += w + 4.0;
+        sep_x = r.right() - 1.0;
+    }
+    if sep_x > rect.left() + 573.0 {
+        vsep(&painter, sep_x, cy, c);
+    }
+
+    // "..." See more
+    let more_rect = Rect::from_center_size(pos2(sep_x + 26.0, cy), vec2(40.0, 32.0));
+    let more_resp = ui.interact(more_rect, ui.id().with("sx_cmd_more"), Sense::click());
+    button_fill(ui, &more_resp, more_rect, c, c.content);
+    /* Explorer's "See more" is three 4 px dots, 6 px apart. */
+    for k in -1..=1 {
+        painter.circle_filled(
+            pos2(
+                more_rect.center().x - 1.5 + k as f32 * 6.0,
+                more_rect.center().y,
+            ),
+            1.6,
+            c.icon,
+        );
+    }
+    let more_resp = tooltip(more_resp, "See more");
+    egui::Popup::menu(&more_resp)
+        .frame(menu_frame(c))
+        .gap(4.0)
+        .show(|ui| {
+            ui.set_min_width(260.0);
+            ui.set_max_width(260.0);
+            for command in &overflow {
+                if menu_item(ui, c, Some(command.glyph()), command.label(), false, true) {
+                    run_context_button(command, view, &selected, &mut out);
+                    ui.close();
+                }
+            }
+            if !overflow.is_empty() {
+                menu_separator(ui, c);
+            }
+            /* Explorer's See more: pin, then the selection commands. */
+            let pin_targets: Vec<PathBuf> = if has_sel {
+                selected.iter().filter(|p| p.is_dir()).cloned().collect()
+            } else if !is_root && !is_recycle {
+                vec![view.nav.current.clone()]
+            } else {
+                Vec::new()
+            };
+            let all_pinned = !pin_targets.is_empty()
+                && pin_targets
+                    .iter()
+                    .all(|p| crate::core::quick_access::is_pinned(p));
+            if menu_item(
+                ui,
+                c,
+                Some(glyph::PIN),
+                if all_pinned {
+                    "Unpin from Quick access"
+                } else {
+                    "Pin to Quick access"
+                },
+                false,
+                !pin_targets.is_empty(),
+            ) {
+                out.nav.context_action = Some(ItemViewerContextAction::SetPinned(
+                    pin_targets.clone(),
+                    !all_pinned,
+                ));
+                ui.close();
+            }
+            menu_separator(ui, c);
+            if menu_item(ui, c, Some('\u{E8B3}'), "Select all", false, !is_root) {
+                out.item = Some(ItemViewerAction::SelectAll);
+                ui.close();
+            }
+            if menu_item(ui, c, Some('\u{E8E6}'), "Select none", false, has_sel) {
+                out.item = Some(ItemViewerAction::DeselectAll);
+                ui.close();
+            }
+            if menu_item(ui, c, Some('\u{E746}'), "Invert selection", false, !is_root) {
+                out.item = Some(ItemViewerAction::InvertSelection);
+                ui.close();
+            }
+            menu_separator(ui, c);
+            if menu_item(ui, c, Some('\u{E8C8}'), "Copy as path", false, has_sel) {
+                out.nav.context_action = Some(ItemViewerContextAction::CopyPath(selected.clone()));
+                ui.close();
+            }
+            if menu_item(
+                ui,
+                c,
+                Some(glyph::TERMINAL),
+                "Open in Terminal",
+                false,
+                !is_recycle && !is_root,
+            ) {
+                out.open_terminal = true;
+                ui.close();
+            }
+            // The switch back to Windows: opens this location in the real File Explorer
+            // (handy for screen recordings).
+            if menu_item(
+                ui,
+                c,
+                Some('\u{EC50}'),
+                "Open in File Explorer",
+                false,
+                true,
+            ) {
+                let target = if is_recycle {
+                    format!("shell:{}", SHELL_RECYCLE_BIN)
+                } else if is_root {
+                    format!("shell:{}", SHELL_THIS_PC)
+                } else {
+                    view.nav.current.to_string_lossy().to_string()
+                };
+                open_in_windows_explorer(&target);
+                ui.close();
+            }
+            if menu_item(ui, c, Some('\u{E8A9}'), "Split view", has_split, true) {
+                out.topbar.toggle_active_tab_split = true;
+                ui.close();
+            }
+            menu_separator(ui, c);
+            if menu_item(ui, c, Some(glyph::PROPERTIES), "Properties", false, has_sel) {
+                out.nav.context_action =
+                    Some(ItemViewerContextAction::Properties(selected.clone()));
+                ui.close();
+            }
+            if menu_item(
+                ui,
+                c,
+                Some('\u{E793}'),
+                if dark_mode { "Light mode" } else { "Dark mode" },
+                false,
+                true,
+            ) {
+                out.topbar.toggle_theme = true;
+                ui.close();
+            }
+            if menu_item(ui, c, Some('\u{E713}'), "Options", false, true) {
+                out.topbar.open_settings = true;
+                ui.close();
+            }
+            if menu_item(ui, c, Some('\u{E946}'), "About SExplorer", false, true) {
+                out.topbar.about = true;
+                ui.close();
+            }
+        });
+
+    // Preview toggle (right)
+    let prev_w = 86.0;
+    let prev_rect = Rect::from_min_size(
+        pos2(rect.right() - 12.0 - prev_w, cy - 16.0),
+        vec2(prev_w, 32.0),
+    );
+    let prev_resp = labeled_button(
+        ui,
+        prev_rect,
+        c,
+        glyph::PREVIEW,
+        "Preview",
+        false,
+        true,
+        ("sx_cmd_preview",),
+    );
+    /* Explorer's Preview icon always shows its reading pane in the accent. */
+    let _ = preview_open;
+    let icon_rect = Rect::from_center_size(pos2(prev_rect.left() + 18.0, cy), Vec2::splat(16.0));
+    let pane_clip = Rect::from_min_max(
+        pos2(icon_rect.center().x + 1.0, icon_rect.top()),
+        icon_rect.max,
+    );
+    paint_glyph(
+        &painter.with_clip_rect(pane_clip.intersect(painter.clip_rect())),
+        icon_rect,
+        glyph::PREVIEW,
+        16.0,
+        c.input_focus_line,
+    );
+    if tooltip(prev_resp, "Show the preview pane (Alt+P)").clicked() {
+        out.toggle_preview = true;
+    }
+    if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::P)) {
+        out.toggle_preview = true;
+    }
+    if ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::N))
+        && new_enabled
+    {
+        out.nav.create_folder = true;
+    }
+    out
+}
+
+fn vsep(painter: &egui::Painter, x: f32, cy: f32, c: &ExplorerColors) {
+    painter.vline(
+        x.round() + 0.5,
+        cy - 12.0..=cy + 12.0,
+        Stroke::new(1.0, c.command_separator),
+    );
+}
+
+/* Command-bar button with glyph + label (+ optional dropdown chevron). */
+/* The blue part of Explorer's command bar icons, as fractions of the glyph square:
+the plus of New, scissor handles, the front sheet, the pasted sheet, the "A", and the share arrow. */
+fn run_context_button(
+    command: &ContextCommand,
+    view: &TabView,
+    selected: &[PathBuf],
+    out: &mut CommandBarOut,
+) {
+    match command {
+        ContextCommand::RestoreAll => {
+            let all = view.files.iter().map(|f| f.path.clone()).collect();
+            out.nav.context_action = Some(ItemViewerContextAction::Restore(all));
+        }
+        ContextCommand::RestoreSelected => {
+            out.nav.context_action = Some(ItemViewerContextAction::Restore(selected.to_vec()));
+        }
+        other => out.context_command = Some(other.clone()),
+    }
+}
+
+fn command_icon_accent(g: char) -> Option<Rect> {
+    let part =
+        |x0: f32, y0: f32, x1: f32, y1: f32| Some(Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)));
+    match g {
+        glyph::NEW => part(0.24, 0.24, 0.76, 0.76),
+        glyph::CUT => part(0.0, 0.56, 1.0, 1.0),
+        glyph::COPY => part(0.0, 0.24, 0.76, 1.0),
+        glyph::PASTE => part(0.42, 0.33, 1.0, 1.0),
+        glyph::RENAME => part(0.14, 0.24, 0.62, 0.76),
+        glyph::SHARE => part(0.4, 0.0, 1.0, 0.6),
+        glyph::SORT => part(0.5, 0.0, 1.0, 1.0),
+        glyph::EXTRACT_ALL => part(0.45, 0.4, 1.0, 1.0),
+        glyph::SET_BACKGROUND => part(0.1, 0.1, 0.62, 0.6),
+        glyph::ROTATE_LEFT | glyph::ROTATE_RIGHT | glyph::RESTORE_ITEMS => part(0.0, 0.0, 1.0, 1.0),
+        _ => None,
+    }
+}
+
+fn labeled_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    c: &ExplorerColors,
+    g: char,
+    label: &str,
+    dropdown: bool,
+    enabled: bool,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+) -> egui::Response {
+    let resp = ui.interact(
+        rect,
+        ui.id().with(id_salt),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if enabled {
+        button_fill(ui, &resp, rect, c, c.content);
+    }
+    let color = if enabled { c.text } else { c.text_disabled };
+    let painter = ui.painter();
+    let cy = rect.center().y;
+    let icon_rect = Rect::from_center_size(pos2(rect.left() + 18.0, cy), Vec2::splat(16.0));
+    let base = if enabled { c.icon } else { c.text_disabled };
+    if g == glyph::VIEW_LINES {
+        /* Explorer's View button shows four plain lines, not a bulleted list. */
+        for i in 0..4 {
+            let y = (icon_rect.top() + 3.5 + i as f32 * 3.0).round() + 0.5;
+            painter.hline(
+                icon_rect.left() + 0.5..=icon_rect.right() - 0.5,
+                y,
+                Stroke::new(1.0, base),
+            );
+        }
+    } else if let Some(part) = command_icon_accent(g) {
+        let accent = if enabled {
+            c.icon_accent
+        } else {
+            c.icon_accent.lerp_to_gamma(c.content, 0.65)
+        };
+        paint_glyph_two_tone(painter, icon_rect, g, 16.0, base, accent, part);
+    } else {
+        paint_glyph(painter, icon_rect, g, 16.0, base);
+    }
+    paint_text(
+        painter,
+        pos2(rect.left() + 34.0, cy),
+        Align2::LEFT_CENTER,
+        label,
+        color,
+    );
+    if dropdown {
+        paint_glyph(
+            painter,
+            Rect::from_center_size(pos2(rect.right() - 13.0, cy + 1.0), Vec2::splat(12.0)),
+            glyph::CHEVRON_DOWN,
+            8.0,
+            color,
+        );
+    }
+    resp
+}
+
+// ------------------------------------------------------------------
+// Navigation pane
+// ------------------------------------------------------------------
+
+#[derive(Default, Clone)]
+pub struct NavPaneState {
+    pub this_pc_expanded: bool,
+    /* Drives and folders opened in the tree, with their subfolders read when opened. */
+    pub expanded: std::collections::HashMap<PathBuf, Vec<(PathBuf, String)>>,
+}
+
+#[derive(Clone)]
+enum NavToggle {
+    ThisPc,
+    Folder(PathBuf),
+}
+
+/* A folder's visible subfolders, sorted by name as Explorer's tree shows them. */
+fn nav_subfolders(path: &Path) -> Vec<(PathBuf, String)> {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN: u32 = 0x2;
+    const SYSTEM: u32 = 0x4;
+    let mut folders: Vec<(PathBuf, String)> = std::fs::read_dir(path)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .metadata()
+                        .is_ok_and(|m| m.is_dir() && m.file_attributes() & (HIDDEN | SYSTEM) == 0)
+                })
+                .map(|entry| {
+                    (
+                        entry.path(),
+                        entry.file_name().to_string_lossy().to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    folders.sort_by_key(|(_, name)| name.to_lowercase());
+    folders
+}
+
+fn nav_expand_state(state: &NavPaneState, path: &Path) -> Option<bool> {
+    match state.expanded.get(path) {
+        Some(children) if children.is_empty() => None,
+        Some(_) => Some(true),
+        None => Some(false),
+    }
+}
+
+fn push_nav_children(
+    entries: &mut Vec<NavEntry<'_>>,
+    state: &NavPaneState,
+    parent: &Path,
+    indent: u8,
+) {
+    let Some(children) = state.expanded.get(parent) else {
+        return;
+    };
+    for (path, name) in children {
+        entries.push(NavEntry::Item {
+            label: name.clone(),
+            path: path.clone(),
+            icon_path: path.clone(),
+            pinned: false,
+            indent,
+            expandable: nav_expand_state(state, path),
+            toggle: Some(NavToggle::Folder(path.clone())),
+            external: None,
+        });
+        if state.expanded.contains_key(path) && indent < 32 {
+            push_nav_children(entries, state, path, indent + 1);
+        }
+    }
+}
+
+/* A drag in progress over the navigation pane: `sources` for a drag that started in
+SExplorer, `hover_target` for one coming from another program. */
+#[derive(Default)]
+pub struct NavPaneDrag<'a> {
+    pub sources: Option<&'a [PathBuf]>,
+    pub hover_target: Option<&'a Path>,
+}
+
+/* What a drag inside SExplorer is over in the navigation pane, for its drag label. */
+#[derive(Clone, Debug)]
+pub enum NavDropHover {
+    Folder(PathBuf),
+    Pin,
+}
+
+/* Explorer accepts drops on real folders and drives, and pins folders dropped on Home. */
+fn nav_drop_target(path: &Path, external: Option<&str>) -> bool {
+    external.is_none() && !crate::core::launch::is_virtual_path(path) && path.is_dir()
+}
+
+enum NavEntry<'a> {
+    Item {
+        label: String,
+        path: PathBuf,
+        icon_path: PathBuf,
+        pinned: bool,
+        indent: u8,
+        expandable: Option<bool>,
+        toggle: Option<NavToggle>,
+        external: Option<&'a str>,
+    },
+    Divider,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_nav_pane(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    c: &ExplorerColors,
+    icon_cache: &IconCache,
+    current: &Path,
+    quick_access: &[QuickAccessItem],
+    drives: &[DriveInfo],
+    state: &mut NavPaneState,
+    drag: NavPaneDrag,
+    drop_targets: &mut crate::gui::dragdrop::DropTargets,
+) -> SidebarAction {
+    let mut action = SidebarAction::default();
+    /* Explorer ends the pane with a 17 px scrollbar strip and a 4 px divider; the rows
+    and their scrollbar stay left of the divider. */
+    let full = rect;
+    let rect = Rect::from_min_max(full.min, pos2(full.right() - 4.0, full.bottom()));
+    ui.painter_at(rect).rect_filled(rect, 0.0, c.content);
+    ui.painter_at(full).rect_filled(
+        Rect::from_min_max(pos2(rect.right() - 17.0, full.top()), rect.right_bottom()),
+        0.0,
+        c.nav_track,
+    );
+    for (i, color) in c.nav_split.iter().enumerate() {
+        let x = rect.right() + i as f32;
+        ui.painter_at(full).rect_filled(
+            Rect::from_min_max(pos2(x, full.top()), pos2(x + 1.0, full.bottom())),
+            0.0,
+            *color,
+        );
+    }
+    let pointer = ui.ctx().pointer_hover_pos();
+    let released = ui.input(|i| i.pointer.primary_released());
+    let dragged_folders: Vec<PathBuf> = drag
+        .sources
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| p.is_dir())
+        .cloned()
+        .collect();
+
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
+    let pictures = dirs::picture_dir().unwrap_or_else(|| home.join("Pictures"));
+    let system_drive = std::env::var("SystemDrive")
+        .unwrap_or_else(|_| "C:".into())
+        .to_uppercase();
+
+    let mut entries: Vec<NavEntry> = Vec::new();
+    entries.push(NavEntry::Item {
+        label: "Home".into(),
+        path: PathBuf::from(MY_HOME_PATH),
+        icon_path: PathBuf::from(SHELL_HOME),
+        pinned: false,
+        indent: 0,
+        expandable: None,
+        toggle: None,
+        external: None,
+    });
+    entries.push(NavEntry::Item {
+        label: "Gallery".into(),
+        path: pictures,
+        icon_path: PathBuf::from(SHELL_GALLERY),
+        pinned: false,
+        indent: 0,
+        expandable: None,
+        toggle: None,
+        external: None,
+    });
+    entries.push(NavEntry::Divider);
+    for qa in quick_access {
+        let is_recycle = qa
+            .path
+            .to_string_lossy()
+            .eq_ignore_ascii_case(SHELL_RECYCLE_BIN);
+        let path = if is_recycle {
+            PathBuf::from(MY_RECYCLE_BIN_PATH)
+        } else {
+            qa.path.clone()
+        };
+        entries.push(NavEntry::Item {
+            label: qa.name.clone(),
+            path,
+            icon_path: qa.path.clone(),
+            pinned: qa.pinned,
+            indent: 0,
+            expandable: None,
+            toggle: None,
+            external: None,
+        });
+    }
+    if !quick_access.is_empty() {
+        entries.push(NavEntry::Divider);
+    }
+    entries.push(NavEntry::Item {
+        label: "This PC".into(),
+        path: PathBuf::from(MY_PC_PATH),
+        icon_path: PathBuf::from(SHELL_THIS_PC),
+        pinned: false,
+        indent: 0,
+        expandable: Some(state.this_pc_expanded),
+        toggle: Some(NavToggle::ThisPc),
+        external: None,
+    });
+    for d in drives {
+        let is_system = d
+            .path
+            .to_string_lossy()
+            .to_uppercase()
+            .starts_with(&system_drive);
+        // Explorer lists the system drive only inside This PC; other drives also sit at the top level.
+        if state.this_pc_expanded || !is_system {
+            entries.push(NavEntry::Item {
+                label: shell_display_name(&d.path),
+                path: d.path.clone(),
+                icon_path: d.path.clone(),
+                pinned: false,
+                indent: if state.this_pc_expanded { 1 } else { 0 },
+                expandable: nav_expand_state(state, &d.path),
+                toggle: Some(NavToggle::Folder(d.path.clone())),
+                external: None,
+            });
+            push_nav_children(
+                &mut entries,
+                state,
+                &d.path,
+                if state.this_pc_expanded { 2 } else { 1 },
+            );
+        }
+    }
+    entries.push(NavEntry::Item {
+        label: "Network".into(),
+        path: PathBuf::from(SHELL_NETWORK),
+        icon_path: PathBuf::from(SHELL_NETWORK),
+        pinned: false,
+        indent: 0,
+        expandable: None,
+        toggle: None,
+        external: Some(SHELL_NETWORK),
+    });
+
+    let pane_hovered = ui.rect_contains_pointer(rect);
+    let mut pending_toggle: Option<NavToggle> = None;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_clip_rect(rect);
+        egui::ScrollArea::vertical()
+            .id_salt("sx_nav_pane")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(3.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (idx, entry) in entries.iter().enumerate() {
+                    match entry {
+                        NavEntry::Divider => {
+                            /* Measured on Explorer: a 24 px gap with the line on its 14th
+                            pixel row, from 11 px in to 26 px before the pane divider. */
+                            let (r, _) =
+                                ui.allocate_exact_size(vec2(rect.width(), 24.0), Sense::hover());
+                            ui.painter().hline(
+                                rect.left() + 11.0..=rect.right() - 26.0,
+                                r.top().round() + 13.5,
+                                Stroke::new(1.0, c.nav_divider),
+                            );
+                        }
+                        NavEntry::Item {
+                            label,
+                            path,
+                            icon_path,
+                            pinned,
+                            indent,
+                            expandable,
+                            toggle,
+                            external,
+                        } => {
+                            let (r, resp) = ui.allocate_exact_size(
+                                vec2(rect.width(), xs::NAV_PANE_ROW_HEIGHT),
+                                Sense::click(),
+                            );
+                            /* Explorer's tree highlights the whole row, edge to edge,
+                            with square corners. */
+                            let row = r;
+                            let is_current = !path.as_os_str().is_empty()
+                                && external.is_none()
+                                && paths_equal(path, current)
+                                && label.as_str() != "Gallery";
+                            let accepts_drop = nav_drop_target(path, *external);
+                            let pins_on_drop = paths_equal(path, Path::new(MY_HOME_PATH));
+                            if accepts_drop {
+                                drop_targets.nav_targets.push(
+                                    crate::gui::dragdrop::DropTargetRegion {
+                                        target: Some(path.clone()),
+                                        rect: Some(row.intersect(rect)),
+                                    },
+                                );
+                            }
+                            let under_pointer =
+                                pointer.is_some_and(|p| row.contains(p) && rect.contains(p));
+                            let drop_hover = match drag.sources {
+                                Some(_) => {
+                                    under_pointer
+                                        && (accepts_drop
+                                            || (pins_on_drop && !dragged_folders.is_empty()))
+                                }
+                                None => drag.hover_target.is_some_and(|target| {
+                                    accepts_drop && paths_equal(target, path)
+                                }),
+                            };
+                            if drop_hover && released {
+                                if drag.sources.is_some() {
+                                    if pins_on_drop {
+                                        action.context = Some(ItemViewerContextAction::SetPinned(
+                                            dragged_folders.clone(),
+                                            true,
+                                        ));
+                                    } else {
+                                        action.move_files_to_sidebar_dir = Some(path.clone());
+                                    }
+                                }
+                            }
+                            if drop_hover && drag.sources.is_some() {
+                                action.drop_hover = Some(if pins_on_drop {
+                                    NavDropHover::Pin
+                                } else {
+                                    NavDropHover::Folder(path.clone())
+                                });
+                            }
+                            let painter = ui.painter();
+                            if drop_hover {
+                                painter.rect_filled(row, 0.0, c.nav_selected);
+                            } else if is_current {
+                                painter.rect_filled(
+                                    row,
+                                    0.0,
+                                    if resp.hovered() {
+                                        c.hover_on(c.nav_selected)
+                                    } else {
+                                        c.nav_selected
+                                    },
+                                );
+                            } else if resp.hovered() {
+                                painter.rect_filled(row, 0.0, c.hover);
+                            }
+                            /* Explorer indents each tree level by 8 px; its arrows are
+                            5 x 9 px, centred 13 px in at the top level. */
+                            let indent_x = *indent as f32 * 8.0;
+                            if let Some(expanded) = expandable {
+                                if pane_hovered || *expanded {
+                                    let chev = Rect::from_center_size(
+                                        pos2(r.left() + 13.0 + indent_x, r.center().y),
+                                        vec2(16.0, 16.0),
+                                    );
+                                    paint_glyph(
+                                        painter,
+                                        chev,
+                                        if *expanded {
+                                            glyph::CHEVRON_DOWN
+                                        } else {
+                                            glyph::CHEVRON_RIGHT
+                                        },
+                                        10.0,
+                                        c.text_secondary,
+                                    );
+                                    let chev_resp = ui.interact(
+                                        chev.expand(2.0),
+                                        ui.id().with(("sx_nav_chev", idx)),
+                                        Sense::click(),
+                                    );
+                                    if chev_resp.clicked() {
+                                        pending_toggle = toggle.clone();
+                                    }
+                                }
+                            }
+                            let icon_rect = Rect::from_min_size(
+                                pos2(r.left() + 28.0 + indent_x, r.center().y - 8.0),
+                                vec2(16.0, 16.0),
+                            );
+                            icon_image(painter, icon_cache, icon_path, true, icon_rect);
+                            let text_left = icon_rect.right() + 4.0;
+                            /* Explorer's pin is centred 25 px from the row's end and labels
+                            run to 10 px before it. */
+                            let text_right = if *pinned {
+                                r.right() - 35.0
+                            } else {
+                                row.right() - 4.0
+                            };
+                            let text = elide(ui, label, (text_right - text_left).max(0.0));
+                            paint_text(
+                                painter,
+                                pos2(text_left, r.center().y),
+                                Align2::LEFT_CENTER,
+                                &text,
+                                c.text,
+                            );
+                            if *pinned {
+                                let pin = Rect::from_center_size(
+                                    pos2(r.right() - 25.0, r.center().y + 1.0),
+                                    vec2(14.0, 14.0),
+                                );
+                                paint_pin(painter, pin, 10.0, c.nav_pin);
+                            }
+
+                            if resp.clicked() {
+                                if let Some(target) = external {
+                                    open_in_windows_explorer(&format!("shell:{}", target));
+                                } else {
+                                    action.nav_to = Some(path.clone());
+                                }
+                            }
+                            if resp.middle_clicked() && external.is_none() {
+                                action.open_background_tab = Some(path.clone());
+                            }
+                            let resp =
+                                resp.on_hover_text(if crate::core::launch::is_virtual_path(path) {
+                                    shell_display_name(path)
+                                } else {
+                                    path.to_string_lossy().to_string()
+                                });
+                            if external.is_none() && !crate::core::launch::is_virtual_path(path) {
+                                egui::Popup::context_menu(&resp)
+                                    .frame(menu_frame(c))
+                                    .show(|ui| {
+                                        ui.set_min_width(260.0);
+                                        ui.set_max_width(260.0);
+                                        nav_context_menu(ui, c, path, *pinned, &mut action);
+                                    });
+                            }
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+            });
+    });
+
+    match pending_toggle {
+        Some(NavToggle::ThisPc) => state.this_pc_expanded = !state.this_pc_expanded,
+        Some(NavToggle::Folder(path)) => {
+            if state.expanded.remove(&path).is_none() {
+                let children = nav_subfolders(&path);
+                state.expanded.insert(path, children);
+            }
+        }
+        None => {}
+    }
+    action
+}
+
+/* What a drop at the pointer would do, shown under Explorer's drag image. */
+pub enum DragLabel {
+    Move(String),
+    Copy(String),
+    Pin,
+}
+
+/* Explorer's drag image while a drag stays inside SExplorer: the first item's large icon,
+the item count for several items, and the "Move to" / "Copy to" label under it. Once the
+pointer leaves the window, the shell draws the same image itself. */
+pub fn draw_file_drag_image(
+    ctx: &egui::Context,
+    c: &ExplorerColors,
+    icon_cache: &IconCache,
+    sources: &[PathBuf],
+    label: Option<DragLabel>,
+) {
+    let (Some(pointer), Some(first)) = (ctx.pointer_hover_pos(), sources.first()) else {
+        return;
+    };
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("sx_drag_image"),
+    ));
+    let image = Rect::from_center_size(pointer - vec2(0.0, 24.0), vec2(96.0, 96.0));
+    let icon_rect = Rect::from_center_size(image.center(), vec2(64.0, 64.0));
+    let texture = icon_cache
+        .get(first, first.is_dir())
+        .or_else(|| icon_cache.get_small(first, first.is_dir()));
+    if let Some(texture) = texture {
+        painter.image(
+            (&texture).into(),
+            icon_rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::from_white_alpha(200),
+        );
+    }
+    if sources.len() > 1 {
+        let count = sources.len().to_string();
+        let galley = painter.layout_no_wrap(count, xs::text_font(), Color32::WHITE);
+        let badge = Rect::from_min_size(
+            pos2(icon_rect.right() - 8.0, icon_rect.top() - 6.0),
+            vec2((galley.size().x + 10.0).max(20.0), 20.0),
+        );
+        painter.rect_filled(badge, 3.0, c.accent);
+        painter.galley(badge.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    }
+    let Some(label) = label else {
+        ctx.set_cursor_icon(egui::CursorIcon::NoDrop);
+        return;
+    };
+    let (icon, verb, place) = match label {
+        DragLabel::Move(place) => (glyph::FORWARD, "Move to ", place),
+        DragLabel::Copy(place) => (glyph::ADD, "Copy to ", place),
+        DragLabel::Pin => (glyph::PIN, "Pin to ", "Quick access".to_string()),
+    };
+    let verb_galley = painter.layout_no_wrap(verb.to_string(), xs::text_font(), c.text);
+    let place_galley = painter.layout_no_wrap(place, xs::text_font(), c.input_focus_line);
+    let height = 24.0;
+    let width = 8.0 + 16.0 + 6.0 + verb_galley.size().x + place_galley.size().x + 10.0;
+    let tip = Rect::from_min_size(pointer + vec2(12.0, 20.0), vec2(width, height));
+    painter.rect(
+        tip,
+        4.0,
+        c.nav_row,
+        Stroke::new(1.0, c.divider),
+        egui::StrokeKind::Inside,
+    );
+    let glyph_rect = Rect::from_min_size(
+        pos2(tip.left() + 8.0, tip.center().y - 8.0),
+        vec2(16.0, 16.0),
+    );
+    paint_glyph(&painter, glyph_rect, icon, 12.0, c.input_focus_line);
+    let text_x = glyph_rect.right() + 6.0;
+    let verb_width = verb_galley.size().x;
+    painter.galley(
+        pos2(text_x, tip.center().y - verb_galley.size().y / 2.0),
+        verb_galley,
+        c.text,
+    );
+    painter.galley(
+        pos2(
+            text_x + verb_width,
+            tip.center().y - place_galley.size().y / 2.0,
+        ),
+        place_galley,
+        c.input_focus_line,
+    );
+}
+
+/* The navigation pane's right-click menu, in Windows 11 Explorer's order. */
+fn nav_context_menu(
+    ui: &mut egui::Ui,
+    c: &ExplorerColors,
+    path: &Path,
+    pinned: bool,
+    action: &mut SidebarAction,
+) {
+    let is_folder = path.is_dir();
+    let quick_row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 40.0));
+    let copy_rect = Rect::from_min_size(quick_row.min + vec2(4.0, 4.0), vec2(32.0, 32.0));
+    let copy_resp = ui.interact(copy_rect, ui.id().with("sx_nav_copy"), Sense::click());
+    button_fill(ui, &copy_resp, copy_rect, c, c.content);
+    paint_glyph(ui.painter(), copy_rect, glyph::COPY, 16.0, c.icon);
+    ui.allocate_rect(quick_row, Sense::hover());
+    if tooltip(copy_resp, "Copy (Ctrl+C)").clicked() {
+        action.context = Some(ItemViewerContextAction::Copy(vec![path.to_path_buf()]));
+        ui.close();
+    }
+    menu_separator(ui, c);
+    if menu_item(ui, c, Some('\u{E8A7}'), "Open in new tab", false, true) {
+        action.open_new_tab = Some(path.to_path_buf());
+        ui.close();
+    }
+    if menu_item(ui, c, Some('\u{E8A7}'), "Open in new window", false, true) {
+        action.open_new_window = Some(path.to_path_buf());
+        ui.close();
+    }
+    if menu_item(
+        ui,
+        c,
+        Some(glyph::PIN),
+        if pinned {
+            "Unpin from Quick access"
+        } else {
+            "Pin to Quick access"
+        },
+        false,
+        is_folder,
+    ) {
+        action.context = Some(ItemViewerContextAction::SetPinned(
+            vec![path.to_path_buf()],
+            !pinned,
+        ));
+        ui.close();
+    }
+    menu_separator(ui, c);
+    if menu_item(ui, c, Some('\u{E8C8}'), "Copy as path", false, true) {
+        action.context = Some(ItemViewerContextAction::CopyPath(vec![path.to_path_buf()]));
+        ui.close();
+    }
+    if menu_item(ui, c, Some(glyph::PROPERTIES), "Properties", false, true) {
+        action.context = Some(ItemViewerContextAction::Properties(vec![
+            path.to_path_buf(),
+        ]));
+        ui.close();
+    }
+    menu_separator(ui, c);
+    if menu_item(ui, c, Some('\u{E712}'), "Show more options", false, true) {
+        action.show_more_options = Some(path.to_path_buf());
+        ui.close();
+    }
+}
+
+/* The file list's background menu, in Windows 11 Explorer's order. */
+pub(crate) fn draw_background_menu(
+    ui: &mut egui::Ui,
+    paste_enabled: bool,
+    current_dir: &Path,
+    icon_size: Option<crate::gui::windows::containers::structs::GalleryThumbnailSize>,
+    sort: Option<(SortColumn, bool)>,
+    icon_cache: Option<&IconCache>,
+    hwnd: Option<windows::Win32::Foundation::HWND>,
+    action: &mut Option<ItemViewerAction>,
+) {
+    use crate::gui::windows::containers::grouping::{GroupBy, group_by_for};
+    use crate::gui::windows::containers::structs::GalleryThumbnailSize as S;
+    let c = &crate::gui::explorer_style::colors(ui.visuals().dark_mode);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.set_min_width(260.0);
+    ui.set_max_width(260.0);
+
+    let view = menu_submenu_item_plain(ui, c, Some(glyph::VIEW), "View");
+    submenu(ui, &view, c, "sx_bg_view", |ui| {
+        let modes: [(Option<S>, char, &str); 8] = [
+            (Some(S::ExtraLarge), '\u{E739}', "Extra large icons"),
+            (Some(S::Medium), '\u{E739}', "Large icons"),
+            (Some(S::Small), '\u{E739}', "Medium icons"),
+            (Some(S::ExtraSmall), '\u{F0E2}', "Small icons"),
+            (Some(S::List), '\u{E8FD}', "List"),
+            (None, '\u{E292}', "Details"),
+            (Some(S::Tiles), '\u{E71D}', "Tiles"),
+            (Some(S::Content), '\u{E15C}', "Content"),
+        ];
+        for (mode, g, label) in modes {
+            let selected = match (mode, icon_size) {
+                (None, None) => true,
+                (Some(S::Medium), Some(S::Medium | S::Large)) => true,
+                (Some(m), Some(cur)) => m == cur,
+                _ => false,
+            };
+            if menu_radio_item(ui, c, Some(g), label, selected) {
+                *action = Some(match mode {
+                    None => ItemViewerAction::SetDisplayMode(ItemViewerDisplayMode::Details),
+                    Some(m) => ItemViewerAction::SetIconSize(m),
+                });
+                ui.close();
+            }
+        }
+    });
+    let sort_row = menu_submenu_item_plain(ui, c, Some(glyph::SORT), "Sort by");
+    submenu(ui, &sort_row, c, "sx_bg_sort", |ui| {
+        for (label, col) in [
+            ("Name", SortColumn::Name),
+            ("Date modified", SortColumn::Modified),
+            ("Type", SortColumn::Type),
+            ("Size", SortColumn::Size),
+            ("Date created", SortColumn::Created),
+        ] {
+            let selected = sort.is_some_and(|(c0, _)| c0 == col);
+            if menu_radio_item(ui, c, None, label, selected) {
+                if !selected {
+                    *action = Some(ItemViewerAction::Sort {
+                        column: col,
+                        additive: false,
+                        remove: false,
+                    });
+                }
+                ui.close();
+            }
+        }
+        menu_separator(ui, c);
+        let asc = sort.map(|(_, a)| a).unwrap_or(true);
+        for (label, want_asc) in [("Ascending", true), ("Descending", false)] {
+            if menu_radio_item(ui, c, None, label, asc == want_asc) {
+                if asc != want_asc
+                    && let Some((col, _)) = sort
+                {
+                    *action = Some(ItemViewerAction::Sort {
+                        column: col,
+                        additive: false,
+                        remove: false,
+                    });
+                }
+                ui.close();
+            }
+        }
+    });
+    let group_row = menu_submenu_item_plain(ui, c, Some('\u{E8C4}'), "Group by");
+    let current_group = group_by_for(current_dir);
+    submenu(ui, &group_row, c, "sx_bg_group", |ui| {
+        for (by, label) in GroupBy::MENU {
+            if by == GroupBy::None {
+                menu_separator(ui, c);
+            }
+            if menu_radio_item(ui, c, None, label, current_group == by) {
+                *action = Some(ItemViewerAction::SetGroupBy(by));
+                ui.close();
+            }
+        }
+    });
+    if menu_item(ui, c, Some(glyph::REFRESH), "Refresh", false, true) {
+        *action = Some(ItemViewerAction::RefreshCurrentDirectory);
+        ui.close();
+    }
+    menu_separator(ui, c);
+    if menu_item(ui, c, Some(glyph::PASTE), "Paste", false, paste_enabled) {
+        *action = Some(ItemViewerAction::Context(ItemViewerContextAction::Paste));
+        ui.close();
+    }
+    menu_separator(ui, c);
+    let new_row = menu_submenu_item_plain(ui, c, Some(glyph::NEW), "New");
+    submenu(ui, &new_row, c, "sx_bg_new", |ui| {
+        new_menu_items(ui, c, icon_cache, current_dir, hwnd, action);
+    });
+    menu_separator(ui, c);
+    if menu_item(ui, c, Some(glyph::PROPERTIES), "Properties", false, true) {
+        *action = Some(ItemViewerAction::Context(
+            ItemViewerContextAction::Properties(vec![current_dir.to_path_buf()]),
+        ));
+        ui.close();
+    }
+    menu_separator(ui, c);
+    if menu_item(
+        ui,
+        c,
+        Some(glyph::TERMINAL),
+        "Open in Terminal",
+        false,
+        true,
+    ) {
+        *action = Some(ItemViewerAction::OpenTerminal);
+        ui.close();
+    }
+    menu_separator(ui, c);
+    if menu_item(ui, c, Some('\u{E712}'), "Show more options", false, true) {
+        *action = Some(ItemViewerAction::ShowShellMenu(current_dir.to_path_buf()));
+        ui.close();
+    }
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    norm(a) == norm(b)
+}
+
+// ------------------------------------------------------------------
+// Status bar
+// ------------------------------------------------------------------
+
+pub fn draw_status_bar(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    view: &TabView,
+    c: &ExplorerColors,
+) -> Option<ItemViewerDisplayMode> {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, c.status_bar);
+    let cy = rect.center().y;
+    let fs = &view.item_viewer_filter_state;
+    /* Collapsed groups hide items from the list but not from the count. */
+    let count = if !fs.groups.is_empty() {
+        fs.groups.iter().map(|g| g.total).sum()
+    } else if fs.cached_indices.is_empty() && !fs.active {
+        view.files.len()
+    } else {
+        fs.cached_indices.len()
+    };
+    let mut x = rect.left() + 15.0;
+    let items = if count == 1 {
+        "1 item".to_string()
+    } else {
+        format!("{} items", count)
+    };
+    paint_text(
+        &painter,
+        pos2(x, cy),
+        Align2::LEFT_CENTER,
+        &items,
+        c.text_detail,
+    );
+    x += text_width(ui, &items) + 8.0;
+    painter.vline(
+        x.round() + 0.5,
+        cy - 7.0..=cy + 7.0,
+        Stroke::new(1.0, c.text_secondary),
+    );
+    x += 9.0;
+
+    let selected = &view.explorer_state.selected_paths;
+    if !selected.is_empty() {
+        let label = if selected.len() == 1 {
+            "1 item selected".to_string()
+        } else {
+            format!("{} items selected", selected.len())
+        };
+        paint_text(
+            &painter,
+            pos2(x, cy),
+            Align2::LEFT_CENTER,
+            &label,
+            c.text_detail,
+        );
+        x += text_width(ui, &label) + 8.0;
+        let files_only: Vec<u64> = view
+            .files
+            .iter()
+            .filter(|f| selected.contains(&f.path))
+            .map(|f| if f.is_dir { None } else { f.file_size })
+            .collect::<Option<Vec<u64>>>()
+            .unwrap_or_default();
+        if !files_only.is_empty() {
+            let total: u64 = files_only.iter().sum();
+            let size = crate::core::utils::files::format_size(total);
+            x += 4.0;
+            paint_text(&painter, pos2(x, cy), Align2::LEFT_CENTER, &size, c.text);
+            x += text_width(ui, &size) + 8.0;
+        }
+        painter.vline(
+            x.round() + 0.5,
+            cy - 7.0..=cy + 7.0,
+            Stroke::new(1.0, c.text_secondary),
+        );
+    }
+
+    // View toggles (right): Details, Large icons.
+    let mut out = None;
+    for (i, (g, mode, tip)) in [
+        (
+            glyph::VIEW_DETAILS,
+            ItemViewerDisplayMode::Details,
+            "Display information about each item in the window. (Ctrl+Shift+6)",
+        ),
+        (
+            '\u{E739}',
+            ItemViewerDisplayMode::Gallery,
+            "Display items by using large thumbnails. (Ctrl+Shift+2)",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let center = pos2(rect.right() - 40.0 + i as f32 * 23.0, cy);
+        let r = Rect::from_center_size(center, vec2(20.0, 20.0));
+        let resp = ui.interact(r, ui.id().with(("sx_status_view", i)), Sense::click());
+        let active = view.display_mode == mode;
+        /* Explorer marks the active view with a light filled box and dark glyph. */
+        let glyph_color = if active {
+            painter.rect_filled(r, 3.0, c.hover_on(c.status_bar));
+            painter.rect_filled(r.shrink(3.0), 2.0, c.text_detail);
+            c.status_bar
+        } else {
+            if resp.hovered() {
+                painter.rect_filled(r, 3.0, c.hover_on(c.status_bar));
+            }
+            c.text
+        };
+        paint_glyph(&painter, r, g, 13.0, glyph_color);
+        if tooltip(resp, tip).clicked() && !active {
+            out = Some(mode);
+        }
+    }
+    if ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Num6)) {
+        out = Some(ItemViewerDisplayMode::Details);
+    }
+    if ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Num2)) {
+        out = Some(ItemViewerDisplayMode::Gallery);
+    }
+    out
+}
+
+// ------------------------------------------------------------------
+// This PC: "Devices and drives" tiles
+// ------------------------------------------------------------------
+
+/* File Explorer's This PC page: a "Devices and drives" group of drive tiles
+(48 px icon, name, usage bar, "X free of Y"). */
+/* Explorer's Home page: Quick access folders as tiles (name, location, pin),
+then the Recent files list. */
+pub fn draw_home_page(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    c: &ExplorerColors,
+    icon_cache: &IconCache,
+) -> Option<crate::gui::windows::containers::enums::ItemViewerAction> {
+    ui.painter_at(rect).rect_filled(rect, 0.0, c.content);
+    /* Tall enough for every tile and recent row; the scroll area clips it. */
+    let qa_count = crate::core::quick_access::items(ui.ctx()).len();
+    let cols = (((rect.width() - 20.0) / 254.0).floor() as usize).max(1);
+    let recent_count = crate::core::quick_access::recent_files(ui.ctx(), 20).len();
+    let height = 20.0
+        + 20.0
+        + qa_count.div_ceil(cols).max(1) as f32 * 68.0
+        + 24.0
+        + 36.0
+        + recent_count as f32 * 30.0
+        + 24.0;
+    let mut action = None;
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    egui::ScrollArea::vertical()
+        .id_salt("sx_home_scroll")
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            let content = Rect::from_min_size(ui.max_rect().min, vec2(rect.width() - 12.0, height));
+            ui.allocate_rect(content, Sense::hover());
+            action = draw_home_contents(ui, content, rect, c, icon_cache);
+        });
+    action
+}
+
+fn draw_home_contents(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    visible: Rect,
+    c: &ExplorerColors,
+    icon_cache: &IconCache,
+) -> Option<crate::gui::windows::containers::enums::ItemViewerAction> {
+    use crate::gui::windows::containers::enums::ItemViewerAction;
+    let mut action = None;
+    let painter = ui.painter_at(visible);
+
+    let section = |ui: &mut egui::Ui, y: f32, key: &str, label: &str| -> bool {
+        let id = egui::Id::new(("sx_home_collapsed", key));
+        let mut collapsed: bool = ui.ctx().data_mut(|d| d.get_temp(id)).unwrap_or(false);
+        let band = Rect::from_min_size(pos2(rect.left() + 4.0, y - 12.0), vec2(160.0, 24.0));
+        let resp = ui.interact(band, ui.id().with(("sx_home_section", key)), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(band, 4.0, c.hover);
+        }
+        if resp.clicked() {
+            collapsed = !collapsed;
+            ui.ctx().data_mut(|d| d.insert_temp(id, collapsed));
+        }
+        paint_glyph(
+            ui.painter(),
+            Rect::from_center_size(pos2(band.left() + 8.0, y), vec2(12.0, 12.0)),
+            if collapsed {
+                glyph::CHEVRON_RIGHT
+            } else {
+                glyph::CHEVRON_DOWN
+            },
+            8.0,
+            c.text_secondary,
+        );
+        ui.painter().text(
+            pos2(band.left() + 20.0, y),
+            Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(xs::GROUP_HEADER_TEXT_SIZE),
+            c.group_header_text(),
+        );
+        collapsed
+    };
+
+    let mut y = rect.top() + 20.0;
+    let qa = crate::core::quick_access::items(ui.ctx());
+    if !section(ui, y, "qa", "Quick access") {
+        const PITCH_X: f32 = 254.0;
+        const TILE_H: f32 = 64.0;
+        let cols = (((rect.width() - 20.0) / PITCH_X).floor() as usize).max(1);
+        for (i, item) in qa.iter().enumerate() {
+            let tile = Rect::from_min_size(
+                pos2(
+                    rect.left() + 8.0 + (i % cols) as f32 * PITCH_X,
+                    y + 20.0 + (i / cols) as f32 * (TILE_H + 4.0),
+                ),
+                vec2(PITCH_X - 8.0, TILE_H),
+            );
+            let resp = ui.interact(tile, ui.id().with(("sx_home_tile", i)), Sense::click());
+            if resp.hovered() {
+                painter.rect_filled(tile, 4.0, c.hover);
+            }
+            let icon_rect = Rect::from_min_size(
+                pos2(tile.left() + 8.0, tile.center().y - 24.0),
+                vec2(48.0, 48.0),
+            );
+            if let Some(tex) = icon_cache.get(&item.path, true) {
+                painter.image(
+                    tex.id(),
+                    icon_rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            let tx = tile.left() + 64.0;
+            paint_text(
+                &painter,
+                pos2(tx, tile.center().y - 9.0),
+                Align2::LEFT_CENTER,
+                &item.name,
+                c.text,
+            );
+            let location = item
+                .path
+                .parent()
+                .map(shell_display_name)
+                .unwrap_or_default();
+            if item.pinned {
+                paint_pin(
+                    &painter,
+                    Rect::from_center_size(
+                        pos2(tx + 6.0, tile.center().y + 11.0),
+                        Vec2::splat(12.0),
+                    ),
+                    10.0,
+                    c.nav_pin,
+                );
+            }
+            let loc_x = if item.pinned { tx + 18.0 } else { tx };
+            painter.text(
+                pos2(loc_x, tile.center().y + 11.0),
+                Align2::LEFT_CENTER,
+                elide(ui, &location, tile.right() - loc_x - 8.0),
+                egui::FontId::proportional(12.0),
+                c.text_secondary,
+            );
+            let resp = resp.on_hover_text(item.path.to_string_lossy());
+            if resp.double_clicked() {
+                action = Some(ItemViewerAction::Open(item.path.clone()));
+            }
+            if resp.secondary_clicked() {
+                action = Some(ItemViewerAction::ShowShellMenu(item.path.clone()));
+            }
+        }
+        let rows = qa.len().div_ceil(cols).max(1);
+        y += 20.0 + rows as f32 * (TILE_H + 4.0) + 24.0;
+    } else {
+        y += 36.0;
+    }
+
+    if !section(ui, y, "recent", "Recent") {
+        let row_h = 30.0;
+        let header_y = y + 22.0;
+        let name_x = rect.left() + 12.0;
+        let date_x = rect.left() + (rect.width() * 0.45).max(260.0);
+        let loc_x = date_x + 170.0;
+        for (label, x) in [
+            ("Name", name_x),
+            ("Date accessed", date_x),
+            ("File location", loc_x),
+        ] {
+            painter.text(
+                pos2(x, header_y),
+                Align2::LEFT_CENTER,
+                label,
+                xs::text_font(),
+                c.text_detail,
+            );
+        }
+        let mut row_top = header_y + 14.0;
+        for (i, recent) in crate::core::quick_access::recent_files(ui.ctx(), 20)
+            .iter()
+            .enumerate()
+        {
+            let row = Rect::from_min_size(
+                pos2(rect.left() + 4.0, row_top),
+                vec2(rect.width() - 16.0, row_h - 2.0),
+            );
+            let resp = ui.interact(row, ui.id().with(("sx_home_recent", i)), Sense::click());
+            if resp.hovered() {
+                painter.rect_filled(row, 4.0, c.hover);
+            }
+            if let Some(tex) = icon_cache.get_small(&recent.path, false) {
+                painter.image(
+                    tex.id(),
+                    Rect::from_center_size(pos2(name_x + 8.0, row.center().y), Vec2::splat(16.0)),
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            let name = recent
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let name = crate::core::shell_settings::display_name(&name, &recent.path, false);
+            paint_text(
+                &painter,
+                pos2(name_x + 24.0, row.center().y),
+                Align2::LEFT_CENTER,
+                &elide(ui, &name, date_x - name_x - 36.0),
+                c.text,
+            );
+            let accessed: chrono::DateTime<chrono::Local> = recent.accessed.into();
+            paint_text(
+                &painter,
+                pos2(date_x, row.center().y),
+                Align2::LEFT_CENTER,
+                &accessed.format("%-m/%-d/%Y %-I:%M %p").to_string(),
+                c.text_detail,
+            );
+            let location = recent
+                .path
+                .parent()
+                .map(shell_display_name)
+                .unwrap_or_default();
+            paint_text(
+                &painter,
+                pos2(loc_x, row.center().y),
+                Align2::LEFT_CENTER,
+                &elide(ui, &location, row.right() - loc_x - 8.0),
+                c.text_detail,
+            );
+            let resp = resp.on_hover_text(recent.path.to_string_lossy());
+            if resp.double_clicked() {
+                action = Some(ItemViewerAction::OpenWithDefault(vec![recent.path.clone()]));
+            }
+            if resp.secondary_clicked() {
+                action = Some(ItemViewerAction::ShowShellMenu(recent.path.clone()));
+            }
+            row_top += row_h;
+        }
+    }
+    action
+}
+
+pub fn draw_this_pc_tiles(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    view: &mut crate::gui::windows::containers::structs::TabView,
+    c: &ExplorerColors,
+    icon_cache: &IconCache,
+    hwnd: Option<HWND>,
+) -> Option<crate::gui::windows::containers::enums::ItemViewerAction> {
+    use crate::gui::windows::containers::enums::ItemViewerAction;
+    let mut action = None;
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, c.content);
+
+    // Group header.
+    let header_y = rect.top() + 20.0;
+    let collapsed_id = egui::Id::new("sx_thispc_drives_collapsed");
+    let mut collapsed: bool = ui
+        .ctx()
+        .data_mut(|d| d.get_temp(collapsed_id))
+        .unwrap_or(false);
+    let header_rect =
+        Rect::from_min_size(pos2(rect.left() - 8.0, header_y - 12.0), vec2(150.0, 24.0));
+    let header_resp = ui.interact(
+        header_rect,
+        ui.id().with("sx_thispc_header"),
+        Sense::click(),
+    );
+    if header_resp.hovered() {
+        painter.rect_filled(header_rect, 4.0, c.hover);
+    }
+    if header_resp.clicked() {
+        collapsed = !collapsed;
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(collapsed_id, collapsed));
+    }
+    paint_glyph(
+        &painter,
+        Rect::from_center_size(pos2(rect.left() + 1.0, header_y), vec2(12.0, 12.0)),
+        if collapsed {
+            glyph::CHEVRON_RIGHT
+        } else {
+            glyph::CHEVRON_DOWN
+        },
+        8.0,
+        c.text_secondary,
+    );
+    painter.text(
+        pos2(rect.left() + 11.0, header_y),
+        Align2::LEFT_CENTER,
+        "Devices and drives",
+        egui::FontId::proportional(14.0),
+        c.text,
+    );
+    if collapsed {
+        return None;
+    }
+
+    const PITCH_X: f32 = 254.0;
+    const TILE_H: f32 = 56.0;
+    let cols = (((rect.width() - 20.0) / PITCH_X).floor() as usize).max(1);
+    let accent = c.accent;
+    let mut drives: Vec<_> = view
+        .files
+        .iter()
+        .filter(|f| f.total_space.is_some() || f.is_dir)
+        .cloned()
+        .collect();
+    drives.sort_by(|a, b| a.path.cmp(&b.path));
+    let empty_click = ui.interact(rect, ui.id().with("sx_thispc_bg"), Sense::click());
+    let mut any_tile_clicked = false;
+
+    for (i, f) in drives.iter().enumerate() {
+        let col = i % cols;
+        let row = i / cols;
+        let tile = Rect::from_min_size(
+            pos2(
+                rect.left() + 4.0 + col as f32 * PITCH_X,
+                rect.top() + 36.0 + row as f32 * (TILE_H + 6.0),
+            ),
+            vec2(PITCH_X - 8.0, TILE_H),
+        );
+        let resp = ui.interact(tile, ui.id().with(("sx_drive_tile", i)), Sense::click());
+        let selected = view.explorer_state.selected_paths.contains(&f.path);
+        if selected {
+            painter.rect_filled(tile, 4.0, c.row_selected);
+        } else if resp.hovered() {
+            painter.rect_filled(tile, 4.0, c.hover);
+        }
+
+        let icon_rect = Rect::from_min_size(
+            pos2(tile.left() + 4.0, tile.center().y - 24.0),
+            vec2(48.0, 48.0),
+        );
+        if let Some(tex) = icon_cache.get(&f.path, true) {
+            painter.image(
+                tex.id(),
+                icon_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        let tx = tile.left() + 56.0;
+        let name = shell_display_name(&f.path);
+        painter.text(
+            pos2(tx, tile.top() + 8.0),
+            Align2::LEFT_CENTER,
+            &name,
+            xs::text_font(),
+            c.text,
+        );
+
+        if let (Some(total), Some(free)) = (f.total_space, f.free_space) {
+            let used = if total > 0 {
+                1.0 - free as f32 / total as f32
+            } else {
+                0.0
+            };
+            let bar = Rect::from_min_size(pos2(tx - 1.0, tile.top() + 17.0), vec2(189.0, 13.0));
+            painter.rect_filled(bar, 0.0, Color32::from_rgb(0xBC, 0xBC, 0xBC));
+            let inner = bar.shrink(1.0);
+            painter.rect_filled(inner, 0.0, Color32::from_rgb(0xE6, 0xE6, 0xE6));
+            let fill = if used > 0.9 {
+                Color32::from_rgb(0xC4, 0x2B, 0x1C)
+            } else {
+                accent
+            };
+            let mut filled = inner;
+            filled.set_width((inner.width() * used.clamp(0.0, 1.0)).round());
+            painter.rect_filled(filled, 0.0, fill);
+            let text = format!(
+                "{} free of {}",
+                crate::core::utils::files::format_size(free),
+                crate::core::utils::files::format_size(total)
+            );
+            painter.text(
+                pos2(tx, tile.top() + 39.0),
+                Align2::LEFT_CENTER,
+                text,
+                xs::text_font(),
+                c.text_secondary,
+            );
+        }
+
+        if resp.clicked() || resp.secondary_clicked() {
+            any_tile_clicked = true;
+            action = Some(ItemViewerAction::ReplaceSelection(f.path.clone()));
+        }
+        if resp.double_clicked() {
+            action = Some(ItemViewerAction::Open(f.path.clone()));
+        }
+        if resp.secondary_clicked() {
+            if let Some(hwnd) = hwnd {
+                if let Ok(menu) =
+                    crate::gui::windows::shell_context_menu::ShellContextMenu::for_paths(
+                        &[f.path.clone()],
+                        hwnd,
+                    )
+                {
+                    let _ = menu.show_native(hwnd);
+                }
+            }
+        }
+    }
+    if empty_click.clicked() && !any_tile_clicked {
+        view.explorer_state.selected_paths.clear();
+    }
+    action
+}
+
+/* A Group-by header in the file list: chevron and label, the whole row toggles
+the group. Returns true when clicked. */
+pub fn draw_group_header(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    label: &str,
+    collapsed: bool,
+    c: &ExplorerColors,
+) -> bool {
+    /* Explorer's header: a short hover band hugging the text, not the full row. The
+    text sits 1 px below the centre of a full-height header, measured from the row's
+    bottom so the shorter first header keeps it the same distance from its items. */
+    let band = Rect::from_center_size(
+        pos2(
+            rect.center().x,
+            rect.bottom() - xs::GROUP_HEADER_HEIGHT * 0.5 + 1.0,
+        ),
+        vec2(rect.width() - 4.0, xs::GROUP_HEADER_BAND_HEIGHT),
+    );
+    let resp = ui.interact(
+        band,
+        ui.id().with(("sx_group_header", label)),
+        Sense::click(),
+    );
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    if resp.hovered() {
+        painter.rect_filled(band, 4.0, c.hover);
+    }
+    let color = c.group_header_text();
+    let chevron = if collapsed {
+        glyph::CHEVRON_RIGHT
+    } else {
+        glyph::CHEVRON_DOWN
+    };
+    paint_glyph(
+        &painter,
+        Rect::from_center_size(pos2(band.left() + 8.0, band.center().y), Vec2::splat(12.0)),
+        chevron,
+        9.0,
+        color,
+    );
+    painter.text(
+        pos2(band.left() + 20.0, band.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(xs::GROUP_HEADER_TEXT_SIZE),
+        color,
+    );
+    resp.clicked()
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/command_bar.rs"]
+mod tests;

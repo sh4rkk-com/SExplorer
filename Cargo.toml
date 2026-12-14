@@ -1,11 +1,11 @@
 [package]
-name = "EdenExplorer"
+name = "SExplorer"
 version = "1.8.0"
 edition = "2024"
 build = "src/build.rs"
 
 [[bin]]
-name = "EdenExplorer"
+name = "SExplorer"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.build-dependencies]
@@ -32,6 +32,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_EnhancedStorage",
     "Win32_Security",
     "Win32_System_IO",
     "Win32_System_Threading",
@@ -50,6 +51,8 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_DirectWrite",
     "Win32_Globalization",
+    "UI",
+    "UI_ViewManagement",
 ] }
 windows-core = "0.62.2"
 crossbeam-channel = "0.5.15"
@@ -82,3 +85,12 @@ panic = "abort"
 strip = "symbols"
 debug = false
 incremental = false
+
+# SExplorer: quick optimized builds for iterating (release keeps fat LTO).
+[profile.fast]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+incremental = true
+panic = "unwind"

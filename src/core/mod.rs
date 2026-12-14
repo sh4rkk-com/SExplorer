@@ -6,4 +6,7 @@ pub mod indexer;
 pub mod launch;
 pub mod nvidia_profile;
 pub mod portable;
+pub mod quick_access;
+pub mod shell_settings;
+pub mod undo;
 pub mod utils;

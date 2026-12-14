@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::{LazyLock, RwLock};
 
-pub const THEME_VERSION: u32 = 10;
+pub const THEME_VERSION: u32 = 11;
 
 fn default_itemviewer_row_height() -> f32 {
     16.0
@@ -19,7 +19,8 @@ fn default_tab_icon_size() -> f32 {
 }
 
 fn default_text_size() -> f32 {
-    11.0
+    // SExplorer: Segoe UI 9 pt, as in File Explorer.
+    12.0
 }
 
 fn default_font_name() -> String {
@@ -124,7 +125,8 @@ pub struct ThemePalette {
 }
 
 fn base_color() -> Color32 {
-    Color32::from_rgb(110, 85, 160)
+    // SExplorer: the Windows accent color (falls back to Windows blue).
+    crate::gui::explorer_style::system_accent()
 }
 
 pub fn error_color(dark_mode: bool) -> Color32 {
@@ -182,15 +184,15 @@ pub static DEFAULT_PALETTE_DARK: LazyLock<ThemePalette> = LazyLock::new(|| {
         tab_icon_size: default_tab_icon_size(),
         font_name: default_font_name(),
 
-        // 🎯 Brand / primary colors
+        // 🎯 Brand / primary colors (SExplorer: File Explorer dark grays)
         primary: base,
-        primary_hover: Color32::from_rgba_unmultiplied(95, 75, 135, 128),
-        primary_active: Color32::from_rgb(70, 55, 110),
-        text_normal: Color32::from_rgb(160, 170, 180),
+        primary_hover: Color32::from_rgb(45, 45, 45),
+        primary_active: Color32::from_rgb(65, 65, 65),
+        text_normal: Color32::WHITE,
         text_header_section: Color32::WHITE,
 
         // 🧱 Application surfaces
-        application_bg_color: Color32::from_rgb(20, 22, 26),
+        application_bg_color: Color32::from_rgb(25, 25, 25),
         modal_background_effect_color: Color32::from_black_alpha(180),
 
         // 🎯 Icons & text
@@ -202,14 +204,14 @@ pub static DEFAULT_PALETTE_DARK: LazyLock<ThemePalette> = LazyLock::new(|| {
         tab_text_selected: Color32::WHITE,
 
         // 🎯 Rows / list items
-        row_selected_bg: Color32::from_rgb(70, 78, 86),
-        row_bg: Color32::from_rgb(40, 45, 50),
+        row_selected_bg: Color32::from_rgb(65, 65, 65),
+        row_bg: Color32::from_rgb(25, 25, 25),
         row_height: default_itemviewer_row_height(),
         sidebar_item_spacing_y: 0.5,
 
         // 🎯 Handles / borders
         resize_handle: Color32::from_rgb(160, 170, 180),
-        borders_default: Color32::from_rgba_unmultiplied(95, 75, 135, 60),
+        borders_default: Color32::from_rgb(58, 58, 58),
         borders_active: base,
 
         // 🎯 Tab button colors
@@ -272,13 +274,13 @@ pub static DEFAULT_PALETTE_LIGHT: LazyLock<ThemePalette> = LazyLock::new(|| {
 
         // 🎯 Brand / primary colors
         primary: base,
-        primary_hover: Color32::from_rgba_unmultiplied(110, 85, 160, 90),
-        primary_active: Color32::from_rgb(140, 120, 200),
-        text_normal: Color32::from_rgb(70, 78, 86),
+        primary_hover: Color32::from_rgb(234, 234, 234),
+        primary_active: Color32::from_rgb(220, 220, 220),
+        text_normal: Color32::from_rgb(26, 26, 26),
         text_header_section: Color32::BLACK,
 
         // 🧱 Application surfaces
-        application_bg_color: Color32::from_rgb(245, 245, 245),
+        application_bg_color: Color32::WHITE,
         modal_background_effect_color: Color32::from_black_alpha(180),
 
         // 🎯 Icons & text
@@ -425,9 +427,13 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     match mode {
         ThemeMode::Dark => {
             style.visuals.panel_fill = palette.application_bg_color;
-            style.visuals.faint_bg_color = Color32::from_rgb(26, 30, 36);
+            style.visuals.faint_bg_color = Color32::from_rgb(29, 29, 29);
+            // SExplorer: menus and popups use Explorer's flyout gray.
+            style.visuals.window_fill = Color32::from_rgb(44, 44, 44);
+            style.visuals.window_stroke = egui::Stroke::new(1.0, Color32::from_rgb(64, 64, 64));
+            style.visuals.extreme_bg_color = Color32::from_rgb(56, 56, 56);
 
-            style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 34, 40);
+            style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(45, 45, 45);
 
             // 🎯 PRIMARY SYSTEM
             style.visuals.widgets.hovered.bg_fill = palette.primary_hover;
@@ -436,15 +442,17 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
 
             style.visuals.widgets.active.bg_fill = palette.primary_active;
 
-            style.visuals.selection.bg_fill = palette.primary_hover;
-            style.visuals.selection.stroke.color = palette.primary_active;
+            /* Text selection: white text on the Windows accent, as in every Windows
+            text box. List rows paint their own gray selection. */
+            style.visuals.selection.bg_fill = crate::gui::explorer_style::system_accent();
+            style.visuals.selection.stroke.color = Color32::WHITE;
 
             // 🔤 Text
-            style.visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(220, 226, 232);
-            style.visuals.widgets.hovered.fg_stroke.color = Color32::from_rgb(245, 240, 255);
-            style.visuals.widgets.active.fg_stroke.color = Color32::from_rgb(255, 250, 255);
+            style.visuals.widgets.inactive.fg_stroke.color = Color32::WHITE;
+            style.visuals.widgets.hovered.fg_stroke.color = Color32::WHITE;
+            style.visuals.widgets.active.fg_stroke.color = Color32::WHITE;
 
-            style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(160, 170, 180);
+            style.visuals.widgets.noninteractive.fg_stroke.color = Color32::WHITE;
         }
 
         ThemeMode::Light => {
@@ -460,8 +468,8 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
 
             style.visuals.widgets.active.bg_fill = palette.primary_active;
 
-            style.visuals.selection.bg_fill = palette.borders_default;
-            style.visuals.selection.stroke.color = palette.primary;
+            style.visuals.selection.bg_fill = crate::gui::explorer_style::system_accent();
+            style.visuals.selection.stroke.color = Color32::WHITE;
 
             // 🔤 Text
             style.visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(35, 41, 47);
@@ -554,6 +562,8 @@ pub fn apply_font_to_context(ctx: &egui::Context, palette: &ThemePalette) {
     }
 
     apply_custom_font_definitions(&mut fonts);
+    // SExplorer: Segoe Fluent Icons for the Explorer chrome glyphs.
+    crate::gui::explorer_style::register_fluent_icons(&mut fonts);
 
     ctx.set_fonts(fonts);
     ctx.request_repaint();

@@ -1,16 +1,19 @@
+/* File Explorer's icon views (Extra large, Large, Medium and Small icons, List,
+Tiles, Content). Items are laid out in rows, broken into Group-by groups, and
+only the rows in view are drawn. Interaction (selection, drag, rename, menus)
+uses the same helpers as the Details view. */
+
 use crate::core::drives::is_raw_physical_drive_path;
 use crate::core::fs::FileItem;
 use crate::core::i18n::I18n;
 use crate::core::icons::IconCache;
-use crate::core::utils::text::apply_eden_text_overrides;
+use crate::core::utils::files::{folder_type_name, format_size, get_file_type_name};
 use crate::core::utils::thumbnails::{ThumbnailPriority, ThumbnailService};
-use crate::core::utils::widgets::{
-    apply_eden_dropdown_visual_color_overrides, apply_eden_visual_overrides, draw_dropdown,
-};
-use crate::gui::icon_system::{AppIcon, paint_icon};
+use crate::gui::explorer_style::{self as xs, ExplorerColors};
 use crate::gui::theme::ThemePalette;
-use crate::gui::utils::{SortColumn, truncate_item_text};
 use crate::gui::windows::containers::enums::ItemViewerAction;
+use crate::gui::windows::containers::explorer_chrome::draw_group_header;
+use crate::gui::windows::containers::grouping::GroupSpan;
 use crate::gui::windows::containers::itemviewer_helper::{
     double_click_action, draw_background_context_menu, draw_empty_item_viewer_area,
     handle_context_menu_actions, handle_editing_file_name, handle_keyboard_navigation,
@@ -22,14 +25,310 @@ use crate::gui::windows::containers::structs::{
 use crate::gui::windows::structs::{SettingsWindow, ThemeCustomizer};
 use eframe::egui;
 use egui::containers::{Popup, PopupCloseBehavior};
-use egui::{FontFamily, FontId};
-use std::collections::HashSet;
+use egui::{Color32, FontFamily, FontId, Pos2, Rect, Vec2, pos2, vec2};
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 
-const LABEL_HEIGHT: f32 = 34.0;
-const TOOLBAR_HEIGHT: f32 = 24.0;
-const GALLERY_TOOLBAR_GAP: f32 = 6.0;
+const LINE_HEIGHT: f32 = 16.0;
+const LEFT_MARGIN: f32 = 10.0;
+const TOP_MARGIN: f32 = 2.0;
+const MAX_LABEL_LINES: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Flow {
+    /* Icon above a centered label (Extra large, Large, Medium icons). */
+    Grid,
+    /* Icon beside the label, rows of fixed-width cells (Small icons, Tiles). */
+    Cells,
+    /* Small icons filling columns top to bottom (List). */
+    Columns,
+    /* One full-width row per item with details at the right (Content). */
+    Rows,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Metrics {
+    flow: Flow,
+    icon: f32,
+    tile_w: f32,
+    pitch_x: f32,
+    base_h: f32,
+    gap_y: f32,
+}
+
+fn metrics(size: GalleryThumbnailSize, avail_w: f32) -> Metrics {
+    use GalleryThumbnailSize as S;
+    match size {
+        S::ExtraLarge => Metrics {
+            flow: Flow::Grid,
+            icon: 256.0,
+            tile_w: 265.0,
+            pitch_x: 272.0,
+            base_h: 0.0,
+            gap_y: 2.0,
+        },
+        S::Medium | S::Large => Metrics {
+            flow: Flow::Grid,
+            icon: 96.0,
+            tile_w: 105.0,
+            pitch_x: 112.0,
+            base_h: 0.0,
+            gap_y: 2.0,
+        },
+        S::Small => Metrics {
+            flow: Flow::Grid,
+            icon: 48.0,
+            tile_w: 76.0,
+            pitch_x: 83.0,
+            base_h: 0.0,
+            gap_y: 2.0,
+        },
+        S::ExtraSmall => Metrics {
+            flow: Flow::Cells,
+            icon: 16.0,
+            tile_w: 220.0,
+            pitch_x: 222.0,
+            base_h: 22.0,
+            gap_y: 0.0,
+        },
+        S::List => Metrics {
+            flow: Flow::Columns,
+            icon: 16.0,
+            tile_w: 220.0,
+            pitch_x: 222.0,
+            base_h: 22.0,
+            gap_y: 0.0,
+        },
+        S::Tiles => Metrics {
+            flow: Flow::Cells,
+            icon: 48.0,
+            tile_w: 254.0,
+            pitch_x: 262.0,
+            base_h: 58.0,
+            gap_y: 4.0,
+        },
+        S::Content => {
+            let w = (avail_w - LEFT_MARGIN * 2.0).max(300.0);
+            Metrics {
+                flow: Flow::Rows,
+                icon: 32.0,
+                tile_w: w,
+                pitch_x: w,
+                base_h: 56.0,
+                gap_y: 0.0,
+            }
+        }
+    }
+}
+
+/* One laid-out band of the view: a group header, or a row of items. */
+#[derive(Clone, Debug)]
+enum Band {
+    Header { group: usize },
+    Items { start: usize, count: usize },
+}
+
+#[derive(Clone, Debug, Default)]
+struct Layout {
+    signature: u64,
+    bands: Vec<(f32, f32, Band)>,
+    height: f32,
+    columns: usize,
+    /* Per visible position: (band index, column). */
+    position_band: Vec<(usize, usize)>,
+}
+
+fn label_lines(ctx: &egui::Context, text: &str, width: f32, font: &FontId) -> usize {
+    let galley = ctx.fonts_mut(|f| f.layout(text.to_owned(), font.clone(), Color32::WHITE, width));
+    galley.rows.len().clamp(1, MAX_LABEL_LINES)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_layout(
+    ctx: &egui::Context,
+    files: &[FileItem],
+    indices: &[usize],
+    groups: &[GroupSpan],
+    m: &Metrics,
+    avail_w: f32,
+    viewport_h: f32,
+    font: &FontId,
+    signature: u64,
+) -> Layout {
+    let columns = match m.flow {
+        Flow::Rows => 1,
+        Flow::Columns if groups.is_empty() => {
+            ((viewport_h - TOP_MARGIN) / m.base_h).floor().max(1.0) as usize
+        }
+        /* Grouped List: groups stack vertically, each a block of short columns. */
+        Flow::Columns => 8,
+        _ => (((avail_w - LEFT_MARGIN * 2.0) + (m.pitch_x - m.tile_w)) / m.pitch_x)
+            .floor()
+            .max(1.0) as usize,
+    };
+    let mut layout = Layout {
+        signature,
+        columns,
+        position_band: vec![(0, 0); indices.len()],
+        ..Default::default()
+    };
+    let mut y = TOP_MARGIN;
+
+    let push_items = |layout: &mut Layout, y: &mut f32, start: usize, len: usize| {
+        if m.flow == Flow::Columns {
+            /* List: a single band; items run down the columns. */
+            if len == 0 {
+                return;
+            }
+            let band = layout.bands.len();
+            for p in start..start + len {
+                layout.position_band[p] = (band, (p - start) / columns);
+            }
+            /* A group shorter than the view takes only the rows it fills. */
+            let h = len.min(columns) as f32 * m.base_h;
+            layout
+                .bands
+                .push((*y, h, Band::Items { start, count: len }));
+            *y += h;
+            return;
+        }
+        let mut row_start = start;
+        while row_start < start + len {
+            let count = columns.min(start + len - row_start);
+            let h = match m.flow {
+                Flow::Grid => {
+                    let lines = (row_start..row_start + count)
+                        .map(|p| label_lines(ctx, &files[indices[p]].name, m.tile_w - 6.0, font))
+                        .max()
+                        .unwrap_or(1);
+                    4.0 + m.icon + 2.0 + lines as f32 * LINE_HEIGHT
+                }
+                _ => m.base_h,
+            };
+            let band = layout.bands.len();
+            for (col, p) in (row_start..row_start + count).enumerate() {
+                layout.position_band[p] = (band, col);
+            }
+            layout.bands.push((
+                *y,
+                h,
+                Band::Items {
+                    start: row_start,
+                    count,
+                },
+            ));
+            *y += h + m.gap_y;
+            row_start += count;
+        }
+    };
+
+    if groups.is_empty() {
+        push_items(&mut layout, &mut y, 0, indices.len());
+    } else {
+        for (g, span) in groups.iter().enumerate() {
+            layout
+                .bands
+                .push((y, xs::GROUP_HEADER_HEIGHT, Band::Header { group: g }));
+            y += xs::GROUP_HEADER_HEIGHT;
+            push_items(&mut layout, &mut y, span.start, span.len);
+            y += 4.0;
+        }
+    }
+    layout.height = y + 8.0;
+    layout
+}
+
+fn item_rect(layout: &Layout, m: &Metrics, origin: Pos2, pos: usize) -> Rect {
+    let (band, col) = layout.position_band[pos];
+    let (y, h, ref kind) = layout.bands[band];
+    match (m.flow, kind) {
+        (Flow::Columns, Band::Items { start, .. }) => {
+            let row = (pos - start) % layout.columns;
+            Rect::from_min_size(
+                origin
+                    + vec2(
+                        LEFT_MARGIN + col as f32 * m.pitch_x,
+                        y + row as f32 * m.base_h,
+                    ),
+                vec2(m.tile_w, m.base_h),
+            )
+        }
+        _ => Rect::from_min_size(
+            origin + vec2(LEFT_MARGIN + col as f32 * m.pitch_x, y),
+            vec2(m.tile_w, h),
+        ),
+    }
+}
+
+/* Arrow keys move through the grid as in Explorer: left/right by one item,
+up/down by a row. Returns the new focus position and consumes the key. */
+fn grid_arrow_target(
+    ctx: &egui::Context,
+    layout: &Layout,
+    m: &Metrics,
+    focus: usize,
+    count: usize,
+) -> Option<(usize, egui::Modifiers)> {
+    if count == 0 {
+        return None;
+    }
+    let (step_lr, step_ud): (isize, isize) = match m.flow {
+        Flow::Columns => (layout.columns as isize, 1),
+        Flow::Rows => (0, 1),
+        _ => (1, layout.columns as isize),
+    };
+    let mut result = None;
+    ctx.input_mut(|i| {
+        for (key, delta) in [
+            (egui::Key::ArrowLeft, -step_lr),
+            (egui::Key::ArrowRight, step_lr),
+            (egui::Key::ArrowUp, -step_ud),
+            (egui::Key::ArrowDown, step_ud),
+        ] {
+            if delta == 0 {
+                continue;
+            }
+            let mods = i.modifiers;
+            if i.consume_key(mods, key) && result.is_none() {
+                let target = (focus as isize + delta).clamp(0, count as isize - 1) as usize;
+                result = Some((target, mods));
+            }
+        }
+    });
+    result
+}
+
+fn select_by_keyboard(
+    target: usize,
+    mods: egui::Modifiers,
+    files: &[FileItem],
+    indices: &[usize],
+    explorer_state: &mut ExplorerState,
+) {
+    if mods.shift {
+        let anchor = explorer_state.selection_anchor.unwrap_or(target);
+        let (lo, hi) = if anchor <= target {
+            (anchor, target)
+        } else {
+            (target, anchor)
+        };
+        explorer_state.selected_paths.clear();
+        for p in lo..=hi {
+            explorer_state
+                .selected_paths
+                .insert(files[indices[p]].path.clone());
+        }
+    } else if !mods.ctrl {
+        explorer_state.selected_paths.clear();
+        explorer_state
+            .selected_paths
+            .insert(files[indices[target]].path.clone());
+        explorer_state.selection_anchor = Some(target);
+    }
+    explorer_state.selection_focus = Some(target);
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_gallery_view(
@@ -37,13 +336,14 @@ pub fn draw_gallery_view(
     i18n: &I18n,
     files: &[FileItem],
     filtered_indices: &[usize],
-    sort_column: SortColumn,
-    sort_ascending: bool,
+    groups: &[GroupSpan],
+    toggle_group: &mut Option<String>,
     explorer_state: &mut ExplorerState,
     rename_state: &mut Option<RenameState>,
     drag_state: &mut DragState,
     thumbnail_service: &mut ThumbnailService,
     gallery_state: &mut GalleryState,
+    file_type_cache: &mut HashMap<String, String>,
     paste_enabled: bool,
     clipboard_set: &HashSet<PathBuf>,
     is_cut_mode: bool,
@@ -58,23 +358,16 @@ pub fn draw_gallery_view(
     _theme_customizer_window: &mut ThemeCustomizer,
     settings_window: &mut SettingsWindow,
     hwnd: Option<HWND>,
+    sort: Option<(crate::gui::utils::SortColumn, bool)>,
     modal_input_blocked: bool,
     is_focused: bool,
     active_tab_id: u64,
     current_dir: PathBuf,
 ) -> Option<ItemViewerAction> {
     thumbnail_service.pump_completed(ui.ctx());
+    let mut action: Option<ItemViewerAction> = None;
 
-    let mut action = draw_gallery_toolbar(
-        ui,
-        i18n,
-        palette,
-        gallery_state,
-        sort_column,
-        sort_ascending,
-    );
-
-    if filtered_indices.is_empty() {
+    if filtered_indices.is_empty() && groups.is_empty() {
         return draw_empty_item_viewer_area(
             ui,
             i18n,
@@ -86,10 +379,12 @@ pub fn draw_gallery_view(
             drag_state,
             modal_input_blocked,
             false,
-        )
-        .or(action);
+        );
     }
 
+    let dark = ui.visuals().dark_mode;
+    let c = xs::colors(dark);
+    let font = FontId::new(palette.text_size, FontFamily::Proportional);
     let modifiers = ui.ctx().input(|i| i.modifiers);
     let drag_hover_active = ui.ctx().input(|i| {
         drag_active
@@ -103,129 +398,217 @@ pub fn draw_gallery_view(
         .ctx()
         .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
     let pointer_released = ui.ctx().input(|i| i.pointer.primary_released());
-    let hovered_target_ref = drag_hover_target.as_ref();
-    let thumb_size = gallery_state.thumbnail_size.pixel_size();
-    let tile_width = thumb_size + gallery_state.thumbnail_padding * 2.0 + 26.0;
-    let tile_height = thumb_size + gallery_state.thumbnail_padding * 2.0 + LABEL_HEIGHT;
-    let row_pitch = tile_height + gallery_state.thumbnail_gap;
-    let col_pitch = tile_width + gallery_state.thumbnail_gap;
-    let available_width = ui.available_width().max(tile_width);
-    let columns = ((available_width + gallery_state.thumbnail_gap) / col_pitch)
-        .floor()
-        .max(1.0) as usize;
-    let rows = filtered_indices.len().div_ceil(columns);
-    let content_height = (rows as f32 * row_pitch).max(ui.available_height());
-    let page_size = ((ui.available_height() / row_pitch).floor().max(1.0) as usize) * columns;
-    let keyboard_navigation_pressed = ui.ctx().input(|i| {
-        i.key_pressed(egui::Key::ArrowDown)
-            || i.key_pressed(egui::Key::ArrowUp)
-            || i.key_pressed(egui::Key::Home)
-            || i.key_pressed(egui::Key::End)
-            || i.key_pressed(egui::Key::PageUp)
-            || i.key_pressed(egui::Key::PageDown)
-    });
 
-    if !modal_input_blocked && is_focused {
+    let view_rect = ui.available_rect_before_wrap();
+    let m = metrics(gallery_state.thumbnail_size, view_rect.width());
+
+    let signature = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            gallery_state.thumbnail_size as u8,
+            view_rect.width() as i32,
+            view_rect.height() as i32,
+        )
+            .hash(&mut h);
+        current_dir.hash(&mut h);
+        filtered_indices.hash(&mut h);
+        for g in groups {
+            (&g.label, g.start, g.len, g.collapsed).hash(&mut h);
+        }
+        filtered_indices
+            .first()
+            .map(|&i| &files[i].name)
+            .hash(&mut h);
+        filtered_indices
+            .last()
+            .map(|&i| &files[i].name)
+            .hash(&mut h);
+        h.finish()
+    };
+    let layout_id = egui::Id::new(("sx_icon_layout", active_tab_id));
+    let layout: Layout = match ui
+        .ctx()
+        .data(|d| d.get_temp::<std::sync::Arc<Layout>>(layout_id))
+    {
+        Some(l) if l.signature == signature => (*l).clone(),
+        _ => {
+            let l = build_layout(
+                ui.ctx(),
+                files,
+                filtered_indices,
+                groups,
+                &m,
+                view_rect.width(),
+                view_rect.height(),
+                &font,
+                signature,
+            );
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(layout_id, std::sync::Arc::new(l.clone())));
+            l
+        }
+    };
+
+    let mut scroll_to: Option<Rect> = None;
+    if !modal_input_blocked && is_focused && rename_state.is_none() && !ui.ctx().text_edit_focused()
+    {
+        let focus = explorer_state
+            .selection_focus
+            .unwrap_or(0)
+            .min(filtered_indices.len().saturating_sub(1));
+        if let Some((target, mods)) =
+            grid_arrow_target(ui.ctx(), &layout, &m, focus, filtered_indices.len())
+        {
+            select_by_keyboard(target, mods, files, filtered_indices, explorer_state);
+            scroll_to = Some(item_rect(&layout, &m, Pos2::ZERO, target));
+        }
+        let rows_in_view = layout.columns
+            * ((view_rect.height() / (m.base_h.max(m.icon) + LINE_HEIGHT))
+                .floor()
+                .max(1.0) as usize);
         if let Some(a) = handle_keyboard_navigation(
             ui.ctx(),
             filtered_indices,
             &files.to_vec(),
             false,
-            page_size,
+            rows_in_view,
             explorer_state,
         ) {
             action = Some(a);
+            if let Some(f) = explorer_state
+                .selection_focus
+                .filter(|&f| f < filtered_indices.len())
+            {
+                scroll_to = Some(item_rect(&layout, &m, Pos2::ZERO, f));
+            }
         }
     }
-    let font_id = FontId::new(palette.text_size, FontFamily::Proportional);
-    let mut best_hovered_tile: Option<(f32, bool, PathBuf, egui::Rect)> = None;
+
+    /* A new or renamed item asks to be selected and shown. */
+    if let Some(paths) = explorer_state.pending_selection_paths.clone() {
+        let found: Vec<usize> = paths
+            .iter()
+            .filter_map(|p| filtered_indices.iter().position(|&i| &files[i].path == p))
+            .collect();
+        if found.len() == paths.len() && !found.is_empty() {
+            explorer_state.selected_paths = paths.into_iter().collect();
+            explorer_state.selection_anchor = found.iter().min().copied();
+            explorer_state.selection_focus = found.iter().max().copied();
+            explorer_state.pending_selection_paths = None;
+            scroll_to = Some(item_rect(&layout, &m, Pos2::ZERO, found[0]));
+        }
+    }
+
     let mut current_hovered_drop_target: Option<PathBuf> = None;
-    let mut current_hovered_drop_target_rect: Option<egui::Rect> = None;
-    let gallery_rect = ui.available_rect_before_wrap();
-    let scroll_rect = egui::Rect::from_min_max(
-        egui::pos2(
-            gallery_rect.left(),
-            gallery_rect.top() + GALLERY_TOOLBAR_GAP,
-        ),
-        gallery_rect.right_bottom(),
-    );
+    let mut current_hovered_drop_target_rect: Option<Rect> = None;
+    let hovered_target_ref = drag_hover_target.as_ref();
 
-    ui.scope_builder(egui::UiBuilder::new().max_rect(scroll_rect), |ui| {
+    /* Only an ungrouped List runs sideways; groups always stack downward. */
+    let horizontal = m.flow == Flow::Columns && groups.is_empty();
+    let mut scroll = if horizontal {
+        egui::ScrollArea::horizontal()
+    } else {
         egui::ScrollArea::vertical()
-            .id_salt(("item_viewer_gallery_scroll", active_tab_id))
-            .auto_shrink([false, true])
-            .show_viewport(ui, |ui, viewport| {
-                ui.set_width(available_width);
-                ui.set_min_height(content_height);
+    }
+    .id_salt(("item_viewer_gallery_scroll", active_tab_id, &current_dir))
+    .auto_shrink([false, false]);
+    if let Some(r) = scroll_to {
+        /* Offsets are relative to the content, so scroll by the item's own position. */
+        let offset = if horizontal {
+            r.left() - view_rect.width() * 0.4
+        } else {
+            r.top() - view_rect.height() * 0.4
+        };
+        let id = ui
+            .id()
+            .with(("item_viewer_gallery_scroll", active_tab_id, &current_dir));
+        let current = egui::scroll_area::State::load(ui.ctx(), id)
+            .map(|s| s.offset)
+            .unwrap_or_default();
+        let visible = if horizontal {
+            r.left() >= current.x && r.right() <= current.x + view_rect.width()
+        } else {
+            r.top() >= current.y && r.bottom() <= current.y + view_rect.height()
+        };
+        if !visible {
+            scroll = if horizontal {
+                scroll.horizontal_scroll_offset(offset.max(0.0))
+            } else {
+                scroll.vertical_scroll_offset(offset.max(0.0))
+            };
+        }
+    }
 
-                let visible_start_row = (viewport.top() / row_pitch).floor().max(0.0) as usize;
-                let visible_end_row = (viewport.bottom() / row_pitch).ceil().max(0.0) as usize;
-                let nearby_start_row = visible_start_row.saturating_sub(2);
-                let nearby_end_row = (visible_end_row + 3).min(rows);
+    scroll.show_viewport(ui, |ui, viewport| {
+        let content_w = if horizontal {
+            let used_cols = layout
+                .position_band
+                .iter()
+                .map(|&(_, col)| col + 1)
+                .max()
+                .unwrap_or(1);
+            (LEFT_MARGIN * 2.0 + used_cols as f32 * m.pitch_x).max(view_rect.width())
+        } else {
+            view_rect.width()
+        };
+        let content_h = if horizontal {
+            view_rect.height()
+        } else {
+            layout.height.max(view_rect.height())
+        };
+        ui.set_min_size(vec2(content_w, content_h));
+        let origin = ui.min_rect().min;
 
-                for row in nearby_start_row..nearby_end_row {
-                    for col in 0..columns {
-                        let item_index = row * columns + col;
-                        let Some(&file_index) = filtered_indices.get(item_index) else {
-                            continue;
-                        };
-                        let priority = if row >= visible_start_row && row <= visible_end_row {
-                            ThumbnailPriority::Visible
-                        } else {
-                            ThumbnailPriority::Nearby
-                        };
-                        thumbnail_service.request(&files[file_index], priority);
+        let bg_rect = Rect::from_min_size(origin, vec2(content_w, content_h));
+        let bg_response = ui.interact(
+            bg_rect,
+            ui.id().with(("gallery_background", active_tab_id)),
+            egui::Sense::click(),
+        );
+
+        let visible_band = |y: f32, h: f32| -> bool {
+            if horizontal {
+                true
+            } else {
+                y + h >= viewport.top() - 200.0 && y <= viewport.bottom() + 200.0
+            }
+        };
+
+        let mut best_hovered_tile: Option<(bool, PathBuf, Rect)> = None;
+        for (band_y, band_h, band) in layout.bands.iter() {
+            if !visible_band(*band_y, *band_h) {
+                continue;
+            }
+            match band {
+                Band::Header { group } => {
+                    let span = &groups[*group];
+                    let rect = Rect::from_min_size(
+                        origin + vec2(4.0, *band_y),
+                        vec2(content_w - 12.0, *band_h),
+                    );
+                    if draw_group_header(ui, rect, &span.label, span.collapsed, &c) {
+                        *toggle_group = Some(span.label.clone());
                     }
                 }
-
-                let content_origin = ui.min_rect().min;
-
-                if is_focused
-                    && keyboard_navigation_pressed
-                    && let Some(focus_idx) = explorer_state.selection_focus
-                    && focus_idx < filtered_indices.len()
-                {
-                    let focus_rect = egui::Rect::from_min_size(
-                        content_origin
-                            + egui::vec2(
-                                (focus_idx % columns) as f32 * col_pitch,
-                                (focus_idx / columns) as f32 * row_pitch,
-                            ),
-                        egui::vec2(tile_width, tile_height),
-                    );
-                    ui.scroll_to_rect(focus_rect, Some(egui::Align::Center));
-                }
-
-                let bg_rect = egui::Rect::from_min_size(
-                    content_origin,
-                    egui::vec2(available_width, content_height),
-                );
-                let bg_response = ui.interact(
-                    bg_rect,
-                    ui.id().with(("gallery_background", active_tab_id)),
-                    egui::Sense::click(),
-                );
-
-                for row in visible_start_row.saturating_sub(1)..(visible_end_row + 2).min(rows) {
-                    for col in 0..columns {
-                        let item_index = row * columns + col;
-                        let Some(&file_index) = filtered_indices.get(item_index) else {
+                Band::Items { start, count } => {
+                    for pos in *start..*start + *count {
+                        let rect = item_rect(&layout, &m, origin, pos);
+                        if horizontal
+                            && (rect.right() < viewport.left() + origin.x - 50.0
+                                || rect.left() > viewport.right() + origin.x + 50.0)
+                        {
                             continue;
-                        };
-
-                        let file = &files[file_index];
-                        let rect = egui::Rect::from_min_size(
-                            content_origin
-                                + egui::vec2(col as f32 * col_pitch, row as f32 * row_pitch),
-                            egui::vec2(tile_width, tile_height),
-                        );
-                        let (response, tile_action) = draw_gallery_tile(
-                            i18n,
+                        }
+                        let file = &files[filtered_indices[pos]];
+                        thumbnail_service.request(file, ThumbnailPriority::Visible);
+                        let (response, tile_action) = draw_tile(
                             ui,
+                            i18n,
                             file,
-                            item_index,
+                            pos,
                             rect,
-                            thumb_size,
+                            &m,
+                            &c,
                             icon_cache,
                             thumbnail_service,
                             explorer_state,
@@ -233,10 +616,10 @@ pub fn draw_gallery_view(
                             clipboard_set,
                             is_cut_mode,
                             palette,
-                            &font_id,
-                            &gallery_state,
+                            &font,
+                            file_type_cache,
+                            is_focused,
                         );
-
                         if let Some(a) = tile_action {
                             action = Some(a);
                         }
@@ -247,21 +630,11 @@ pub fn draw_gallery_view(
                                     current_hovered_drop_target = Some(file.path.clone());
                                     current_hovered_drop_target_rect = Some(response.rect);
                                 }
-                            } else if let Some(pointer) = pointer_pos {
-                                if response.rect.contains(pointer) {
-                                    match &best_hovered_tile {
-                                        Some((best_top, _, _, _))
-                                            if *best_top >= response.rect.top() => {}
-                                        _ => {
-                                            best_hovered_tile = Some((
-                                                response.rect.top(),
-                                                file.is_dir,
-                                                file.path.clone(),
-                                                response.rect,
-                                            ));
-                                        }
-                                    }
-                                }
+                            } else if let Some(pointer) = pointer_pos
+                                && response.rect.contains(pointer)
+                            {
+                                best_hovered_tile =
+                                    Some((file.is_dir, file.path.clone(), response.rect));
                             }
                         }
 
@@ -269,39 +642,34 @@ pub fn draw_gallery_view(
                             drag_state.start_pos = response.interact_pointer_pos();
                             drag_state.active = false;
                             drag_state.source_items.clear();
-
                             if explorer_state.selected_paths.contains(&file.path) {
                                 drag_state.source_items =
                                     explorer_state.selected_paths.iter().cloned().collect();
                             } else {
                                 explorer_state.selected_paths.clear();
                                 explorer_state.selected_paths.insert(file.path.clone());
-                                explorer_state.selection_anchor = Some(item_index);
-                                explorer_state.selection_focus = Some(item_index);
+                                explorer_state.selection_anchor = Some(pos);
+                                explorer_state.selection_focus = Some(pos);
                                 drag_state.source_items = vec![file.path.clone()];
                             }
                         }
-
                         if !drag_state.active && !response.ctx.input(|i| i.pointer.primary_down()) {
                             drag_state.start_pos = None;
                             drag_state.source_items.clear();
                         }
-
-                        if let (Some(start), Some(current)) = (
+                        if let (Some(start_pos), Some(current)) = (
                             drag_state.start_pos,
                             response.ctx.input(|i| i.pointer.hover_pos()),
-                        ) {
-                            if !drag_state.active
-                                && !drag_state.source_items.is_empty()
-                                && start.distance(current) > 4.0
-                            {
-                                drag_state.active = true;
-                            }
+                        ) && !drag_state.active
+                            && !drag_state.source_items.is_empty()
+                            && start_pos.distance(current) > 4.0
+                        {
+                            drag_state.active = true;
                         }
 
                         if response.clicked() && !drag_state.active && !modal_input_blocked {
                             if let Some(a) = handle_row_click(
-                                item_index,
+                                pos,
                                 file,
                                 modifiers,
                                 filtered_indices,
@@ -312,13 +680,11 @@ pub fn draw_gallery_view(
                                 action = Some(a);
                             }
                         }
-
                         if response.double_clicked() && !drag_state.active && !modal_input_blocked {
                             if let Some(a) = double_click_action(file, modifiers, false) {
                                 action = Some(a);
                             }
                         }
-
                         if response.middle_clicked() && file.is_dir {
                             action = Some(ItemViewerAction::OpenInBackgroundTab(file.path.clone()));
                         }
@@ -348,192 +714,250 @@ pub fn draw_gallery_view(
                             });
                     }
                 }
+            }
+        }
 
-                if let Some((_, is_dir, path, rect)) = best_hovered_tile.take()
-                    && is_dir
-                {
-                    current_hovered_drop_target = Some(path);
-                    current_hovered_drop_target_rect = Some(rect);
-                }
+        if let Some((is_dir, path, rect)) = best_hovered_tile
+            && is_dir
+        {
+            current_hovered_drop_target = Some(path);
+            current_hovered_drop_target_rect = Some(rect);
+        }
 
-                if drag_state.active && pointer_released {
-                    let target_dir = current_hovered_drop_target
-                        .clone()
-                        .or_else(|| bg_response.hovered().then(|| current_dir.clone()));
+        if drag_state.active && pointer_released {
+            let target_dir = current_hovered_drop_target
+                .clone()
+                .or_else(|| bg_response.hovered().then(|| current_dir.clone()));
+            if let Some(target_dir) = target_dir {
+                action = Some(ItemViewerAction::MoveItems {
+                    sources: drag_state.source_items.clone(),
+                    target_dir,
+                });
+            }
+        }
 
-                    if let Some(target_dir) = target_dir {
-                        action = Some(ItemViewerAction::MoveItems {
-                            sources: drag_state.source_items.clone(),
-                            target_dir,
-                        });
-                    }
-                }
-
-                if !modal_input_blocked {
-                    if bg_response.clicked() {
-                        action = Some(ItemViewerAction::DeselectAll);
-                    }
-
-                    Popup::context_menu(&bg_response)
-                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                        .show(|ui| {
-                            draw_background_context_menu(
-                                ui,
-                                i18n,
-                                palette,
-                                paste_enabled,
-                                &current_dir,
-                                &mut action,
-                            );
-                        });
-                }
-            });
+        if !modal_input_blocked {
+            if bg_response.clicked() {
+                action = Some(ItemViewerAction::DeselectAll);
+            }
+            Popup::context_menu(&bg_response)
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    draw_background_context_menu(
+                        ui,
+                        i18n,
+                        palette,
+                        paste_enabled,
+                        &current_dir,
+                        Some(gallery_state.thumbnail_size),
+                        sort,
+                        Some(icon_cache),
+                        hwnd,
+                        &mut action,
+                    );
+                });
+        }
     });
+
     if let Some(rect) = current_hovered_drop_target_rect {
         let painter = ui.ctx().layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new(("gallery_drop_highlight", active_tab_id)),
         ));
-        painter.rect_filled(
-            rect,
-            egui::CornerRadius::same(palette.medium_radius),
-            palette.primary.linear_multiply(0.1),
-        );
+        painter.rect_filled(rect, 4.0, c.hover_on(c.content).gamma_multiply(0.6));
         painter.rect_stroke(
             rect,
-            egui::CornerRadius::same(palette.medium_radius),
-            egui::Stroke::new(1.5, palette.primary_active),
-            egui::StrokeKind::Outside,
+            4.0,
+            egui::Stroke::new(1.0, c.input_focus_line),
+            egui::StrokeKind::Inside,
         );
     }
 
     *hovered_drop_target_out = current_hovered_drop_target;
     *hovered_drop_target_rect_out = current_hovered_drop_target_rect;
     *external_drag_to_internal_hover = native_drag_active || external_file_hover;
-
-    if !modal_input_blocked
-        && is_focused
-        && rename_state.is_none()
-        && !ui.ctx().egui_wants_keyboard_input()
-        && let Some(a) = handle_keyboard_navigation(
-            ui.ctx(),
-            filtered_indices,
-            &files.to_vec(),
-            false,
-            page_size,
-            explorer_state,
-        )
-    {
-        action = action.or(Some(a));
-    }
-
     action
 }
 
-fn draw_gallery_toolbar(
-    ui: &mut egui::Ui,
-    i18n: &I18n,
-    palette: &ThemePalette,
-    gallery_state: &mut GalleryState,
-    sort_column: SortColumn,
-    sort_ascending: bool,
-) -> Option<ItemViewerAction> {
-    let mut action = None;
-    let rect = ui
-        .allocate_exact_size(
-            egui::vec2(ui.available_width(), TOOLBAR_HEIGHT),
-            egui::Sense::hover(),
-        )
-        .0;
-
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Min)),
-        |ui| {
-            ui.add_space(2.25);
-            apply_eden_visual_overrides(ui, palette);
-            apply_eden_dropdown_visual_color_overrides(ui, palette);
-            apply_eden_text_overrides(ui, palette);
-            ui.style_mut().visuals.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
-            ui.style_mut().visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-            ui.style_mut().visuals.widgets.open.bg_fill = egui::Color32::TRANSPARENT;
-            ui.style_mut().visuals.widgets.open.weak_bg_fill = egui::Color32::TRANSPARENT;
-
-            const GALLERY_SORT_COMBO_WIDTH: f32 = 120.0;
-
-            draw_dropdown(
-                ui,
-                palette,
-                "gallery_sort_selector",
-                GALLERY_SORT_COMBO_WIDTH,
-                format!(
-                    "{}: {} {}",
-                    i18n.tr("gallery_sort_by"),
-                    sort_label(i18n, sort_column),
-                    if sort_ascending { "↑" } else { "↓" }
-                ),
-                |ui| {
-                    for (column, label) in [
-                        (SortColumn::Name, i18n.tr("explorer_cols_name")),
-                        (SortColumn::Type, i18n.tr("explorer_cols_type")),
-                        (SortColumn::Size, i18n.tr("explorer_cols_size")),
-                        (SortColumn::Modified, i18n.tr("explorer_cols_modified")),
-                        (SortColumn::Created, i18n.tr("explorer_cols_created")),
-                    ] {
-                        if ui.selectable_label(sort_column == column, label).clicked() {
-                            let modifiers = ui.input(|input| input.modifiers);
-                            action = Some(ItemViewerAction::Sort {
-                                column,
-                                additive: modifiers.shift,
-                                remove: modifiers.ctrl,
-                            });
-                            ui.close();
-                        }
-                    }
-                },
+/* The picture for one item: its shell thumbnail or jumbo icon once loaded, the
+small shell icon until then. */
+fn paint_picture(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    file: &FileItem,
+    bounds: Rect,
+    icon_cache: &IconCache,
+    thumbnail_service: &mut ThumbnailService,
+    dim: bool,
+) {
+    use crate::core::shell_settings::{PerceivedKind, perceived_kind};
+    let tint = if dim {
+        Color32::WHITE.gamma_multiply(0.5)
+    } else {
+        Color32::WHITE
+    };
+    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    if bounds.width() > 20.0
+        && let Some(texture) = thumbnail_service.texture_for(ui.ctx(), file)
+    {
+        let is_thumbnail = thumbnail_service.is_thumbnail(file);
+        let kind = if is_thumbnail {
+            perceived_kind(&file.path)
+        } else {
+            PerceivedKind::Other
+        };
+        if kind == PerceivedKind::Video {
+            paint_video_frame(
+                painter,
+                file,
+                bounds,
+                texture.id(),
+                texture.size_vec2(),
+                icon_cache,
+                tint,
             );
-
-            let dark_mode = ui.visuals().dark_mode;
-            for size in [
-                GalleryThumbnailSize::ExtraSmall,
-                GalleryThumbnailSize::Small,
-                GalleryThumbnailSize::Medium,
-                GalleryThumbnailSize::Large,
-                GalleryThumbnailSize::ExtraLarge,
-            ] {
-                if ui
-                    .selectable_label(
-                        gallery_state.thumbnail_size == size,
-                        egui::RichText::new(size.label()).color(
-                            // Primary has low contrast on the dark selection fill,
-                            // so dark mode marks the active size with the header color.
-                            if gallery_state.thumbnail_size == size && !dark_mode {
-                                palette.primary
-                            } else {
-                                palette.text_header_section
-                            },
-                        ),
-                    )
-                    .clicked()
-                {
-                    gallery_state.set_thumbnail_size(size);
-                }
+        } else {
+            /* Explorer sits pictures on the bottom of the icon box, and puts a faint
+            backdrop behind images so transparent ones stay readable. */
+            let rect = fit_rect_bottom(texture.size_vec2(), bounds);
+            if kind == PerceivedKind::Image {
+                painter.rect_filled(rect, 0.0, thumbnail_backdrop(ui.visuals().dark_mode));
             }
-        },
-    );
+            painter.image(texture.id(), rect, uv, tint);
+        }
+        if !file.is_dir && crate::core::shell_settings::never_shows_extension(&file.path) {
+            paint_shortcut_overlay(painter, bounds, icon_cache, tint);
+        }
+        return;
+    }
+    let small = bounds.width() <= 20.0;
+    let icon = if small {
+        icon_cache.get_small(&file.path, file.is_dir)
+    } else {
+        icon_cache.get(&file.path, file.is_dir)
+    };
+    if let Some(icon) = icon {
+        let side = if small {
+            16.0
+        } else {
+            bounds.width().min(48.0)
+        };
+        let rect = if small {
+            Rect::from_center_size(bounds.center(), Vec2::splat(side))
+        } else {
+            Rect::from_center_size(
+                pos2(
+                    bounds.center().x,
+                    bounds.bottom() - side / 2.0 - bounds.height() * 0.15,
+                ),
+                Vec2::splat(side),
+            )
+        };
+        painter.image((&icon).into(), rect, uv, tint);
+        if !file.is_dir && crate::core::shell_settings::never_shows_extension(&file.path) {
+            paint_shortcut_overlay(painter, rect, icon_cache, tint);
+        }
+    }
+}
 
-    action
+fn thumbnail_backdrop(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_white_alpha(10)
+    } else {
+        Color32::from_black_alpha(8)
+    }
+}
+
+/* A video thumbnail in Explorer: the frame inside a film strip with sprocket
+holes down both sides, and the app that opens it as a badge at the corner. */
+fn paint_video_frame(
+    painter: &egui::Painter,
+    file: &FileItem,
+    bounds: Rect,
+    texture: egui::TextureId,
+    size: Vec2,
+    icon_cache: &IconCache,
+    tint: Color32,
+) {
+    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    let strip = (bounds.width() * 0.09).round().max(6.0);
+    let inner = Rect::from_min_max(
+        pos2(bounds.left() + strip, bounds.top()),
+        pos2(bounds.right() - strip, bounds.bottom()),
+    );
+    let picture = fit_rect_bottom(size, inner);
+    let film = Rect::from_min_max(
+        pos2(picture.left() - strip, picture.top() - strip * 0.25),
+        pos2(picture.right() + strip, picture.bottom() + strip * 0.25),
+    );
+    painter.rect_filled(film, strip * 0.35, Color32::from_rgb(0x2B, 0x2B, 0x2B));
+    let hole = strip * 0.55;
+    let rows = ((film.height() - strip * 0.4) / (hole * 1.7))
+        .floor()
+        .max(1.0) as usize;
+    let pitch = (film.height() - strip * 0.4) / rows as f32;
+    for row in 0..rows {
+        let cy = film.top() + strip * 0.2 + pitch * (row as f32 + 0.5);
+        for cx in [film.left() + strip / 2.0, film.right() - strip / 2.0] {
+            painter.rect_filled(
+                Rect::from_center_size(pos2(cx, cy), Vec2::splat(hole)),
+                hole * 0.25,
+                Color32::from_rgb(0xF2, 0xF2, 0xF2),
+            );
+        }
+    }
+    painter.image(texture, picture, uv, tint);
+    if let Some(icon) = icon_cache.get(&file.path, false) {
+        let side = (bounds.width() * 0.33).clamp(16.0, 48.0);
+        let badge = Rect::from_min_size(
+            pos2(film.right() - side * 0.75, film.bottom() - side * 0.9),
+            Vec2::splat(side),
+        );
+        painter.image((&icon).into(), badge, uv, tint);
+    }
+}
+
+/* The shell's shortcut arrow over the icon box. The stock overlay is an icon
+with the arrow in its lower-left corner, so it is drawn over the box's lower
+half the way Explorer scales it. */
+fn paint_shortcut_overlay(
+    painter: &egui::Painter,
+    bounds: Rect,
+    icon_cache: &IconCache,
+    tint: Color32,
+) {
+    if let Some(arrow) = icon_cache.shortcut_overlay() {
+        let side = (bounds.width() * 0.6).max(16.0);
+        let rect = Rect::from_min_size(
+            pos2(bounds.left(), bounds.bottom() - side),
+            Vec2::splat(side),
+        );
+        painter.image(
+            (&arrow).into(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+            tint,
+        );
+    }
+}
+
+fn fit_rect_bottom(image_size: Vec2, bounds: Rect) -> Rect {
+    let fitted = fit_rect(image_size, bounds);
+    Rect::from_min_size(
+        pos2(fitted.left(), bounds.bottom() - fitted.height()),
+        fitted.size(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_gallery_tile(
-    i18n: &I18n,
+fn draw_tile(
     ui: &mut egui::Ui,
+    i18n: &I18n,
     file: &FileItem,
-    item_index: usize,
-    rect: egui::Rect,
-    thumb_size: f32,
+    pos: usize,
+    rect: Rect,
+    m: &Metrics,
+    c: &ExplorerColors,
     icon_cache: &IconCache,
     thumbnail_service: &mut ThumbnailService,
     explorer_state: &ExplorerState,
@@ -541,222 +965,258 @@ fn draw_gallery_tile(
     clipboard_set: &HashSet<PathBuf>,
     is_cut_mode: bool,
     palette: &ThemePalette,
-    font_id: &FontId,
-    gallery_state: &GalleryState,
+    font: &FontId,
+    file_type_cache: &mut HashMap<String, String>,
+    is_focused: bool,
 ) -> (egui::Response, Option<ItemViewerAction>) {
     let response = ui.interact(
         rect,
-        ui.id().with(("gallery_tile", item_index, &file.path)),
+        ui.id().with(("gallery_tile", &file.path)),
         egui::Sense::click_and_drag(),
     );
-
     let is_selected = explorer_state.selected_paths.contains(&file.path);
+    let is_focus = explorer_state.selection_focus == Some(pos);
     let is_cut = is_cut_mode && clipboard_set.contains(&file.path);
+    let painter = ui
+        .painter()
+        .with_clip_rect(rect.expand(1.0).intersect(ui.clip_rect()));
 
-    let bg = if is_selected {
-        palette.primary_active
-    } else if response.hovered() {
-        palette.primary_hover.linear_multiply(0.35)
-    } else {
-        egui::Color32::TRANSPARENT
+    /* Explorer's icon-view states: a light fill on hover, a brighter one when
+    selected, and the accent outline on the focused selected item. */
+    let fill = match (is_selected, response.hovered()) {
+        (true, true) => Some(c.row_selected_hover.gamma_multiply(1.0)),
+        (true, false) => Some(if is_focused {
+            c.row_selected_hover
+        } else {
+            c.row_selected
+        }),
+        (false, true) => Some(c.hover),
+        _ => None,
     };
-
-    // Respect the parent/ScrollArea clip rect while also preventing anything
-    // rendered by this tile from escaping its own bounds.
-    let tile_painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-
-    if bg != egui::Color32::TRANSPARENT {
-        tile_painter.rect_filled(rect, egui::CornerRadius::same(palette.medium_radius), bg);
+    if let Some(fill) = fill {
+        painter.rect_filled(rect, 4.0, fill);
+    }
+    if is_selected && is_focus && is_focused {
+        painter.rect_stroke(
+            rect,
+            4.0,
+            egui::Stroke::new(1.0, c.input_focus_line),
+            egui::StrokeKind::Inside,
+        );
     }
 
-    let preview_rect = egui::Rect::from_center_size(
-        egui::pos2(
-            rect.center().x,
-            rect.top() + gallery_state.thumbnail_padding + thumb_size * 0.5,
-        ),
-        egui::vec2(thumb_size, thumb_size),
-    );
-
-    tile_painter.rect_filled(
-        preview_rect,
-        egui::CornerRadius::same(palette.medium_radius),
-        palette.application_bg_color.linear_multiply(0.65),
-    );
-
-    tile_painter.rect_stroke(
-        preview_rect,
-        egui::CornerRadius::same(palette.medium_radius),
-        egui::Stroke::new(1.0, palette.borders_default.linear_multiply(0.8)),
-        egui::StrokeKind::Inside,
-    );
-
-    // Clip image/icon rendering specifically to the preview rectangle.
-    let preview_painter = tile_painter.with_clip_rect(preview_rect.intersect(ui.clip_rect()));
-
-    // Keep the app's custom folder glyphs ahead of both Windows thumbnails and
-    // shell icons so recognized folders keep their visual identity in Gallery.
-    if let Some(glyph) = icon_cache.get_custom_folder_icon(&file.path, file.is_dir) {
-        let icon_size = (thumb_size * 0.35).clamp(26.0, 80.0);
-        let icon_rect =
-            egui::Rect::from_center_size(preview_rect.center(), egui::vec2(icon_size, icon_size));
-        let icon_color = if is_cut {
-            palette.icon_colored_hover.linear_multiply(0.45)
+    let text_color = c.text;
+    let type_text = || -> String {
+        if file.is_dir {
+            folder_type_name().to_string()
         } else {
-            palette.icon_colored_hover
+            let ext = file.path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            get_file_type_name(ext, &mut file_type_cache.clone()).to_string()
+        }
+    };
+
+    let (picture, text_rect) = match m.flow {
+        Flow::Grid => {
+            let picture = Rect::from_min_size(
+                pos2(rect.center().x - m.icon / 2.0, rect.top() + 4.0),
+                Vec2::splat(m.icon),
+            );
+            let text = Rect::from_min_max(
+                pos2(rect.left() + 3.0, picture.bottom() + 2.0),
+                pos2(rect.right() - 3.0, rect.bottom()),
+            );
+            (picture, text)
+        }
+        Flow::Cells | Flow::Columns | Flow::Rows => {
+            let picture = Rect::from_min_size(
+                pos2(rect.left() + 4.0, rect.center().y - m.icon / 2.0),
+                Vec2::splat(m.icon),
+            );
+            let text = Rect::from_min_max(
+                pos2(picture.right() + 6.0, rect.top()),
+                pos2(rect.right() - 4.0, rect.bottom()),
+            );
+            (picture, text)
+        }
+    };
+    paint_picture(
+        ui,
+        &painter,
+        file,
+        picture,
+        icon_cache,
+        thumbnail_service,
+        is_cut,
+    );
+
+    if rename_state.as_ref().is_some_and(|rs| rs.path == file.path) {
+        let edit_rect = match m.flow {
+            Flow::Grid => {
+                Rect::from_min_size(text_rect.min, vec2(text_rect.width(), LINE_HEIGHT + 4.0))
+            }
+            _ => Rect::from_center_size(
+                pos2(
+                    text_rect.center().x,
+                    if m.flow == Flow::Cells && m.icon > 20.0 {
+                        text_rect.top() + 14.0
+                    } else {
+                        text_rect.center().y
+                    },
+                ),
+                vec2(text_rect.width(), LINE_HEIGHT + 4.0),
+            ),
         };
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(icon_rect), |icon_ui| {
-            paint_icon(
-                icon_ui,
-                icon_ui.max_rect(),
-                glyph.regular(),
-                icon_size,
-                icon_color,
-            );
-        });
-    } else if file.is_dir {
-        // Directory thumbnails are often just Windows' generic folder preview.
-        // Use the path-specific shell icon instead, including desktop.ini
-        // customizations, and only show the neutral placeholder while it loads.
-        if let Some(icon) = icon_cache.get(&file.path, true) {
-            let icon_size = (thumb_size * 0.35).clamp(26.0, 80.0);
-            let icon_rect = egui::Rect::from_center_size(
-                preview_rect.center(),
-                egui::vec2(icon_size, icon_size),
-            );
-
-            preview_painter.image(
-                (&icon).into(),
-                icon_rect,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                if is_cut {
-                    palette.icon_colored_hover.linear_multiply(0.45)
-                } else {
-                    palette.icon_colored_hover
-                },
-            );
-        } else {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(preview_rect), |icon_ui| {
-                let size = (thumb_size * 0.35).clamp(24.0, 80.0);
-                paint_icon(
-                    icon_ui,
-                    icon_ui.max_rect(),
-                    AppIcon::FolderSimple.regular(),
-                    size,
-                    palette.text_header_section,
-                );
-            });
-        }
-    } else if let Some(texture) = thumbnail_service.texture_for(ui.ctx(), file) {
-        let image_rect = fit_rect(texture.size_vec2(), preview_rect);
-
-        preview_painter.image(
-            texture.id(),
-            image_rect,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            if is_cut {
-                egui::Color32::WHITE.linear_multiply(0.45)
-            } else {
-                egui::Color32::WHITE
-            },
+        let a = handle_editing_file_name(
+            ui,
+            i18n,
+            file,
+            is_selected,
+            palette,
+            edit_rect,
+            rename_state,
+            m.flow == Flow::Grid,
         );
-    } else if let Some(icon) = icon_cache.get(&file.path, file.is_dir) {
-        let icon_size = (thumb_size * 0.35).clamp(26.0, 80.0);
-
-        let icon_rect =
-            egui::Rect::from_center_size(preview_rect.center(), egui::vec2(icon_size, icon_size));
-
-        preview_painter.image(
-            (&icon).into(),
-            icon_rect,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            if is_cut {
-                palette.icon_colored_hover.linear_multiply(0.45)
-            } else {
-                palette.icon_colored_hover
-            },
-        );
-    } else {
-        ui.scope_builder(egui::UiBuilder::new().max_rect(preview_rect), |icon_ui| {
-            let size = (thumb_size * 0.35).clamp(24.0, 80.0);
-            paint_icon(
-                icon_ui,
-                icon_ui.max_rect(),
-                AppIcon::ImageSquare.regular(),
-                size,
-                palette.text_header_section,
-            );
-        });
+        return (response, a);
     }
 
-    let text_rect = egui::Rect::from_min_max(
-        egui::pos2(
-            rect.left() + gallery_state.thumbnail_padding,
-            preview_rect.bottom() + 8.0,
-        ),
-        egui::pos2(
-            rect.right() - gallery_state.thumbnail_padding,
-            rect.bottom() - 4.0,
-        ),
-    );
-
-    let editing_path = rename_state.as_ref().map(|rs| rs.path.clone());
-
-    if let Some(path) = editing_path {
-        if path == file.path {
-            let action = handle_editing_file_name(
+    match m.flow {
+        Flow::Grid => {
+            let mut job = egui::text::LayoutJob::simple(
+                crate::core::shell_settings::display_name(&file.name, &file.path, file.is_dir),
+                font.clone(),
+                text_color,
+                text_rect.width(),
+            );
+            job.halign = egui::Align::Center;
+            job.wrap.max_rows = MAX_LABEL_LINES;
+            let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+            painter.galley(
+                pos2(text_rect.center().x, text_rect.top()),
+                galley,
+                text_color,
+            );
+        }
+        Flow::Cells if m.icon > 20.0 => {
+            /* Tiles: name, type, size. */
+            let size = if file.is_dir {
+                String::new()
+            } else {
+                file.file_size.map(format_size).unwrap_or_default()
+            };
+            let lines = [
+                (file.name.clone(), text_color),
+                (type_text(), c.text_secondary),
+                (size, c.text_secondary),
+            ];
+            let mut y = text_rect.center().y - 24.0;
+            for (line, color) in lines {
+                if !line.is_empty() {
+                    paint_clipped_line(
+                        &painter,
+                        ui,
+                        pos2(text_rect.left(), y),
+                        &line,
+                        text_rect.width(),
+                        font,
+                        color,
+                    );
+                }
+                y += LINE_HEIGHT;
+            }
+        }
+        Flow::Rows => {
+            /* Content: name and type on the left, date and size on the right. */
+            painter.hline(
+                rect.x_range(),
+                rect.bottom() - 0.5,
+                egui::Stroke::new(1.0, c.divider),
+            );
+            let half = text_rect.width() * 0.55;
+            paint_clipped_line(
+                &painter,
                 ui,
-                i18n,
-                file,
-                is_selected,
-                palette,
-                text_rect,
-                rename_state,
+                pos2(text_rect.left(), rect.center().y - 9.0),
+                &crate::core::shell_settings::display_name(&file.name, &file.path, file.is_dir),
+                half,
+                font,
+                text_color,
             );
-
-            return (response, action);
+            paint_clipped_line(
+                &painter,
+                ui,
+                pos2(text_rect.left(), rect.center().y + 9.0),
+                &format!("Type: {}", type_text()),
+                half,
+                font,
+                c.text_secondary,
+            );
+            let right = text_rect.left() + half + 16.0;
+            let rw = text_rect.right() - right;
+            if let Some(date) = &file.modified_time {
+                paint_clipped_line(
+                    &painter,
+                    ui,
+                    pos2(right, rect.center().y - 9.0),
+                    &format!("Date modified: {date}"),
+                    rw,
+                    font,
+                    c.text_secondary,
+                );
+            }
+            if !file.is_dir
+                && let Some(size) = file.file_size
+            {
+                paint_clipped_line(
+                    &painter,
+                    ui,
+                    pos2(right, rect.center().y + 9.0),
+                    &format!("Size: {}", format_size(size)),
+                    rw,
+                    font,
+                    c.text_secondary,
+                );
+            }
+        }
+        _ => {
+            paint_clipped_line(
+                &painter,
+                ui,
+                pos2(text_rect.left(), text_rect.center().y),
+                &crate::core::shell_settings::display_name(&file.name, &file.path, file.is_dir),
+                text_rect.width(),
+                font,
+                text_color,
+            );
         }
     }
 
-    let text_color = if is_selected {
-        palette.item_viewer_row_text_selected
-    } else {
-        palette.text_normal
-    };
+    (response.on_hover_text_at_pointer(&file.name), None)
+}
 
-    let (name, _) = truncate_item_text(ui, &file.name, text_rect.width(), font_id, text_color);
-
-    tile_painter.text(
-        text_rect.center_top(),
-        egui::Align2::CENTER_TOP,
-        name,
-        font_id.clone(),
-        text_color,
-    );
-
-    (response.on_hover_text(&file.name), None)
+/* One line of text, cut with an ellipsis to `width`, vertically centered on `at`. */
+fn paint_clipped_line(
+    painter: &egui::Painter,
+    ui: &egui::Ui,
+    at: Pos2,
+    text: &str,
+    width: f32,
+    font: &FontId,
+    color: Color32,
+) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font.clone(), color);
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+    painter.galley(pos2(at.x, at.y - galley.size().y / 2.0), galley, color);
 }
 
 fn fit_rect(image_size: egui::Vec2, bounds: egui::Rect) -> egui::Rect {
     if image_size.x <= 0.0 || image_size.y <= 0.0 {
         return bounds;
     }
-
     let scale = (bounds.width() / image_size.x)
         .min(bounds.height() / image_size.y)
         .min(1.0);
     egui::Rect::from_center_size(bounds.center(), image_size * scale)
-}
-
-fn sort_label(i18n: &I18n, column: SortColumn) -> String {
-    match column {
-        SortColumn::Name => i18n.tr("explorer_cols_name"),
-        SortColumn::Type => i18n.tr("explorer_cols_type"),
-        SortColumn::Size => i18n.tr("explorer_cols_size"),
-        SortColumn::Modified => i18n.tr("explorer_cols_modified"),
-        SortColumn::Created => i18n.tr("explorer_cols_created"),
-        SortColumn::Deleted => i18n.tr("explorer_cols_deleted"),
-        SortColumn::OriginalDirectory => i18n.tr("explorer_cols_original_directory"),
-        SortColumn::Tags => i18n.tr("explorer_cols_tags"),
-    }
 }

@@ -1,5 +1,8 @@
 pub mod enums;
 pub mod explorer;
+pub mod explorer_chrome;
+pub mod explorer_preview;
+pub mod grouping;
 pub mod itemviewer;
 pub mod itemviewer_gallery;
 pub mod itemviewer_helper;

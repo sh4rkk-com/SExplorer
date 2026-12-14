@@ -79,16 +79,18 @@ pub fn compute_layout(
     is_recycle_bin_view: bool,
     palette: &ThemePalette,
 ) -> ItemViewerLayout {
-    let row_padding = 2.0;
-    // Height of the actual content (icon/text).
-    let content_height = palette.row_height;
-    // Total height allocated to each table row.
-    let row_height = content_height + row_padding * 2.0;
+    // SExplorer: File Explorer's Details rows (compact 21 px, normal 30 px), 16 px icons.
+    let _ = palette;
+    let row_height = if crate::gui::explorer_style::compact_view() {
+        crate::gui::explorer_style::ROW_HEIGHT_COMPACT
+    } else {
+        crate::gui::explorer_style::ROW_HEIGHT_NORMAL
+    };
 
     ItemViewerLayout {
         row_height,
-        icon_size: content_height,
-        header_height: row_height,
+        icon_size: 16.0,
+        header_height: crate::gui::explorer_style::HEADER_HEIGHT,
         is_drive_view,
         is_recycle_bin_view,
     }
@@ -176,154 +178,31 @@ pub fn handle_context_menu_actions(
         return;
     }
 
-    // --- NORMAL FILE VIEW ---
-
-    // Determine if "Open in new tab" should be enabled
-    // Enable only if a single path is selected
-    let enable_open_in_tab = context_paths.len() == 1;
-
-    if ui
-        .add_enabled(
-            enable_open_in_tab,
-            egui::Button::new(i18n.tr("inputs_newtab")),
-        )
-        .clicked()
-    {
-        if let Some(path) = context_paths.first() {
-            *action = Some(ItemViewerAction::OpenInNewTab(path.clone()));
-            ui.close();
-        }
-    }
-
-    if ui
-        .add_enabled(
-            enable_open_in_tab && context_paths.first().is_some_and(|p| p.is_dir()),
-            egui::Button::new(i18n.tr("inputs_opensplit")),
-        )
-        .clicked()
-    {
-        if let Some(path) = context_paths.first() {
-            *action = Some(ItemViewerAction::OpenInSplitView(path.clone()));
-            ui.close();
-        }
-    }
-
-    let label = if context_paths.len() == 1 {
-        i18n.tr("open_default_program")
-    } else {
-        i18n.tr("open_files_default_program")
-    };
-
-    if ui.button(i18n.tr("tag_manage")).clicked() {
-        *action = Some(ItemViewerAction::Context(
-            ItemViewerContextAction::ManageTags(context_paths.clone()),
-        ));
-        ui.close();
-    }
-
-    let all_files = context_paths.iter().all(|path| !path.is_dir());
-
-    if ui
-        .add_enabled(all_files, egui::Button::new(label))
-        .clicked()
-    {
-        *action = Some(ItemViewerAction::OpenWithDefault(context_paths.clone()));
-        ui.close();
-    }
-
+    // --- NORMAL FILE VIEW (SExplorer: Windows 11 layout) ---
     let all_shortcuts = context_paths.iter().all(|path| {
         path.extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
     });
 
-    if ui
-        .add_enabled(
-            all_shortcuts,
-            egui::Button::new(i18n.tr("open_file_location")),
-        )
-        .clicked()
-    {
-        *action = Some(ItemViewerAction::OpenFileLocation(context_paths.clone()));
-        ui.close();
-    }
-
-    ui.separator();
-
-    if ui
-        .add_enabled(!is_cut, egui::Button::new(i18n.tr("inputs_cut")))
-        .clicked()
-    {
-        *action = Some(ItemViewerAction::Context(ItemViewerContextAction::Cut(
-            context_paths.clone(),
-        )));
-        ui.close();
-    }
-    if ui.button(i18n.tr("inputs_copy")).clicked() {
-        *action = Some(ItemViewerAction::Context(ItemViewerContextAction::Copy(
-            context_paths.clone(),
-        )));
-        ui.close();
-    }
-    if ui.button(i18n.tr("inputs_copy_path")).clicked() {
-        *action = Some(ItemViewerAction::Context(
-            ItemViewerContextAction::CopyPath(context_paths.clone()),
-        ));
-        ui.close();
-    }
-    if ui
-        .add_enabled(paste_enabled, egui::Button::new(i18n.tr("inputs_paste")))
-        .clicked()
-    {
-        *action = Some(ItemViewerAction::Context(ItemViewerContextAction::Paste));
-        ui.close();
-    }
-
-    if ui.button(i18n.tr("inputs_rename")).clicked() {
-        *action = Some(ItemViewerAction::StartEdit(file.path.clone()));
-        ui.close();
-    }
-
-    if ui.button(i18n.tr("inputs_delete")).clicked() {
-        *action = Some(ItemViewerAction::Context(ItemViewerContextAction::Delete {
-            paths: context_paths.clone(),
-            permanent: false,
-        }));
-        ui.close();
-    }
-
-    // Properties (multi-select aware)
-    if ui.button(i18n.tr("properties")).clicked() {
-        *action = Some(ItemViewerAction::Context(
-            ItemViewerContextAction::Properties(context_paths.clone()),
-        ));
-        ui.close();
-    }
-
+    // Load the shell menu once per selection (used for "Open with" and "Show more options").
     let selected_paths = context_paths.clone();
     let cache_miss = explorer_state
         .windows_context_menu_cache
         .as_ref()
         .map(|cache| cache.selection != selected_paths)
         .unwrap_or(true);
-
     if cache_miss {
-        if let Some(hwnd) = hwnd {
-            explorer_state.windows_context_menu_cache =
-                ShellContextMenu::for_paths(&selected_paths, hwnd)
-                    .map(
-                        |menu| crate::gui::windows::containers::structs::WindowsContextMenuCache {
-                            selection: selected_paths.clone(),
-                            menu,
-                        },
-                    )
-                    .map(Some)
-                    .unwrap_or_else(|err| {
-                        eprintln!("Windows menu load failed: {}", err);
-                        None
-                    });
-        } else {
-            explorer_state.windows_context_menu_cache = None;
-        }
+        explorer_state.windows_context_menu_cache = hwnd.and_then(|hwnd| {
+            ShellContextMenu::for_paths(&selected_paths, hwnd)
+                .map(
+                    |menu| crate::gui::windows::containers::structs::WindowsContextMenuCache {
+                        selection: selected_paths.clone(),
+                        menu,
+                    },
+                )
+                .map_err(|err| eprintln!("Windows menu load failed: {}", err))
+                .ok()
+        });
     }
 
     if settings_window
@@ -331,8 +210,6 @@ pub fn handle_context_menu_actions(
         .windows_context_menu_enabled
         && !all_shortcuts
     {
-        // The native mode owns the complete context menu. Close the egui
-        // popup after the shell menu returns so only one menu is visible.
         if let (Some(hwnd), Some(cache)) =
             (hwnd, explorer_state.windows_context_menu_cache.as_ref())
         {
@@ -344,16 +221,280 @@ pub fn handle_context_menu_actions(
         return;
     }
 
-    // Compatibility mode keeps Eden's menu and appends the Windows shell menu
-    // while preserving the shell-provided submenu hierarchy.
-    ui.separator();
-    if let Some(cache) = explorer_state.windows_context_menu_cache.as_ref() {
-        draw_shell_menu_items(ui, cache.menu.items(), &cache.menu, hwnd, all_shortcuts);
-    } else if hwnd.is_none() {
-        ui.label(i18n.tr("contextmenu_windows_menu_available_missing"));
-    } else {
-        ui.label(i18n.tr("contextmenu_windows_menu_unavailable"));
+    use crate::gui::explorer_style::{self as xs, glyph};
+    let xc = xs::colors(ui.visuals().dark_mode);
+    ui.set_min_width(260.0);
+    ui.set_max_width(260.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+
+    // Icon row: Cut, Copy, Rename, Share, Delete.
+    {
+        let (row, _) = ui.allocate_exact_size(egui::vec2(260.0, 40.0), egui::Sense::hover());
+        let icons: [(char, &str, bool); 5] = [
+            (glyph::CUT, "Cut", !is_cut),
+            (glyph::COPY, "Copy", true),
+            (glyph::RENAME, "Rename", context_paths.len() == 1),
+            (glyph::SHARE, "Share", false),
+            (glyph::DELETE, "Delete", true),
+        ];
+        for (i, (g, tip, enabled)) in icons.iter().enumerate() {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(row.left() + 4.0 + i as f32 * 40.0, row.top() + 2.0),
+                egui::vec2(36.0, 36.0),
+            );
+            let resp = ui
+                .interact(
+                    r,
+                    ui.id().with(("sx_ctx_icon", i)),
+                    if *enabled {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    },
+                )
+                .on_hover_text(*tip);
+            if *enabled && resp.hovered() {
+                ui.painter().rect_filled(r, 4.0, xc.hover_on(xc.nav_row));
+            }
+            xs::paint_glyph(
+                ui.painter(),
+                r,
+                *g,
+                16.0,
+                if *enabled { xc.text } else { xc.text_disabled },
+            );
+            if *enabled && resp.clicked() {
+                *action = Some(match i {
+                    0 => ItemViewerAction::Context(ItemViewerContextAction::Cut(
+                        context_paths.clone(),
+                    )),
+                    1 => ItemViewerAction::Context(ItemViewerContextAction::Copy(
+                        context_paths.clone(),
+                    )),
+                    2 => ItemViewerAction::StartEdit(file.path.clone()),
+                    _ => ItemViewerAction::Context(ItemViewerContextAction::Delete {
+                        paths: context_paths.clone(),
+                        permanent: false,
+                    }),
+                });
+                ui.close();
+            }
+        }
+        ui.painter().hline(
+            row.left() + 4.0..=row.right() - 4.0,
+            row.bottom() - 0.5,
+            egui::Stroke::new(1.0, xc.divider),
+        );
+        ui.add_space(4.0);
     }
+
+    let single = context_paths.len() == 1;
+    let is_dir = context_paths.first().is_some_and(|p| p.is_dir());
+
+    if win11_menu_item(ui, &xc, Some(glyph::OPEN), "Open", Some("Enter"), true) {
+        *action = Some(if single && is_dir {
+            ItemViewerAction::Open(file.path.clone())
+        } else {
+            ItemViewerAction::OpenWithDefault(context_paths.clone())
+        });
+        ui.close();
+    }
+    if is_dir {
+        if win11_menu_item(
+            ui,
+            &xc,
+            Some(glyph::NEW_TAB),
+            "Open in new tab",
+            None,
+            single,
+        ) {
+            *action = Some(ItemViewerAction::OpenInNewTab(file.path.clone()));
+            ui.close();
+        }
+        if win11_menu_item(
+            ui,
+            &xc,
+            Some(glyph::SPLIT),
+            "Open in split view",
+            None,
+            single,
+        ) {
+            *action = Some(ItemViewerAction::OpenInSplitView(file.path.clone()));
+            ui.close();
+        }
+    }
+    if all_shortcuts
+        && win11_menu_item(
+            ui,
+            &xc,
+            Some(glyph::FOLDER_OPEN),
+            "Open file location",
+            None,
+            true,
+        )
+    {
+        *action = Some(ItemViewerAction::OpenFileLocation(context_paths.clone()));
+        ui.close();
+    }
+
+    // "Open with" straight from the shell menu, keeping its submenu.
+    if let Some(cache) = explorer_state.windows_context_menu_cache.as_ref() {
+        if let Some(open_with) = cache.menu.items().iter().find(|item| {
+            item.label
+                .replace('&', "")
+                .to_lowercase()
+                .starts_with("open with")
+        }) {
+            if open_with.children.is_empty() {
+                if win11_menu_item(
+                    ui,
+                    &xc,
+                    Some(glyph::OPEN_WITH),
+                    "Open with...",
+                    None,
+                    !open_with.disabled,
+                ) {
+                    invoke_shell_menu_item(&cache.menu, hwnd, open_with);
+                    ui.close();
+                }
+            } else {
+                ui.scope(|ui| {
+                    ui.style_mut().spacing.button_padding = egui::vec2(38.0, 7.0);
+                    ui.menu_button("Open with", |ui| {
+                        draw_shell_menu_items(
+                            ui,
+                            &open_with.children,
+                            &cache.menu,
+                            hwnd,
+                            all_shortcuts,
+                        );
+                    });
+                });
+            }
+        }
+    }
+
+    win11_menu_separator(ui, &xc);
+    if win11_menu_item(ui, &xc, Some(glyph::TAG), "Manage tags", None, true) {
+        *action = Some(ItemViewerAction::Context(
+            ItemViewerContextAction::ManageTags(context_paths.clone()),
+        ));
+        ui.close();
+    }
+    if paste_enabled && win11_menu_item(ui, &xc, Some(glyph::PASTE), "Paste", Some("Ctrl+V"), true)
+    {
+        *action = Some(ItemViewerAction::Context(ItemViewerContextAction::Paste));
+        ui.close();
+    }
+    if win11_menu_item(
+        ui,
+        &xc,
+        Some(glyph::COPY_PATH),
+        "Copy as path",
+        Some("Ctrl+Shift+C"),
+        true,
+    ) {
+        *action = Some(ItemViewerAction::Context(
+            ItemViewerContextAction::CopyPath(context_paths.clone()),
+        ));
+        ui.close();
+    }
+    if win11_menu_item(
+        ui,
+        &xc,
+        Some(glyph::PROPERTIES),
+        "Properties",
+        Some("Alt+Enter"),
+        true,
+    ) {
+        *action = Some(ItemViewerAction::Context(
+            ItemViewerContextAction::Properties(context_paths.clone()),
+        ));
+        ui.close();
+    }
+    win11_menu_separator(ui, &xc);
+    let has_native = hwnd.is_some() && explorer_state.windows_context_menu_cache.is_some();
+    if win11_menu_item(
+        ui,
+        &xc,
+        Some(glyph::MORE_OPTIONS),
+        "Show more options",
+        None,
+        has_native,
+    ) {
+        if let (Some(hwnd), Some(cache)) =
+            (hwnd, explorer_state.windows_context_menu_cache.as_ref())
+        {
+            if let Err(err) = cache.menu.show_native(hwnd) {
+                eprintln!("Windows native menu failed: {}", err);
+            }
+        }
+        ui.close();
+    }
+    let _ = i18n;
+}
+
+/// SExplorer: one Windows 11 context menu row (glyph, label, optional shortcut).
+fn win11_menu_item(
+    ui: &mut egui::Ui,
+    c: &crate::gui::explorer_style::ExplorerColors,
+    g: Option<char>,
+    label: &str,
+    shortcut: Option<&str>,
+    enabled: bool,
+) -> bool {
+    use crate::gui::explorer_style as xs;
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(260.0, 32.0),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let inner = rect.shrink2(egui::vec2(4.0, 1.0));
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(inner, 4.0, c.hover_on(c.nav_row));
+    }
+    let color = if enabled { c.text } else { c.text_disabled };
+    if let Some(g) = g {
+        xs::paint_glyph(
+            ui.painter(),
+            egui::Rect::from_center_size(
+                egui::pos2(inner.left() + 18.0, inner.center().y),
+                egui::vec2(16.0, 16.0),
+            ),
+            g,
+            16.0,
+            color,
+        );
+    }
+    ui.painter().text(
+        egui::pos2(inner.left() + 42.0, inner.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        xs::text_font(),
+        color,
+    );
+    if let Some(sc) = shortcut {
+        ui.painter().text(
+            egui::pos2(inner.right() - 10.0, inner.center().y),
+            egui::Align2::RIGHT_CENTER,
+            sc,
+            xs::text_font(),
+            c.text_secondary,
+        );
+    }
+    enabled && resp.clicked()
+}
+
+fn win11_menu_separator(ui: &mut egui::Ui, c: &crate::gui::explorer_style::ExplorerColors) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(260.0, 9.0), egui::Sense::hover());
+    ui.painter().hline(
+        rect.left() + 4.0..=rect.right() - 4.0,
+        rect.center().y,
+        egui::Stroke::new(1.0, c.divider),
+    );
 }
 
 fn draw_shell_menu_items(
@@ -437,9 +578,13 @@ pub fn handle_draw_col_name(
     let icon_size = egui::vec2(layout.icon_size, layout.icon_size);
     let icon_area_width = icon_size.x + ICON_HORIZONTAL_PADDING * 2.0;
 
+    // SExplorer: Explorer puts the icon 8 px into the Name column and the text at 27 px.
+    const NAME_LEFT_INSET: f32 = 6.0;
     let text_offset_x = if show_item_viewer_icons {
-        let icon_area =
-            egui::Rect::from_min_size(rect.min, egui::vec2(icon_area_width, layout.row_height));
+        let icon_area = egui::Rect::from_min_size(
+            rect.min + egui::vec2(NAME_LEFT_INSET, 0.0),
+            egui::vec2(icon_area_width, layout.row_height),
+        );
 
         let icon_color = if is_cut {
             palette.icon_colored_hover.linear_multiply(0.5)
@@ -450,7 +595,11 @@ pub fn handle_draw_col_name(
         // Use a custom application icon for recognized folder names.
         if let Some(glyph) = icon_cache.get_custom_folder_icon(&file.path, file.is_dir) {
             paint_icon(ui, icon_area, glyph.regular(), icon_size.x, icon_color);
-        } else if let Some(icon) = icon_cache.get(&file.path, file.is_dir) {
+        } else if let Some(icon) = if icon_size.x <= 20.0 {
+            icon_cache.get_small(&file.path, file.is_dir)
+        } else {
+            icon_cache.get(&file.path, file.is_dir)
+        } {
             let icon_pos = egui::pos2(
                 icon_area.center().x - icon_size.x * 0.5,
                 icon_area.center().y - icon_size.y * 0.5,
@@ -462,11 +611,22 @@ pub fn handle_draw_col_name(
                 egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1.0, 1.0)),
                 icon_color,
             );
+            if !file.is_dir
+                && crate::core::shell_settings::never_shows_extension(&file.path)
+                && let Some(arrow) = icon_cache.shortcut_overlay()
+            {
+                ui.painter().image(
+                    (&arrow).into(),
+                    egui::Rect::from_min_size(icon_pos, icon_size),
+                    egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1.0, 1.0)),
+                    icon_color,
+                );
+            }
         }
 
-        icon_area_width
+        NAME_LEFT_INSET + icon_area_width + 1.0
     } else {
-        TEXT_LEFT_PADDING
+        TEXT_LEFT_PADDING + NAME_LEFT_INSET
     };
 
     let text_rect =
@@ -484,6 +644,7 @@ pub fn handle_draw_col_name(
                 palette,
                 text_rect,
                 rename_state,
+                false,
             );
         }
     }
@@ -496,10 +657,11 @@ pub fn handle_draw_col_name(
         egui::pos2(rect.min.x + text_offset_x + text_width.max(0.0), rect.max.y),
     );
 
+    let shown_name = crate::core::shell_settings::display_name(&file.name, &file.path, file.is_dir);
     if resizing_column {
-        paint_truncated_text(ui, text_rect, &file.name, font_id, color, false);
+        paint_truncated_text(ui, text_rect, &shown_name, font_id, color, false);
     } else {
-        let (display_name, _) = truncate_item_text(ui, &file.name, text_width, font_id, color);
+        let (display_name, _) = truncate_item_text(ui, &shown_name, text_width, font_id, color);
         ui.painter().text(
             egui::pos2(text_rect.left(), text_rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -516,16 +678,14 @@ pub fn handle_draw_col_type(
     ui: &mut egui::Ui,
     file: &FileItem,
     layout: &ItemViewerLayout,
-    is_selected: bool,
     is_cut: bool,
-    palette: &ThemePalette,
     font_id: &egui::FontId,
     file_type_cache: &mut HashMap<String, String>,
 ) {
-    let color = get_text_color(is_selected, is_cut, palette);
+    let color = get_detail_text_color(ui.visuals().dark_mode, is_cut);
 
     let type_text = if file.is_dir {
-        "Folder"
+        crate::core::utils::files::folder_type_name()
     } else if let Some(ext) = file.path.extension().and_then(|ext| ext.to_str()) {
         get_file_type_name(ext, file_type_cache)
     } else {
@@ -535,20 +695,20 @@ pub fn handle_draw_col_type(
     draw_table_text(ui, layout, type_text, font_id, color);
 }
 
+const SEXPLORER_BLANK_FOLDER_SIZES: bool = true;
+
 pub fn handle_draw_col_size(
     ui: &mut egui::Ui,
     file: &FileItem,
     layout: &ItemViewerLayout,
     folder_sizes: &HashMap<PathBuf, ItemViewerFolderSizeState>,
-    is_selected: bool,
     is_cut: bool,
-    palette: &ThemePalette,
     font_id: &egui::FontId,
     file_size_text_cache: &mut HashMap<PathBuf, (u64, String)>,
     folder_size_text_cache: &mut HashMap<PathBuf, (u64, bool, String)>,
     drive_size_text_cache: &mut HashMap<PathBuf, (u64, u64, String)>,
 ) {
-    let text_color = get_text_color(is_selected, is_cut, palette);
+    let text_color = get_detail_text_color(ui.visuals().dark_mode, is_cut);
 
     if let (Some(total), Some(free)) = (file.total_space, file.free_space) {
         let key = &file.path;
@@ -577,6 +737,12 @@ pub fn handle_draw_col_size(
 
         draw_table_text(ui, layout, display_text, font_id, text_color);
 
+        return;
+    }
+
+    if file.is_dir && SEXPLORER_BLANK_FOLDER_SIZES {
+        // SExplorer: File Explorer leaves the Size cell of folders empty.
+        let _ = (folder_sizes, folder_size_text_cache);
         return;
     }
 
@@ -624,9 +790,9 @@ pub fn handle_draw_col_size(
                     .unwrap_or("")
             }
         };
-        draw_table_text(ui, layout, text, font_id, text_color);
+        draw_table_text_right(ui, layout, text, font_id, text_color);
     } else {
-        draw_table_text(ui, layout, "—", font_id, text_color);
+        draw_table_text(ui, layout, "", font_id, text_color);
     }
 }
 
@@ -634,7 +800,6 @@ pub fn handle_draw_col_modified(
     ui: &mut egui::Ui,
     file: &FileItem,
     layout: &ItemViewerLayout,
-    is_selected: bool,
     is_cut: bool,
     palette: &ThemePalette,
     font_id: &egui::FontId,
@@ -651,11 +816,11 @@ pub fn handle_draw_col_modified(
                 layout,
                 "—",
                 font_id,
-                get_text_color(is_selected, is_cut, palette),
+                get_detail_text_color(ui.visuals().dark_mode, is_cut),
             );
         }
     } else {
-        let color = get_text_color(is_selected, is_cut, palette);
+        let color = get_detail_text_color(ui.visuals().dark_mode, is_cut);
 
         if let Some(m) = &file.modified_time {
             draw_table_text(ui, layout, m, font_id, color);
@@ -669,12 +834,10 @@ pub fn handle_draw_col_created(
     ui: &mut egui::Ui,
     file: &FileItem,
     layout: &ItemViewerLayout,
-    is_selected: bool,
     is_cut: bool,
-    palette: &ThemePalette,
     font_id: &egui::FontId,
 ) {
-    let color = get_text_color(is_selected, is_cut, palette);
+    let color = get_detail_text_color(ui.visuals().dark_mode, is_cut);
 
     draw_table_text(
         ui,
@@ -689,12 +852,10 @@ pub fn handle_draw_col_deleted(
     ui: &mut egui::Ui,
     file: &FileItem,
     layout: &ItemViewerLayout,
-    is_selected: bool,
     is_cut: bool,
-    palette: &ThemePalette,
     font_id: &egui::FontId,
 ) {
-    let color = get_text_color(is_selected, is_cut, palette);
+    let color = get_detail_text_color(ui.visuals().dark_mode, is_cut);
 
     draw_table_text(
         ui,
@@ -709,12 +870,10 @@ pub fn handle_draw_col_original_directory(
     ui: &mut egui::Ui,
     file: &FileItem,
     layout: &ItemViewerLayout,
-    is_selected: bool,
     is_cut: bool,
-    palette: &ThemePalette,
     font_id: &egui::FontId,
 ) {
-    let color = get_text_color(is_selected, is_cut, palette);
+    let color = get_detail_text_color(ui.visuals().dark_mode, is_cut);
 
     draw_table_text(
         ui,
@@ -723,6 +882,16 @@ pub fn handle_draw_col_original_directory(
         font_id,
         color,
     );
+}
+
+/* Explorer draws every column after Name in a softer gray than the name. */
+pub fn get_detail_text_color(dark: bool, is_cut: bool) -> egui::Color32 {
+    let color = crate::gui::explorer_style::colors(dark).text_detail;
+    if is_cut {
+        color.linear_multiply(0.5)
+    } else {
+        color
+    }
 }
 
 pub fn get_text_color(is_selected: bool, is_cut: bool, palette: &ThemePalette) -> egui::Color32 {
@@ -753,6 +922,7 @@ pub fn handle_editing_file_name(
     palette: &ThemePalette,
     text_rect: egui::Rect,
     rename_state: &mut Option<RenameState>,
+    centered: bool,
 ) -> Option<ItemViewerAction> {
     let Some(rename_state) = rename_state else {
         return None;
@@ -762,26 +932,49 @@ pub fn handle_editing_file_name(
         return None;
     }
 
+    /* The box hugs the name as Explorer's does: centered under the icon in icon
+    views, starting at the name in Details. */
+    let text_rect = {
+        let font = FontId::new(palette.text_size, FontFamily::Proportional);
+        let text_w = measure_text_width(ui, &rename_state.new_name, &font, palette.text_normal);
+        let width = (text_w + 12.0).clamp(40.0, text_rect.width());
+        if centered {
+            egui::Rect::from_center_size(text_rect.center(), egui::vec2(width, text_rect.height()))
+        } else {
+            egui::Rect::from_min_size(text_rect.min, egui::vec2(width, text_rect.height()))
+        }
+    };
+
     let mut action: Option<ItemViewerAction> = None;
     let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
 
     child_ui.scope(|ui| {
+        let _ = (is_selected, palette.row_bg);
+        /* Explorer's rename box: an input-colored field with a thin outline, and the
+        usual Windows text selection (white on the accent) inside it. */
+        let dark = ui.visuals().dark_mode;
+        let xc = crate::gui::explorer_style::colors(dark);
         let visuals = ui.visuals_mut();
-
-        let bg = if is_selected {
-            palette.row_selected_bg
+        let bg = if dark {
+            egui::Color32::from_rgb(0x1F, 0x1F, 0x1F)
         } else {
-            palette.row_bg
+            egui::Color32::WHITE
         };
-
-        visuals.widgets.inactive.bg_fill = bg;
-        visuals.widgets.hovered.bg_fill = bg;
-        visuals.widgets.active.bg_fill = bg;
-        visuals.widgets.inactive.bg_stroke.width = 0.0;
-        visuals.widgets.hovered.bg_stroke.width = 0.0;
-        visuals.widgets.active.bg_stroke.width = 0.0;
-
-        visuals.override_text_color = Some(get_row_color(is_selected, palette));
+        let outline = egui::Stroke::new(1.0, xc.text);
+        for w in [
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+        ] {
+            w.bg_fill = bg;
+            w.weak_bg_fill = bg;
+            w.bg_stroke = outline;
+            w.corner_radius = egui::CornerRadius::ZERO;
+        }
+        visuals.extreme_bg_color = bg;
+        visuals.selection.bg_fill = xc.accent;
+        visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+        visuals.override_text_color = Some(xc.text);
 
         let edit_id = ui.id().with("rename_input").with(&file.path);
 
@@ -792,6 +985,11 @@ pub fn handle_editing_file_name(
             egui::TextEdit::singleline(&mut rename_state.new_name)
                 .id(edit_id)
                 .desired_width(f32::INFINITY)
+                .horizontal_align(if centered {
+                    egui::Align::Center
+                } else {
+                    egui::Align::Min
+                })
                 .font(FontId::new(palette.text_size, FontFamily::Proportional)),
         );
 
@@ -799,6 +997,24 @@ pub fn handle_editing_file_name(
         if rename_state.should_focus {
             ui.memory_mut(|mem| mem.request_focus(edit_id));
             edit_response.request_focus();
+            // SExplorer: like Explorer, select the whole folder name, or a file
+            // name without its extension, so typing replaces it.
+            let total = rename_state.new_name.chars().count();
+            let end = if file.is_dir {
+                total
+            } else {
+                rename_state
+                    .new_name
+                    .rfind('.')
+                    .filter(|&i| i > 0)
+                    .map(|i| rename_state.new_name[..i].chars().count())
+                    .unwrap_or(total)
+            };
+            let mut st = egui::widgets::text_edit::TextEditState::load(ui.ctx(), edit_id)
+                .unwrap_or_default();
+            st.cursor
+                .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(end))));
+            st.store(ui.ctx(), edit_id);
             if edit_response.has_focus() {
                 rename_state.should_focus = false;
             }
@@ -920,6 +1136,11 @@ pub fn draw_filter_popup(
     palette: &ThemePalette,
     filter_state: &mut FilterState,
 ) {
+    // SExplorer: the search box in the navigation row replaces Eden's filter popup.
+    if crate::gui::explorer_style::EXPLORER_SEARCH_BOX {
+        let _ = (i18n, palette, filter_state);
+        return;
+    }
     let text_edit_id = ui.id().with("filter_input");
     let popup_pos = egui::pos2(ui.clip_rect().left() + 8.0, ui.clip_rect().bottom() - 44.0);
 
@@ -1007,7 +1228,8 @@ pub fn handle_global_actions(
         return None;
     }
 
-    if rename_state.is_some() || is_text_edit_active {
+    // SExplorer: any focused text box (address bar, search box) owns the keyboard.
+    if rename_state.is_some() || is_text_edit_active || ui.ctx().text_edit_focused() {
         return None;
     }
 
@@ -1164,6 +1386,15 @@ pub fn handle_global_actions(
         if i.modifiers.command && i.key_pressed(egui::Key::A) {
             action = Some(ItemViewerAction::SelectAll);
         }
+        if i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z) {
+            action = Some(ItemViewerAction::Undo);
+        }
+        /* Explorer redoes with Ctrl+Y, and also accepts Ctrl+Shift+Z. */
+        if i.modifiers.command
+            && (i.key_pressed(egui::Key::Y) || (i.modifiers.shift && i.key_pressed(egui::Key::Z)))
+        {
+            action = Some(ItemViewerAction::Redo);
+        }
         if i.modifiers.command
             && i.key_released(egui::Key::V)
             && !is_recycle_bin_view
@@ -1233,6 +1464,47 @@ pub fn handle_global_actions(
     });
 
     if !start_filter.is_empty() {
+        if crate::gui::explorer_style::EXPLORER_SEARCH_BOX {
+            // Explorer type-ahead: typing selects the next item whose name starts
+            // with what was typed in the last second.
+            let now = ui.input(|i| i.time);
+            let id = egui::Id::new("sx_type_ahead");
+            let (mut buffer, last): (String, f64) =
+                ui.ctx().data_mut(|d| d.get_temp(id)).unwrap_or_default();
+            if now - last > 1.0 {
+                buffer.clear();
+            }
+            buffer.push_str(&start_filter.to_lowercase());
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(id, (buffer.clone(), now)));
+
+            let order: Vec<usize> = if filter_state.cached_indices.is_empty() {
+                (0..files.len()).collect()
+            } else {
+                filter_state.cached_indices.clone()
+            };
+            let current = explorer_state.selected_paths.iter().next().cloned();
+            let start = current
+                .as_ref()
+                .and_then(|p| order.iter().position(|&i| &files[i].path == p))
+                .map(|pos| {
+                    if buffer.chars().count() == 1 {
+                        pos + 1
+                    } else {
+                        pos
+                    }
+                })
+                .unwrap_or(0);
+            let n = order.len();
+            for k in 0..n {
+                let idx = order[(start + k) % n];
+                if files[idx].name.to_lowercase().starts_with(&buffer) {
+                    explorer_state.pending_selection_paths = Some(vec![files[idx].path.clone()]);
+                    break;
+                }
+            }
+            return action;
+        }
         filter_state.active = true;
         filter_state.query.push_str(&start_filter);
         filter_state.last_input_time = ui.input(|i| i.time);
@@ -1258,7 +1530,7 @@ pub fn draw_item_viewer_header(
     let font_id = FontId::new(palette.text_size, FontFamily::Proportional);
     let mut action: Option<ItemViewerAction> = None;
 
-    if !is_drive_view {
+    if !is_drive_view && crate::gui::explorer_style::SHOW_CHECKBOX_COLUMN {
         header.col(|ui| {
             let mut all_selected = !filtered_indices.is_empty()
                 && filtered_indices
@@ -1342,21 +1614,58 @@ fn draw_header_cell(
     header.col(|ui| {
         let cell_id = ui.id().with(("itemviewer_header_cell", column));
         let cell_resp = ui.interact(ui.max_rect(), cell_id, egui::Sense::click());
-        let arrow = column_action
-            .and_then(|column| sort_keys.iter().find(|key| key.column == column))
-            .map(|key| if key.ascending { "↑" } else { "↓" })
-            .unwrap_or("");
-        let sort_label = label;
-
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(format!("{sort_label} {arrow}").trim_end())
-                    .font(font_id.clone())
-                    .size(palette.text_size)
-                    .color(palette.text_header_section),
-            )
-            .selectable(false),
+        // SExplorer: File Explorer header cell. Label on the left, a hairline on
+        // the right, and the sort chevron centered along the top edge.
+        let xc = crate::gui::explorer_style::colors(ui.visuals().dark_mode);
+        let cell = ui.max_rect();
+        let sort_key =
+            column_action.and_then(|column| sort_keys.iter().find(|key| key.column == column));
+        if cell_resp.hovered() {
+            ui.painter().rect_filled(cell, 0.0, xc.hover);
+        }
+        // Explorer keeps every header label left-aligned, Size included.
+        let right_aligned = false;
+        let _ = font_id;
+        if right_aligned {
+            ui.painter().text(
+                egui::pos2(cell.right() - 8.0, cell.center().y + 1.0),
+                egui::Align2::RIGHT_CENTER,
+                &label,
+                crate::gui::explorer_style::text_font(),
+                xc.text_detail,
+            );
+        } else {
+            ui.painter().text(
+                egui::pos2(cell.left() + 6.0, cell.top() + 12.0),
+                egui::Align2::LEFT_CENTER,
+                &label,
+                crate::gui::explorer_style::text_font(),
+                xc.text_detail,
+            );
+        }
+        ui.painter().vline(
+            cell.right().round() - 0.5,
+            cell.top()..=(cell.top() + 25.0),
+            egui::Stroke::new(1.0, xc.header_divider),
         );
+        if let Some(key) = sort_key {
+            let g = if key.ascending {
+                crate::gui::explorer_style::glyph::SORT_UP
+            } else {
+                crate::gui::explorer_style::glyph::SORT_DOWN
+            };
+            crate::gui::explorer_style::paint_glyph(
+                ui.painter(),
+                egui::Rect::from_center_size(
+                    egui::pos2(cell.center().x, cell.top() + 3.0),
+                    egui::vec2(10.0, 6.0),
+                ),
+                g,
+                7.0,
+                xc.text_secondary,
+            );
+        }
+        let _ = palette;
 
         if cell_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
@@ -1371,220 +1680,142 @@ fn draw_header_cell(
                 remove: modifiers.ctrl,
             });
         }
-        let order = column_state.order(is_drive_view, is_recycle_bin_view);
-        let order_index = order.iter().position(|c| *c == column);
-
         Popup::context_menu(&cell_resp)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                apply_eden_text_overrides(ui, palette);
                 draw_header_context_menu(
                     ui,
                     i18n,
-                    column,
+                    Some(column),
                     column_state,
                     action,
                     is_drive_view,
                     is_recycle_bin_view,
-                    order_index,
-                    order.len(),
                 );
             });
     });
 }
 
-fn draw_header_context_menu(
+/* Explorer's column header menu: fit commands, then every column it can show with a
+check on the visible ones, then the ways to move the clicked column. */
+pub(crate) fn draw_header_context_menu(
     ui: &mut egui::Ui,
     i18n: &I18n,
-    clicked_column: ItemViewerHeaderColumn,
+    clicked_column: Option<ItemViewerHeaderColumn>,
     column_state: &ItemViewerColumnState,
     action: &mut Option<ItemViewerAction>,
     is_drive_view: bool,
     is_recycle_bin_view: bool,
-    order_index: Option<usize>,
-    order_len: usize,
 ) {
-    if ui
-        .button(i18n.tr("itemviewer_size_column_to_fit"))
-        .clicked()
+    use crate::gui::explorer_style::{self as xs, glyph};
+    let xc = xs::colors(ui.visuals().dark_mode);
+    ui.set_min_width(260.0);
+    ui.set_max_width(260.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+
+    if let Some(column) = clicked_column
+        && win11_menu_item(
+            ui,
+            &xc,
+            None,
+            &i18n.tr("itemviewer_size_column_to_fit"),
+            None,
+            true,
+        )
     {
-        *action = Some(ItemViewerAction::FitColumn(clicked_column));
+        *action = Some(ItemViewerAction::FitColumn(column));
         ui.close();
     }
-
-    if ui
-        .button(i18n.tr("itemviewer_size_all_columns_to_fit"))
-        .clicked()
-    {
+    if win11_menu_item(
+        ui,
+        &xc,
+        None,
+        &i18n.tr("itemviewer_size_all_columns_to_fit"),
+        None,
+        true,
+    ) {
         *action = Some(ItemViewerAction::FitAllColumns);
         ui.close();
     }
+    win11_menu_separator(ui, &xc);
 
-    ui.separator();
-
-    if clicked_column != ItemViewerHeaderColumn::Name {
-        let can_move_left = order_index.is_some_and(|idx| idx > 0);
-        let can_move_right = order_index.is_some_and(|idx| idx + 1 < order_len);
-
-        if ui
-            .add_enabled(
-                can_move_left,
-                egui::Button::new(i18n.tr("itemviewer_column_move_left")),
-            )
-            .clicked()
-        {
-            *action = Some(ItemViewerAction::MoveColumnLeft(clicked_column));
-            ui.close();
-        }
-
-        if ui
-            .add_enabled(
-                can_move_right,
-                egui::Button::new(i18n.tr("itemviewer_column_move_right")),
-            )
-            .clicked()
-        {
-            *action = Some(ItemViewerAction::MoveColumnRight(clicked_column));
-            ui.close();
-        }
-
-        if ui
-            .add_enabled(
-                can_move_left,
-                egui::Button::new(i18n.tr("itemviewer_column_move_to_start")),
-            )
-            .clicked()
-        {
-            *action = Some(ItemViewerAction::MoveColumnToStart(clicked_column));
-            ui.close();
-        }
-
-        if ui
-            .add_enabled(
-                can_move_right,
-                egui::Button::new(i18n.tr("itemviewer_column_move_to_end")),
-            )
-            .clicked()
-        {
-            *action = Some(ItemViewerAction::MoveColumnToEnd(clicked_column));
-            ui.close();
-        }
-
-        ui.separator();
-    }
-
-    // Name is always visible.
-    let mut name_checked = true;
-    ui.add_enabled(
-        false,
-        egui::Checkbox::new(&mut name_checked, i18n.tr("explorer_cols_name")),
-    );
-
-    if is_recycle_bin_view {
-        ui.add_enabled(
-            false,
-            egui::Checkbox::new(&mut true, i18n.tr("explorer_cols_original_directory")),
-        );
-    }
-
-    let type_visible = column_state.is_column_visible(
-        is_drive_view,
-        is_recycle_bin_view,
-        ItemViewerHeaderColumn::Type,
-    );
-
-    if draw_visibility_checkbox(ui, i18n.tr("explorer_cols_type"), type_visible) {
-        *action = Some(ItemViewerAction::ToggleColumnVisibility(
-            ItemViewerHeaderColumn::Type,
-        ));
-        ui.close();
-    }
-
-    let size_visible = column_state.is_column_visible(
-        is_drive_view,
-        is_recycle_bin_view,
-        ItemViewerHeaderColumn::Size,
-    );
-
-    if draw_visibility_checkbox(ui, i18n.tr("explorer_cols_size"), size_visible) {
-        *action = Some(ItemViewerAction::ToggleColumnVisibility(
-            ItemViewerHeaderColumn::Size,
-        ));
-        ui.close();
-    }
-
-    if is_drive_view {
-        // Usage is always visible in drive view.
-        let mut usage_checked = true;
-        ui.add_enabled(
-            false,
-            egui::Checkbox::new(&mut usage_checked, i18n.tr("explorer_cols_usage")),
-        );
+    use ItemViewerHeaderColumn as Col;
+    let columns: &[(Col, &str, bool)] = if is_drive_view {
+        &[
+            (Col::Name, "explorer_cols_name", false),
+            (Col::Type, "explorer_cols_type", true),
+            (Col::Size, "explorer_cols_size", true),
+            (Col::Usage, "explorer_cols_usage", false),
+        ]
     } else if is_recycle_bin_view {
-        // Deleted is always visible in recycle-bin view.
-        let mut deleted_checked = true;
-        ui.add_enabled(
-            false,
-            egui::Checkbox::new(&mut deleted_checked, i18n.tr("explorer_cols_deleted")),
-        );
-
-        let created_visible = column_state.is_column_visible(
-            is_drive_view,
-            is_recycle_bin_view,
-            ItemViewerHeaderColumn::Created,
-        );
-
-        if draw_visibility_checkbox(ui, i18n.tr("explorer_cols_created"), created_visible) {
-            *action = Some(ItemViewerAction::ToggleColumnVisibility(
-                ItemViewerHeaderColumn::Created,
-            ));
-            ui.close();
-        }
+        &[
+            (Col::Name, "explorer_cols_name", false),
+            (
+                Col::OriginalDirectory,
+                "explorer_cols_original_directory",
+                false,
+            ),
+            (Col::Deleted, "explorer_cols_deleted", false),
+            (Col::Size, "explorer_cols_size", true),
+            (Col::Type, "explorer_cols_type", true),
+            (Col::Created, "explorer_cols_created", true),
+        ]
     } else {
-        let modified_visible = column_state.is_column_visible(
-            is_drive_view,
-            is_recycle_bin_view,
-            ItemViewerHeaderColumn::Modified,
-        );
-
-        if draw_visibility_checkbox(ui, i18n.tr("explorer_cols_modified"), modified_visible) {
-            *action = Some(ItemViewerAction::ToggleColumnVisibility(
-                ItemViewerHeaderColumn::Modified,
-            ));
-            ui.close();
-        }
-
-        let created_visible = column_state.is_column_visible(
-            is_drive_view,
-            is_recycle_bin_view,
-            ItemViewerHeaderColumn::Created,
-        );
-
-        if draw_visibility_checkbox(ui, i18n.tr("explorer_cols_created"), created_visible) {
-            *action = Some(ItemViewerAction::ToggleColumnVisibility(
-                ItemViewerHeaderColumn::Created,
-            ));
-            ui.close();
-        }
-
-        let tags_visible = column_state.is_column_visible(
-            is_drive_view,
-            is_recycle_bin_view,
-            ItemViewerHeaderColumn::Tags,
-        );
-
-        if draw_visibility_checkbox(ui, i18n.tr("explorer_cols_tags"), tags_visible) {
-            *action = Some(ItemViewerAction::ToggleColumnVisibility(
-                ItemViewerHeaderColumn::Tags,
-            ));
+        &[
+            (Col::Name, "explorer_cols_name", false),
+            (Col::Modified, "explorer_cols_modified", true),
+            (Col::Type, "explorer_cols_type", true),
+            (Col::Size, "explorer_cols_size", true),
+            (Col::Created, "explorer_cols_created", true),
+            (Col::Tags, "explorer_cols_tags", true),
+        ]
+    };
+    for &(column, key, toggleable) in columns {
+        let visible = !toggleable
+            || column_state.is_column_visible(is_drive_view, is_recycle_bin_view, column);
+        let mark = visible.then_some(glyph::CHECK);
+        if win11_menu_item(ui, &xc, mark, &i18n.tr(key), None, toggleable) {
+            *action = Some(ItemViewerAction::ToggleColumnVisibility(column));
             ui.close();
         }
     }
-}
 
-fn draw_visibility_checkbox(ui: &mut egui::Ui, label: String, checked: bool) -> bool {
-    let mut value = checked;
-    ui.checkbox(&mut value, label).clicked() && value != checked
+    let Some(column) = clicked_column.filter(|c| *c != Col::Name) else {
+        return;
+    };
+    let order = column_state.order(is_drive_view, is_recycle_bin_view);
+    let index = order.iter().position(|c| *c == column);
+    let can_left = index.is_some_and(|i| i > 0);
+    let can_right = index.is_some_and(|i| i + 1 < order.len());
+    win11_menu_separator(ui, &xc);
+    let moves = [
+        (
+            "itemviewer_column_move_left",
+            can_left,
+            ItemViewerAction::MoveColumnLeft(column),
+        ),
+        (
+            "itemviewer_column_move_right",
+            can_right,
+            ItemViewerAction::MoveColumnRight(column),
+        ),
+        (
+            "itemviewer_column_move_to_start",
+            can_left,
+            ItemViewerAction::MoveColumnToStart(column),
+        ),
+        (
+            "itemviewer_column_move_to_end",
+            can_right,
+            ItemViewerAction::MoveColumnToEnd(column),
+        ),
+    ];
+    for (key, enabled, move_action) in moves {
+        if win11_menu_item(ui, &xc, None, &i18n.tr(key), None, enabled) {
+            *action = Some(move_action);
+            ui.close();
+        }
+    }
 }
 
 // Row index of `path` within the displayed (filtered) list. Falls back to the
@@ -1971,17 +2202,50 @@ pub fn draw_table_text(
     if item_viewer_column_resize_active(ui) {
         paint_truncated_text(ui, rect, text, font_id, color, false);
     } else {
-        let (display_text, _) = truncate_item_text(ui, text, rect.width(), font_id, color);
-        ui.painter().text(
-            egui::pos2(rect.left(), rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            display_text,
-            font_id.clone(),
-            color,
-        );
+        // SExplorer: 7 px cell padding like Explorer; Size is right-aligned.
+        let right = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(egui::Id::new(TABLE_TEXT_RIGHT_KEY)))
+            .unwrap_or(false);
+        let (display_text, _) =
+            truncate_item_text(ui, text, (rect.width() - 14.0).max(0.0), font_id, color);
+        if right {
+            ui.painter().text(
+                egui::pos2(rect.right() - 8.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                display_text,
+                font_id.clone(),
+                color,
+            );
+        } else {
+            ui.painter().text(
+                egui::pos2(rect.left() + 7.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                display_text,
+                font_id.clone(),
+                color,
+            );
+        }
     }
 
     response.on_hover_cursor(egui::CursorIcon::Default)
+}
+
+const TABLE_TEXT_RIGHT_KEY: &str = "sexplorer_table_text_right";
+
+fn draw_table_text_right(
+    ui: &mut egui::Ui,
+    layout: &ItemViewerLayout,
+    text: &str,
+    font_id: &egui::FontId,
+    color: egui::Color32,
+) -> egui::Response {
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(TABLE_TEXT_RIGHT_KEY), true));
+    let r = draw_table_text(ui, layout, text, font_id, color);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(TABLE_TEXT_RIGHT_KEY), false));
+    r
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2059,17 +2323,14 @@ pub fn compute_item_viewer_column_layout(
 
     // Default widths are only used when a column has never been explicitly
     // sized or fitted.
-    let default_name_width = (current_width * 0.35).max(180.0);
-    let default_type_width = (current_width * 0.10).max(60.0);
+    let _ = current_width;
+    let default_name_width = 260.0;
+    let default_type_width = 120.0;
 
-    let default_size_width = if is_drive_view {
-        (current_width * 0.14).max(120.0)
-    } else {
-        (current_width * 0.10).max(75.0)
-    };
+    let default_size_width = if is_drive_view { 150.0 } else { 80.0 };
 
-    let default_modified_width = (current_width * 0.20).max(100.0);
-    let default_created_width = (current_width * 0.20).max(100.0);
+    let default_modified_width = 144.0;
+    let default_created_width = 144.0;
     let default_deleted_width = (current_width * 0.20).max(100.0);
     let default_usage_width = (current_width * 0.20).max(150.0);
     let default_original_directory_width = (current_width * 0.20).max(200.0);
@@ -2378,6 +2639,12 @@ fn resolve_size_text(
         return formatted;
     }
 
+    if file.is_dir && SEXPLORER_BLANK_FOLDER_SIZES {
+        // SExplorer: File Explorer leaves the Size cell of folders empty.
+        let _ = (folder_sizes, folder_size_text_cache);
+        return String::new();
+    }
+
     if file.is_dir {
         if let Some(state) = folder_sizes.get(&file.path) {
             if let Some((bytes, done, value)) = folder_size_text_cache.get(&file.path) {
@@ -2428,47 +2695,29 @@ pub fn table_background_response(ui: &mut egui::Ui) -> egui::Response {
 }
 
 // Background menu for a directory listing (list view, gallery and empty area share it).
+#[allow(clippy::too_many_arguments)]
 pub fn draw_background_context_menu(
     ui: &mut egui::Ui,
-    i18n: &I18n,
-    palette: &ThemePalette,
+    _i18n: &I18n,
+    _palette: &ThemePalette,
     paste_enabled: bool,
     current_dir: &Path,
+    icon_size: Option<crate::gui::windows::containers::structs::GalleryThumbnailSize>,
+    sort: Option<(crate::gui::utils::SortColumn, bool)>,
+    icon_cache: Option<&IconCache>,
+    hwnd: Option<HWND>,
     action: &mut Option<ItemViewerAction>,
 ) {
-    apply_eden_text_overrides(ui, palette);
-    if ui.button(i18n.tr("tooltip_newfolder")).clicked() {
-        *action = Some(ItemViewerAction::CreateFolder);
-        ui.close();
-    }
-    if ui.button(i18n.tr("tooltip_newfile")).clicked() {
-        *action = Some(ItemViewerAction::CreateFile);
-        ui.close();
-    }
-    if ui.button(i18n.tr("tooltip_refresh")).clicked() {
-        *action = Some(ItemViewerAction::RefreshCurrentDirectory);
-        ui.close();
-    }
-    if ui.button(i18n.tr("tooltip_open_terminal")).clicked() {
-        *action = Some(ItemViewerAction::OpenTerminal);
-        ui.close();
-    }
-
-    ui.separator();
-
-    if ui
-        .add_enabled(paste_enabled, egui::Button::new(i18n.tr("inputs_paste")))
-        .clicked()
-    {
-        *action = Some(ItemViewerAction::Context(ItemViewerContextAction::Paste));
-        ui.close();
-    }
-    if ui.button(i18n.tr("properties")).clicked() {
-        *action = Some(ItemViewerAction::Context(
-            ItemViewerContextAction::Properties(vec![current_dir.to_path_buf()]),
-        ));
-        ui.close();
-    }
+    crate::gui::windows::containers::explorer_chrome::draw_background_menu(
+        ui,
+        paste_enabled,
+        current_dir,
+        icon_size,
+        sort,
+        icon_cache,
+        hwnd,
+        action,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2531,6 +2780,10 @@ pub fn draw_empty_item_viewer_area(
                     palette,
                     paste_enabled,
                     current_dir,
+                    None,
+                    None,
+                    None,
+                    None,
                     &mut action,
                 );
             });

@@ -29,6 +29,8 @@ static RECYCLE_DATE_DELETED: OnceLock<PROPERTYKEY> = OnceLock::new();
 static RECYCLE_NAME: OnceLock<PROPERTYKEY> = OnceLock::new();
 static RECYCLE_ORIGINAL_DIRECTORY: OnceLock<PROPERTYKEY> = OnceLock::new();
 pub const MY_PC_PATH: &str = "::MY_PC::";
+/* Explorer's Home page: Quick access and recent files, not a folder. */
+pub const MY_HOME_PATH: &str = "::MY_HOME::";
 pub const MY_RECYCLE_BIN_PATH: &str = "::RECYCLE_BIN::";
 
 // Watch a directory for changes to its immediate children. The watcher is
@@ -286,7 +288,7 @@ pub fn scan_dir_async(
     time_format_24h: bool,
 ) {
     thread::spawn(move || {
-        if path.to_string_lossy() == MY_PC_PATH {
+        if path.to_string_lossy() == MY_PC_PATH || path.to_string_lossy() == MY_HOME_PATH {
             return;
         }
 
@@ -340,6 +342,17 @@ pub fn scan_dir_async(
                     let name = name_os.to_string_lossy().to_string();
 
                     if name == "." || name == ".." {
+                        if entry.NextEntryOffset == 0 {
+                            break;
+                        }
+                        offset += entry.NextEntryOffset as usize;
+                        continue;
+                    }
+
+                    /* desktop.ini, thumbs.db and the like: hidden and system. */
+                    if crate::core::shell_settings::is_protected_system_file(entry.FileAttributes)
+                        && !crate::core::shell_settings::shows_protected_files()
+                    {
                         if entry.NextEntryOffset == 0 {
                             break;
                         }

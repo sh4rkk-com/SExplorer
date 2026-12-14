@@ -1,5 +1,6 @@
 // gui/mod.rs
 pub mod dragdrop;
+pub mod explorer_style;
 pub mod icon_system;
 pub mod theme;
 pub mod utils;
