@@ -27,8 +27,8 @@ use crate::gui::windows::containers::tags::{
     draw_delete_confirmation_popup, draw_tag_picker_popup, draw_tags,
 };
 use crate::gui::windows::mainwindow_imp::{
-    apply_directory_settings_to_view, directory_settings_snapshot_for_view, font_needs_reload,
-    handle_draw_customizetheme_window, handle_pending_actions, persist_directory_settings_snapshot,
+    apply_directory_settings_to_view, font_needs_reload, handle_draw_customizetheme_window,
+    handle_pending_actions,
 };
 use crate::gui::windows::structs::{
     AboutWindow, AppSettings, Navigation, SettingsWindow, SidebarState, ThemeCustomizer,
@@ -97,6 +97,9 @@ pub struct MainWindow {
     pub(crate) folder_size_text_cache: HashMap<PathBuf, (u64, bool, String)>,
     pub(crate) drive_size_text_cache: HashMap<PathBuf, (u64, u64, String)>,
     pub(crate) column_settings_save_due: Option<Instant>,
+    /* The folder views as last read from or written to disk; what differs from
+    this in memory is what this window changed. */
+    pub(crate) saved_directory_settings: Vec<crate::core::indexer::DirectorySettingsSnapshot>,
 
     // Sidebar Variables
     pub(crate) sidebar_state: SidebarState,
@@ -302,6 +305,7 @@ impl Default for MainWindow {
             folder_size_text_cache: HashMap::new(),
             drive_size_text_cache: HashMap::new(),
             column_settings_save_due: None,
+            saved_directory_settings: loaded_settings.directory_settings.clone(),
 
             i18n: I18n::new(default_locale),
         };
@@ -695,7 +699,10 @@ impl eframe::App for MainWindow {
         let mut preview_open: bool = ui
             .ctx()
             .data_mut(|d| d.get_temp(preview_id))
-            .unwrap_or(false);
+            .unwrap_or_else(|| {
+                crate::core::indexer::load_view_options()
+                    .is_some_and(|options| options.preview_pane)
+            });
         let mut cmd_out: Option<CommandBarOut> = None;
         let mut status_mode: Option<
             crate::gui::windows::containers::structs::ItemViewerDisplayMode,
@@ -1006,6 +1013,15 @@ impl eframe::App for MainWindow {
             }
             if out.toggle_compact {
                 xs::set_compact_view(!xs::compact_view());
+            }
+            if out.toggle_preview || out.toggle_compact {
+                let options = crate::core::indexer::ViewOptions {
+                    compact: xs::compact_view(),
+                    preview_pane: preview_open,
+                };
+                if let Err(err) = crate::core::indexer::save_view_options(options) {
+                    eprintln!("Could not save view options: {err}");
+                }
             }
             if out.toggle_hidden {
                 let s = &mut self.settings_window.current_settings;
@@ -1546,9 +1562,7 @@ impl MainWindow {
         /* Every change to how this folder is shown (sort, view, icon size, group by,
         columns) lands here on the next frame; it is written to disk after a short
         quiet period so a column drag does not save every frame. */
-        let snapshot = directory_settings_snapshot_for_view(self.tabs[self.active_tab].view(side));
-        if persist_directory_settings_snapshot(&mut self.settings_window.current_settings, snapshot)
-        {
+        if self.remember_view_settings(side) {
             self.save_or_defer_column_settings_to_disk(false);
         }
         result

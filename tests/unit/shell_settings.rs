@@ -118,3 +118,19 @@ fn the_window_is_light_or_dark_as_windows_app_mode_says() {
     assert!(app_mode_is_light(Some(1)));
     assert!(app_mode_is_light(None));
 }
+
+#[test]
+fn images_use_the_windows_picture_icon_whatever_app_opens_them() {
+    use super::windows_picture_icon;
+    let png = "C:\\WINDOWS\\System32\\imageres.dll,-83";
+    assert_eq!(
+        windows_picture_icon(Some(png)),
+        ("C:\\WINDOWS\\System32\\imageres.dll".to_string(), -83)
+    );
+    let general = ("imageres.dll".to_string(), -72);
+    assert_eq!(windows_picture_icon(None), general);
+    assert_eq!(
+        windows_picture_icon(Some("C:\\Apps\\viewer.exe,3")),
+        general
+    );
+}

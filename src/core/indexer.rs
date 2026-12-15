@@ -434,6 +434,34 @@ pub fn save_folder_groups(
     std::fs::write(path, data)
 }
 
+/* Compact view and the Preview pane apply to every folder; Explorer keeps them
+from one start to the next. */
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViewOptions {
+    pub compact: bool,
+    pub preview_pane: bool,
+}
+
+fn view_options_cache_path() -> Option<PathBuf> {
+    let base = dirs::data_local_dir()?;
+    Some(base.join("SExplorer").join("view_options.bin"))
+}
+
+pub fn load_view_options() -> Option<ViewOptions> {
+    let data = std::fs::read(view_options_cache_path()?).ok()?;
+    postcard::from_bytes(&data).ok()
+}
+
+pub fn save_view_options(options: ViewOptions) -> std::io::Result<()> {
+    let path = view_options_cache_path()
+        .ok_or_else(|| std::io::Error::other("no local app data folder"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let data = postcard::to_allocvec(&options).map_err(std::io::Error::other)?;
+    std::fs::write(path, data)
+}
+
 fn tags_cache_path() -> Option<PathBuf> {
     let base = dirs::data_local_dir()?;
     Some(base.join("SExplorer").join("tags.bin"))
@@ -499,6 +527,19 @@ pub fn load_windows_size_mode_on_start() -> WindowSizeMode {
     snapshot.window_size_mode.migrated()
 }
 
+fn load_settings_snapshot() -> Option<AppSettingsSnapshot> {
+    let path = settings_cache_path()?;
+    load_or_migrate_bincode_to_postcard::<AppSettingsSnapshot>(&path).or_else(|| {
+        load_or_migrate_bincode_to_postcard::<LegacyAppSettingsSnapshot>(&path).map(Into::into)
+    })
+}
+
+/* The folder views on disk, or None when the file is missing or unreadable (for
+instance while another window is writing it). */
+pub fn load_directory_settings() -> Option<Vec<DirectorySettingsSnapshot>> {
+    load_settings_snapshot().map(|snapshot| snapshot.directory_settings)
+}
+
 pub fn load_app_settings() -> (
     bool,
     bool,
@@ -527,16 +568,7 @@ pub fn load_app_settings() -> (
     Vec<String>,
 ) {
     let default_path = PathBuf::from(MY_PC_PATH);
-
-    let path = match settings_cache_path() {
-        Some(path) => path,
-        None => return default_app_settings(default_path),
-    };
-
-    let snapshot =
-        load_or_migrate_bincode_to_postcard::<AppSettingsSnapshot>(&path).or_else(|| {
-            load_or_migrate_bincode_to_postcard::<LegacyAppSettingsSnapshot>(&path).map(Into::into)
-        });
+    let snapshot = load_settings_snapshot();
 
     let snapshot = match snapshot {
         Some(s) => s,

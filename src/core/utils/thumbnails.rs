@@ -2,11 +2,10 @@ use crate::core::fs::FileItem;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
 use lru::LruCache;
-use rayon::{ThreadPool, ThreadPoolBuilder};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, GetDIBits, HBITMAP,
@@ -61,10 +60,57 @@ struct ThumbnailResult {
     image: Option<ThumbnailImage>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ThumbnailPriority {
-    Visible,
-    Nearby,
+/* Pictures still to load. Every drawn frame replaces what has not been started
+with what that frame shows, so scrolling past a thousand pictures, or a listing
+that is still being sorted, never delays the ones on screen. */
+#[derive(Default)]
+struct JobQueue {
+    state: Mutex<JobQueueState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct JobQueueState {
+    jobs: VecDeque<ThumbnailJob>,
+    closed: bool,
+}
+
+impl JobQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, JobQueueState> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn push(&self, job: ThumbnailJob) {
+        self.lock().jobs.push_back(job);
+        self.ready.notify_one();
+    }
+
+    fn take_unstarted(&self) -> VecDeque<ThumbnailJob> {
+        std::mem::take(&mut self.lock().jobs)
+    }
+
+    fn close(&self) {
+        let mut state = self.lock();
+        state.jobs.clear();
+        state.closed = true;
+        self.ready.notify_all();
+    }
+
+    fn next(&self) -> Option<ThumbnailJob> {
+        let mut state = self.lock();
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(job) = state.jobs.pop_front() {
+                return Some(job);
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|err| err.into_inner());
+        }
+    }
 }
 
 pub struct ThumbnailService {
@@ -73,7 +119,10 @@ pub struct ThumbnailService {
     failed: HashSet<ThumbnailCacheKey>,
     tx: Sender<ThumbnailResult>,
     rx: Receiver<ThumbnailResult>,
-    pool: Arc<ThreadPool>,
+    queue: Arc<JobQueue>,
+    /* Started by the first request: most tabs never show a picture. */
+    workers_started: bool,
+    frame: Option<u64>,
     /* Finished jobs wake the window themselves: the UI repaints only on events, so
     a thumbnail that lands while the mouse is still would otherwise wait for the
     next input before it shows. */
@@ -89,20 +138,15 @@ impl Default for ThumbnailService {
 impl ThumbnailService {
     pub fn new(capacity: usize) -> Self {
         let (tx, rx) = unbounded();
-        let threads = num_cpus::get().clamp(2, 4);
-        let pool = ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|idx| format!("thumbnail-worker-{idx}"))
-            .build()
-            .unwrap_or_else(|_| ThreadPoolBuilder::new().num_threads(2).build().unwrap());
-
         Self {
             cache: LruCache::new(NonZeroUsize::new(capacity.max(1)).unwrap()),
             pending: HashSet::new(),
             failed: HashSet::new(),
             tx,
             rx,
-            pool: Arc::new(pool),
+            queue: Arc::new(JobQueue::default()),
+            workers_started: false,
+            frame: None,
             repaint: None,
         }
     }
@@ -110,6 +154,11 @@ impl ThumbnailService {
     pub fn pump_completed(&mut self, ctx: &egui::Context) {
         if self.repaint.is_none() {
             self.repaint = Some(ctx.clone());
+        }
+        let frame = ctx.cumulative_pass_nr();
+        if self.frame != Some(frame) {
+            self.frame = Some(frame);
+            self.drop_unstarted();
         }
         while let Ok(result) = self.rx.try_recv() {
             self.pending.remove(&result.key);
@@ -130,31 +179,42 @@ impl ThumbnailService {
         }
     }
 
-    pub fn request(&mut self, file: &FileItem, priority: ThumbnailPriority) {
+    /* Forgets every request no worker has picked up yet. */
+    pub(crate) fn drop_unstarted(&mut self) {
+        for job in self.queue.take_unstarted() {
+            self.pending.remove(&job.key);
+        }
+    }
+
+    pub fn request(&mut self, file: &FileItem) {
         let key = ThumbnailCacheKey::from_file(file);
 
         if self.cache.contains(&key) || self.pending.contains(&key) || self.failed.contains(&key) {
             return;
         }
 
+        self.start_workers();
         self.pending.insert(key.clone());
-
-        let job = ThumbnailJob {
+        self.queue.push(ThumbnailJob {
             key,
             path: file.path.clone(),
-        };
-        let tx = self.tx.clone();
-        let repaint = self.repaint.clone();
-        let run = move || {
-            run_thumbnail_job(job, tx);
-            if let Some(ctx) = repaint {
-                ctx.request_repaint();
-            }
-        };
+        });
+    }
 
-        match priority {
-            ThumbnailPriority::Visible => self.pool.spawn_fifo(run),
-            ThumbnailPriority::Nearby => self.pool.spawn(run),
+    fn start_workers(&mut self) {
+        if std::mem::replace(&mut self.workers_started, true) {
+            return;
+        }
+        for index in 0..(num_cpus::get() / 2).clamp(2, 8) {
+            let queue = Arc::clone(&self.queue);
+            let tx = self.tx.clone();
+            let repaint = self.repaint.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("thumbnail-worker-{index}"))
+                .spawn(move || run_thumbnail_worker(&queue, &tx, repaint.as_ref()));
+            if let Err(err) = spawned {
+                eprintln!("Could not start a thumbnail worker: {err}");
+            }
         }
     }
 
@@ -191,6 +251,12 @@ impl ThumbnailService {
     }
 }
 
+impl Drop for ThumbnailService {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
+}
+
 struct ThumbnailJob {
     key: ThumbnailCacheKey,
     path: PathBuf,
@@ -215,19 +281,29 @@ impl Drop for ComGuard {
     }
 }
 
-fn run_thumbnail_job(job: ThumbnailJob, tx: Sender<ThumbnailResult>) {
-    let image = shell_item_image(&job.path)
-        .or_else(|_| extract_thumbnail(&job.path))
-        .or_else(|_| decode_image_fallback(&job.path));
-    let _ = tx.send(ThumbnailResult {
-        key: job.key,
-        image: image.ok(),
-    });
+/* COM stays up for the worker's whole life. Closing it after every picture let
+Windows unload its image decoders each time, only to load them again. */
+fn run_thumbnail_worker(
+    queue: &JobQueue,
+    tx: &Sender<ThumbnailResult>,
+    repaint: Option<&egui::Context>,
+) {
+    let _com = ComGuard::init();
+    while let Some(job) = queue.next() {
+        let image = shell_item_image(&job.path)
+            .or_else(|_| extract_thumbnail(&job.path))
+            .or_else(|_| decode_image_fallback(&job.path));
+        let _ = tx.send(ThumbnailResult {
+            key: job.key,
+            image: image.ok(),
+        });
+        if let Some(ctx) = repaint {
+            ctx.request_repaint();
+        }
+    }
 }
 
 fn extract_thumbnail(path: &Path) -> Result<ThumbnailImage> {
-    let _com = ComGuard::init()?;
-
     let shell_item: IShellItem = unsafe {
         SHCreateItemFromParsingName(&HSTRING::from(path.to_string_lossy().as_ref()), None)?
     };
@@ -260,7 +336,6 @@ fn shell_item_image(path: &Path) -> Result<ThumbnailImage> {
         SIIGBF_THUMBNAILONLY,
     };
 
-    let _com = ComGuard::init()?;
     let factory: IShellItemImageFactory = unsafe {
         SHCreateItemFromParsingName(&HSTRING::from(path.to_string_lossy().as_ref()), None)?
     };

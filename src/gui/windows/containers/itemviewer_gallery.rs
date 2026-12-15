@@ -8,7 +8,7 @@ use crate::core::fs::FileItem;
 use crate::core::i18n::I18n;
 use crate::core::icons::IconCache;
 use crate::core::utils::files::{folder_type_name, format_size, get_file_type_name};
-use crate::core::utils::thumbnails::{ThumbnailPriority, ThumbnailService};
+use crate::core::utils::thumbnails::ThumbnailService;
 use crate::gui::explorer_style::{self as xs, ExplorerColors};
 use crate::gui::theme::ThemePalette;
 use crate::gui::windows::containers::enums::ItemViewerAction;
@@ -600,7 +600,7 @@ pub fn draw_gallery_view(
                             continue;
                         }
                         let file = &files[filtered_indices[pos]];
-                        thumbnail_service.request(file, ThumbnailPriority::Visible);
+                        thumbnail_service.request(file);
                         let (response, tile_action) = draw_tile(
                             ui,
                             i18n,
@@ -797,6 +797,20 @@ fn paint_picture(
         Color32::WHITE
     };
     let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    /* Until its picture is there, or when it has none, an image shows Windows' own
+    picture icon rather than the badge of whichever app opens it. */
+    if bounds.width() > 20.0
+        && !file.is_dir
+        && !thumbnail_service.is_thumbnail(file)
+        && perceived_kind(&file.path) == PerceivedKind::Image
+        && let Some(icon) = icon_cache.picture_icon(
+            &file.path,
+            (bounds.width() * ui.ctx().pixels_per_point()).round() as u32,
+        )
+    {
+        painter.image((&icon).into(), bounds, uv, tint);
+        return;
+    }
     if bounds.width() > 20.0
         && let Some(texture) = thumbnail_service.texture_for(ui.ctx(), file)
     {

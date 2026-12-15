@@ -2,10 +2,10 @@
 mod common;
 
 use super::{
-    MainWindow, active_tab_after_close, apply_directory_settings_to_view,
-    directory_settings_snapshot_for_view, persist_directory_settings_snapshot,
-    prepare_file_location_navigation, rename_item_via_shell, swap_in_relisted_files,
-    tab_index_for_id,
+    MainWindow, active_tab_after_close, adopt_directory_settings, apply_directory_settings_to_view,
+    directory_settings_snapshot_for_view, merge_directory_settings,
+    persist_directory_settings_snapshot, prepare_file_location_navigation, rename_item_via_shell,
+    swap_in_relisted_files, tab_index_for_id,
 };
 use crate::core::utils::tabs::update_tab_infos_cache;
 use crate::gui::utils::{SortColumn, SortKey};
@@ -129,6 +129,60 @@ fn each_folder_reopens_with_its_own_sort_view_and_grouping() {
         GalleryThumbnailSize::Large
     );
     assert_eq!(grouping::group_by_for(&reopened.nav.current), GroupBy::Type);
+}
+
+#[test]
+fn another_tab_on_the_folder_takes_the_new_view_and_does_not_undo_it() {
+    let mut settings = AppSettings::default();
+    let dir = r"C:\sx-folder-memory\Shared";
+    let mut changed = view_for(dir);
+    let mut other_tab = view_for(dir);
+    apply_directory_settings_to_view(&mut other_tab, &settings);
+    other_tab.item_viewer_filter_state.query = "invoice".to_string();
+    changed.display_mode = ItemViewerDisplayMode::Gallery;
+    assert!(remember(&mut settings, &changed));
+
+    adopt_directory_settings(&mut other_tab, &settings, &Default::default());
+    assert_eq!(other_tab.display_mode, ItemViewerDisplayMode::Gallery);
+    assert_eq!(other_tab.item_viewer_filter_state.query, "invoice");
+    assert!(!remember(&mut settings, &other_tab));
+    assert_eq!(
+        settings.directory_settings[0].display_mode,
+        ItemViewerDisplayMode::Gallery
+    );
+}
+
+#[test]
+fn two_windows_keep_each_others_folder_views() {
+    let entry = |dir: &str, column: SortColumn| {
+        let mut view = view_for(dir);
+        view.sort_column = column;
+        directory_settings_snapshot_for_view(&view)
+    };
+    let old = vec![
+        entry(r"C:\A", SortColumn::Size),
+        entry(r"C:\B", SortColumn::Size),
+    ];
+    let ours = vec![
+        entry(r"C:\A", SortColumn::Modified),
+        entry(r"C:\B", SortColumn::Size),
+    ];
+    let theirs = vec![
+        entry(r"C:\A", SortColumn::Size),
+        entry(r"C:\B", SortColumn::Name),
+        entry(r"C:\C", SortColumn::Size),
+    ];
+    let merged = merge_directory_settings(&old, &ours, &theirs);
+    assert_eq!(merged.len(), 3);
+    assert!(merged.contains(&ours[0]));
+    assert!(merged.contains(&theirs[1]));
+    assert!(merged.contains(&theirs[2]));
+
+    /* A folder put back to its default look here stays gone. */
+    assert_eq!(
+        merge_directory_settings(&old, &old[1..], &old),
+        old[1..].to_vec()
+    );
 }
 
 #[test]

@@ -31,7 +31,7 @@ use windows::{
             WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO},
         },
     },
-    core::PCWSTR,
+    core::{HSTRING, PCWSTR},
 };
 
 struct IconRequest {
@@ -56,6 +56,7 @@ pub struct IconCache {
     generation: Arc<AtomicU64>,
     ctx: egui::Context,
     shortcut_overlay: Mutex<Option<Option<egui::TextureHandle>>>,
+    picture_icons: Mutex<HashMap<(String, u32), Option<egui::TextureHandle>>>,
 }
 
 impl IconCache {
@@ -167,6 +168,7 @@ impl IconCache {
             generation,
             ctx,
             shortcut_overlay: Mutex::new(None),
+            picture_icons: Mutex::new(HashMap::new()),
         }
     }
 
@@ -183,6 +185,26 @@ impl IconCache {
             ))
         })
         .clone()
+    }
+
+    /* Windows' own icon for an image type, drawn for `size` pixels. */
+    pub fn picture_icon(&self, path: &Path, size: u32) -> Option<egui::TextureHandle> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        let mut icons = self.picture_icons.lock().ok()?;
+        icons
+            .entry((extension.clone(), size))
+            .or_insert_with(|| {
+                let (file, index) = crate::core::shell_settings::picture_icon_location(&extension);
+                let (rgba, w, h) = icon_resource_rgba(&HSTRING::from(file), index, size)?;
+                let image =
+                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                Some(self.ctx.load_texture(
+                    format!("shell:picture:{extension}:{size}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ))
+            })
+            .clone()
     }
 
     pub fn get(&self, path: &Path, is_dir: bool) -> Option<egui::TextureHandle> {
@@ -363,7 +385,7 @@ fn get_icon_from_list(list: &IImageList, index: i32) -> Option<HICON> {
 /* An item's icon drawn at `size` straight from its icon resource, as Explorer
 does for its large icon views: the best size the resource has, scaled. */
 pub fn icon_rgba_at_size(path: &Path, size: u32) -> Option<(Vec<u8>, u32, u32)> {
-    use windows::Win32::UI::Shell::{SHDefExtractIconW, SHGFI_ICONLOCATION};
+    use windows::Win32::UI::Shell::SHGFI_ICONLOCATION;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     unsafe {
         let mut info = std::mem::zeroed::<SHFILEINFOW>();
@@ -381,17 +403,18 @@ pub fn icon_rgba_at_size(path: &Path, size: u32) -> Option<(Vec<u8>, u32, u32)> 
         if len == 0 || info.szDisplayName[0] == u16::from(b'*') {
             return None;
         }
+        let location = HSTRING::from_wide(&info.szDisplayName[..len]);
+        icon_resource_rgba(&location, info.iIcon, size)
+    }
+}
+
+fn icon_resource_rgba(file: &HSTRING, index: i32, size: u32) -> Option<(Vec<u8>, u32, u32)> {
+    use windows::Win32::UI::Shell::SHDefExtractIconW;
+    unsafe {
         let mut large = HICON::default();
-        SHDefExtractIconW(
-            PCWSTR(info.szDisplayName.as_ptr()),
-            info.iIcon,
-            0,
-            Some(&mut large),
-            None,
-            size,
-        )
-        .ok()
-        .ok()?;
+        SHDefExtractIconW(file, index, 0, Some(&mut large), None, size)
+            .ok()
+            .ok()?;
         if large.0.is_null() {
             return None;
         }

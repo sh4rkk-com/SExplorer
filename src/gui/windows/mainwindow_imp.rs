@@ -3,8 +3,8 @@ use crate::core::fs::{FileItem, get_shell_item_metadata};
 use crate::core::fs::{MY_RECYCLE_BIN_PATH, parallel_directory_scan, scan_dir_async};
 use crate::core::i18n::I18n;
 use crate::core::indexer::{
-    DirectorySettingsSnapshot, WindowSizeMode, load_app_settings, save_app_settings,
-    save_favorites, save_tags, save_theme_settings,
+    DirectorySettingsSnapshot, WindowSizeMode, load_app_settings, load_directory_settings,
+    save_app_settings, save_favorites, save_tags, save_theme_settings,
 };
 use crate::core::utils::files::resolve_shortcut_target;
 use crate::gui::MainWindow;
@@ -108,7 +108,9 @@ pub(crate) fn directory_settings_snapshot_for_view(view: &TabView) -> DirectoryS
         item_viewer_file_column_sizes: view.column_state.file_column_sizes.clone(),
         item_viewer_drive_column_sizes: view.column_state.drive_column_sizes.clone(),
         recycle_bin_column_sizes: view.column_state.recycle_bin_column_sizes.clone(),
-        filter_query: view.item_viewer_filter_state.query.clone(),
+        /* A search belongs to the tab it was typed in; Explorer never reopens a
+        folder with one. */
+        filter_query: String::new(),
         display_mode: view.display_mode,
         gallery_thumbnail_size: view.gallery_state.thumbnail_size,
         sort_column: view.sort_column,
@@ -133,11 +135,7 @@ pub(crate) fn apply_directory_settings_to_view(view: &mut TabView, settings: &Ap
         snapshot.item_viewer_drive_column_sizes,
         snapshot.recycle_bin_column_sizes,
     );
-    view.item_viewer_filter_state = FilterState {
-        active: !snapshot.filter_query.is_empty(),
-        query: snapshot.filter_query,
-        ..Default::default()
-    };
+    view.item_viewer_filter_state = FilterState::default();
     view.display_mode = snapshot.display_mode;
     view.gallery_state = Default::default();
     view.gallery_state
@@ -153,6 +151,20 @@ pub(crate) fn apply_directory_settings_to_view(view: &mut TabView, settings: &Ap
     let primary = view.sort_keys[0];
     view.sort_column = primary.column;
     view.sort_ascending = primary.ascending;
+}
+
+/* Shows an already open folder the way it was just set elsewhere, keeping this
+view's own search. */
+pub(crate) fn adopt_directory_settings(
+    view: &mut TabView,
+    settings: &AppSettings,
+    tag_counts: &std::collections::HashMap<PathBuf, usize>,
+) {
+    let search = std::mem::take(&mut view.item_viewer_filter_state);
+    apply_directory_settings_to_view(view, settings);
+    view.item_viewer_filter_state = search;
+    view.item_viewer_filter_state.dirty = true;
+    sort_files_by_keys(&mut view.files, &view.sort_keys, tag_counts);
 }
 
 pub(crate) fn persist_directory_settings_snapshot(
@@ -187,6 +199,37 @@ pub(crate) fn persist_directory_settings_snapshot(
             true
         }
     }
+}
+
+/* Several SExplorer windows share one settings file. A folder this window changed
+since it last read the file keeps this window's view; every other folder takes
+what is on disk, so no window undoes what another one saved. */
+pub(crate) fn merge_directory_settings(
+    last_read: &[DirectorySettingsSnapshot],
+    ours: &[DirectorySettingsSnapshot],
+    on_disk: &[DirectorySettingsSnapshot],
+) -> Vec<DirectorySettingsSnapshot> {
+    let find = |entries: &[DirectorySettingsSnapshot], directory: &Path| {
+        entries
+            .iter()
+            .find(|entry| paths_equal_ignore_case(&entry.directory, directory))
+            .cloned()
+    };
+    let mut merged: Vec<DirectorySettingsSnapshot> = Vec::new();
+    for entry in on_disk.iter().chain(ours) {
+        let directory = &entry.directory;
+        if find(&merged, directory).is_some() {
+            continue;
+        }
+        let our_view = find(ours, directory);
+        let chosen = if our_view != find(last_read, directory) {
+            our_view
+        } else {
+            find(on_disk, directory)
+        };
+        merged.extend(chosen);
+    }
+    merged
 }
 
 /* Puts a finished re-listing of the same folder in place of the old one. Items
@@ -422,16 +465,65 @@ impl MainWindow {
             .item_viewer_filter_state
             .dirty = true;
 
-        let snapshot = directory_settings_snapshot_for_view(self.active_tab().view(side));
-        let _ = persist_directory_settings_snapshot(
-            &mut self.settings_window.current_settings,
-            snapshot,
-        );
-
+        self.remember_view_settings(side);
         self.save_app_settings_to_disk();
     }
 
-    pub(crate) fn save_app_settings_to_disk(&self) {
+    /* Stores how the active tab shows its folder. The view belongs to the folder,
+    so every other tab and split showing it takes the change at once; left alone
+    they would store their old view over it as soon as they are drawn. */
+    pub(crate) fn remember_view_settings(&mut self, side: SplitSide) -> bool {
+        let source = (self.active_tab, side);
+        let view = self.active_tab().view(side);
+        let directory = view.nav.current.clone();
+        let snapshot = directory_settings_snapshot_for_view(view);
+        if !persist_directory_settings_snapshot(
+            &mut self.settings_window.current_settings,
+            snapshot,
+        ) {
+            return false;
+        }
+
+        let sort_keys = self.active_tab().view(side).sort_keys.clone();
+        let tag_counts = self.tag_counts_for_sort_keys(&sort_keys);
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let views = std::iter::once((SplitSide::Primary, &mut tab.primary_view)).chain(
+                tab.split_view
+                    .as_mut()
+                    .map(|view| (SplitSide::Secondary, view)),
+            );
+            for (view_side, view) in views {
+                if (index, view_side) != source
+                    && paths_equal_ignore_case(&view.nav.current, &directory)
+                {
+                    adopt_directory_settings(
+                        view,
+                        &self.settings_window.current_settings,
+                        &tag_counts,
+                    );
+                }
+            }
+        }
+        true
+    }
+
+    /* Takes over folder views that other SExplorer windows saved meanwhile. */
+    pub(crate) fn sync_directory_settings(&mut self) {
+        let Some(on_disk) = load_directory_settings() else {
+            return;
+        };
+        let settings = &mut self.settings_window.current_settings;
+        settings.directory_settings = merge_directory_settings(
+            &self.saved_directory_settings,
+            &settings.directory_settings,
+            &on_disk,
+        );
+        self.saved_directory_settings = on_disk;
+        crate::gui::windows::containers::grouping::reload_group_choices();
+    }
+
+    pub(crate) fn save_app_settings_to_disk(&mut self) {
+        self.sync_directory_settings();
         let tabs_to_save = if self.settings_window.current_settings.remember_open_tabs {
             self.tabs
                 .iter()
@@ -509,9 +601,14 @@ impl MainWindow {
             &self.settings_window.current_settings.directory_settings,
             &self.settings_window.current_settings.hotkey_values,
         );
+        self.saved_directory_settings = self
+            .settings_window
+            .current_settings
+            .directory_settings
+            .clone();
     }
 
-    pub fn save_remembered_tabs_if_enabled(&self) {
+    pub fn save_remembered_tabs_if_enabled(&mut self) {
         if self.settings_window.current_settings.remember_open_tabs {
             self.save_app_settings_to_disk();
         }
@@ -695,11 +792,14 @@ impl MainWindow {
             (view.nav.current.clone(), view.nav.is_root())
         };
 
-        let current_settings = self.settings_window.current_settings.clone();
         let in_place = !is_root
             && current_path.to_string_lossy() != MY_RECYCLE_BIN_PATH
             && !is_raw_physical_drive_path(&current_path)
             && self.active_tab().view(side).loaded_path.as_deref() == Some(current_path.as_path());
+        if !in_place {
+            self.sync_directory_settings();
+        }
+        let current_settings = self.settings_window.current_settings.clone();
 
         {
             let view = self.active_tab_mut().view_mut(side);
@@ -3355,9 +3455,8 @@ fn clear_drag_states(explorer: &mut MainWindow) {
 }
 
 fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy()
-        .trim_end_matches('\\')
-        .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'))
+    a.to_string_lossy().trim_end_matches('\\').to_lowercase()
+        == b.to_string_lossy().trim_end_matches('\\').to_lowercase()
 }
 
 fn open_path_in_explorer(explorer: &mut MainWindow, path: PathBuf) {

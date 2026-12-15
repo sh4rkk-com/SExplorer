@@ -93,10 +93,23 @@ pub fn folder_default_group_by(dir: &Path) -> GroupBy {
     default_group_by(dir, dirs::download_dir().as_deref())
 }
 
+/* Other SExplorer windows save to the same file; an empty or unreadable one is
+ignored rather than taken as "nothing chosen". */
+pub fn reload_group_choices() {
+    if cfg!(test) {
+        return;
+    }
+    let saved = crate::core::indexer::load_folder_groups();
+    if !saved.is_empty() {
+        with_choices(|choices| *choices = saved.into_iter().collect());
+    }
+}
+
 /* Picking the folder's own default forgets the choice, so the file only holds
 folders the user actually changed. */
 pub fn set_group_by_for(dir: &Path, by: GroupBy) {
     let is_default = by == folder_default_group_by(dir);
+    reload_group_choices();
     with_choices(|choices| {
         let changed = if is_default {
             choices.remove(&folder_key(dir)).is_some()

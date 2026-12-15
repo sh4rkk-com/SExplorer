@@ -587,6 +587,9 @@ unsafe extern "system" fn custom_wndproc(
 ) -> LRESULT {
     match msg {
         WM_CLOSE if RESIDENT.load(Ordering::Acquire) && !QUITTING.load(Ordering::Acquire) => {
+            /* Gone from the screen at once; parking still draws a reset window
+            before it is hidden, which nobody should see. */
+            set_window_cloaked(hwnd, true);
             save_manual_window_size(hwnd);
             PARK_REQUESTED.store(true, Ordering::Release);
             request_repaint();

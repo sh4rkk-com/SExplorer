@@ -240,6 +240,25 @@ pub enum PerceivedKind {
     Other,
 }
 
+/* Where Windows keeps its own icon for an image type: the one its built-in file
+type uses in imageres.dll, or the general picture icon for types without one.
+Apps that take over a type do not change it. */
+pub fn picture_icon_location(extension: &str) -> (String, i32) {
+    let registered = read_string(HKEY_CLASSES_ROOT, &format!(".{extension}"), "")
+        .and_then(|class| read_string(HKEY_CLASSES_ROOT, &format!("{class}\\DefaultIcon"), ""));
+    windows_picture_icon(registered.as_deref())
+}
+
+pub(crate) fn windows_picture_icon(registered: Option<&str>) -> (String, i32) {
+    const IMAGERES: &str = "imageres.dll";
+    const PICTURE: i32 = -72;
+    registered
+        .and_then(|location| location.rsplit_once(','))
+        .filter(|(file, _)| file.trim().to_ascii_lowercase().ends_with(IMAGERES))
+        .and_then(|(file, index)| Some((file.trim().to_string(), index.trim().parse().ok()?)))
+        .unwrap_or_else(|| (IMAGERES.to_string(), PICTURE))
+}
+
 /* What kind of content Windows says a file holds, by its extension. */
 pub fn perceived_kind(path: &Path) -> PerceivedKind {
     use windows::Win32::UI::Shell::AssocGetPerceivedType;

@@ -6,7 +6,6 @@ Folders and files without a preview show their large icon. */
 
 use crate::core::fs::FileItem;
 use crate::core::icons::IconCache;
-use crate::core::utils::thumbnails::ThumbnailPriority;
 use crate::gui::explorer_style::{self as xs, ExplorerColors};
 use crate::gui::windows::containers::structs::TabView;
 use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Rect, Stroke, pos2, vec2};
@@ -193,8 +192,7 @@ pub fn draw_preview_pane(
 
     // Shell thumbnail (images, video, PDF, PSD, ...)
     if !file.is_dir {
-        view.thumbnail_service
-            .request(&file, ThumbnailPriority::Visible);
+        view.thumbnail_service.request(&file);
         if let Some(tex) = view.thumbnail_service.texture_for(ui.ctx(), &file) {
             let size = tex.size_vec2();
             let scale = (inner.width() / size.x)

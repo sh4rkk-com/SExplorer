@@ -42,15 +42,16 @@ pub const LIST_LEFT_MARGIN: f32 = 11.0;
 
 static COMPACT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
-/* Compact view, initialised from Explorer's own setting (Advanced\UseCompactMode). */
+/* Compact view as last chosen here, or Explorer's own setting (Advanced\UseCompactMode). */
 pub fn compact_view() -> bool {
     use std::sync::atomic::Ordering;
     match COMPACT.load(Ordering::Relaxed) {
         0 => false,
         1 => true,
         _ => {
-            let v = read_explorer_dword("UseCompactMode")
-                .map(|v| v != 0)
+            let v = crate::core::indexer::load_view_options()
+                .map(|options| options.compact)
+                .or_else(|| read_explorer_dword("UseCompactMode").map(|v| v != 0))
                 .unwrap_or(false);
             COMPACT.store(v as u8, Ordering::Relaxed);
             v
