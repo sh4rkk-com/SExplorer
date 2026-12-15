@@ -10,6 +10,17 @@
   Because every pixel of it is open code, you can edit it, restyle it and add your own features.
 </p>
 
+## Side by side
+
+Windows 11 File Explorer on the left, SExplorer on the right, same window size and folder.
+Over 90% of the pixels are identical in every view.
+
+![Home, dark theme](docs/screenshots/compare-home-dark.png)
+![A folder in Details view, dark theme](docs/screenshots/compare-folder-dark.png)
+![This PC, dark theme](docs/screenshots/compare-thispc-dark.png)
+![A folder, light theme](docs/screenshots/compare-folder-light.png)
+![Home, light theme](docs/screenshots/compare-home-light.png)
+
 ## Why
 
 Windows does not let you change how File Explorer looks or works beyond a few settings.
@@ -47,6 +58,9 @@ Layouts were measured against Windows 11 Explorer pixel by pixel.
 
 Download the portable zip from Releases, unzip it anywhere and double-click `SExplorer.exe`.
 No install and no admin rights; settings are kept in `%LOCALAPPDATA%\SExplorer`.
+
+Like File Explorer, SExplorer stays in memory after you close its window, using about 15 MB
+and no CPU, so the next window opens instantly. `SExplorer.exe --quit` ends it.
 
 ## Using it as your default
 
