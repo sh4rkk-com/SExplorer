@@ -526,13 +526,8 @@ pub fn create_shell_new(dir: &Path, entry: &ShellNewEntry) -> std::io::Result<Op
     Ok(Some(target))
 }
 
-/* Commands receive the new item's path for %1 / %2, e.g. the Shortcut wizard
-"rundll32.exe appwiz.cpl,NewLinkHere %1". */
 fn run_shell_new_command(command: &str, target: &Path) -> std::io::Result<()> {
-    let expanded = expand_env(command);
-    let target_s = target.to_string_lossy();
-    let line = expanded.replace("%1", &target_s).replace("%2", &target_s);
-    let mut parts = split_command_line(&line).into_iter();
+    let mut parts = shell_new_command_args(&expand_env(command), target).into_iter();
     let program = parts
         .next()
         .ok_or_else(|| std::io::Error::other("empty ShellNew command"))?;
@@ -540,6 +535,17 @@ fn run_shell_new_command(command: &str, target: &Path) -> std::io::Result<()> {
         .args(parts)
         .spawn()
         .map(|_| ())
+}
+
+/* Commands receive the new item's path for %1 / %2, e.g. the Shortcut wizard
+"rundll32.exe appwiz.cpl,NewLinkHere %1". The command is split into arguments
+before the path goes in, so a path with spaces stays one argument. */
+pub(crate) fn shell_new_command_args(command: &str, target: &Path) -> Vec<String> {
+    let target = target.to_string_lossy();
+    split_command_line(command)
+        .into_iter()
+        .map(|part| part.replace("%1", &target).replace("%2", &target))
+        .collect()
 }
 
 /* Starts Windows' Create Shortcut wizard for a new shortcut in `dir`. */

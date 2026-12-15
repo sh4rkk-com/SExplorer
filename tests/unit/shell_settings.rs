@@ -1,6 +1,6 @@
 use super::{
     expand_env, is_protected_system_file, launch_folder_for, new_item_name, resolve_start_path,
-    split_command_line,
+    shell_new_command_args, split_command_line,
 };
 use crate::core::fs::{MY_HOME_PATH, MY_PC_PATH};
 use std::path::{Path, PathBuf};
@@ -81,4 +81,33 @@ fn a_missing_launch_folder_falls_back_to_home() {
 fn a_start_folder_picked_in_settings_wins_over_explorer() {
     let picked = Path::new(r"D:\Work");
     assert_eq!(resolve_start_path(picked), picked.to_path_buf());
+}
+
+#[test]
+fn a_new_item_path_with_spaces_reaches_its_command_as_one_argument() {
+    let target = Path::new(r"C:\New folder\New shortcut.lnk");
+    assert_eq!(
+        shell_new_command_args(
+            r"C:\Windows\System32\rundll32.exe appwiz.cpl,NewLinkHere %1",
+            target
+        ),
+        vec![
+            r"C:\Windows\System32\rundll32.exe".to_string(),
+            "appwiz.cpl,NewLinkHere".to_string(),
+            r"C:\New folder\New shortcut.lnk".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn a_quoted_placeholder_is_still_one_argument() {
+    let target = Path::new(r"C:\a b\c d.txt");
+    assert_eq!(
+        shell_new_command_args(r#""C:\Program Files\Tool\tool.exe" /new "%1""#, target),
+        vec![
+            r"C:\Program Files\Tool\tool.exe".to_string(),
+            "/new".to_string(),
+            r"C:\a b\c d.txt".to_string(),
+        ]
+    );
 }
