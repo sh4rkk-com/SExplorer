@@ -194,8 +194,14 @@ pub struct ExplorerColors {
     pub tab_strip: Color32,
     /* Hairline under the tab strip, beside the active tab. */
     pub tab_strip_line: Color32,
-    /* Active tab, and the navigation row it merges into. */
+    /* Active tab, and the navigation row it merges into. Opaque: menus and
+    tooltips use it too. */
     pub nav_row: Color32,
+    /* The active tab and navigation row as painted: see-through over Mica. */
+    pub nav_row_surface: Color32,
+    /* Address bar and search box fill as painted, and on hover: see-through over Mica. */
+    pub input_surface: Color32,
+    pub input_hover_surface: Color32,
     /* Inactive tab on hover. */
     pub tab_hover: Color32,
     /* Address bar and search box fill. */
@@ -260,10 +266,27 @@ pub fn colors(dark: bool) -> ExplorerColors {
         c.input = Color32::from_rgb(0x2C, 0x2C, 0x2C);
         c.input_hover = Color32::from_rgb(0x32, 0x32, 0x32);
     }
+    c.nav_row_surface = c.nav_row;
+    c.input_surface = c.input;
+    c.input_hover_surface = c.input_hover;
     if mica_active() {
         c.tab_strip = Color32::TRANSPARENT;
         c.tab_strip_line = Color32::TRANSPARENT;
         c.tab_hover = c.hover_on(Color32::TRANSPARENT);
+        /* Explorer layers its navigation row and inputs over Mica with the Fluent
+        fills LayerOnMicaBaseAlt and ControlFill Default / Secondary, so the
+        wallpaper tint shows through the whole top. Measured in Sandbox against
+        Explorer over red and blue wallpapers; over Windows' own fallback colour
+        (inactive window) they give the opaque values above. */
+        if dark {
+            c.nav_row_surface = Color32::from_rgba_unmultiplied(0x3A, 0x3A, 0x3A, 0x73);
+            c.input_surface = Color32::from_white_alpha(0x0F);
+            c.input_hover_surface = Color32::from_white_alpha(0x15);
+        } else {
+            c.nav_row_surface = Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0xB3);
+            c.input_surface = Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0xB3);
+            c.input_hover_surface = Color32::from_rgba_unmultiplied(0xF9, 0xF9, 0xF9, 0x80);
+        }
     }
     c
 }
@@ -275,6 +298,9 @@ fn base_colors(dark: bool) -> ExplorerColors {
             tab_strip: Color32::from_rgb(0x20, 0x20, 0x20),
             tab_strip_line: Color32::from_rgb(0x1D, 0x1D, 0x1D),
             nav_row: Color32::from_rgb(0x2C, 0x2C, 0x2C),
+            nav_row_surface: Color32::TRANSPARENT,
+            input_surface: Color32::TRANSPARENT,
+            input_hover_surface: Color32::TRANSPARENT,
             tab_hover: Color32::from_rgb(0x2A, 0x2A, 0x2A),
             input: Color32::from_rgb(0x38, 0x38, 0x38),
             input_hover: Color32::from_rgb(0x3D, 0x3D, 0x3D),
@@ -315,6 +341,9 @@ fn base_colors(dark: bool) -> ExplorerColors {
             tab_strip: Color32::from_rgb(0xEE, 0xEE, 0xEE),
             tab_strip_line: Color32::from_rgb(0xE5, 0xE5, 0xE5),
             nav_row: Color32::from_rgb(0xF9, 0xF9, 0xF9),
+            nav_row_surface: Color32::TRANSPARENT,
+            input_surface: Color32::TRANSPARENT,
+            input_hover_surface: Color32::TRANSPARENT,
             tab_hover: Color32::from_rgb(0xF4, 0xF4, 0xF4),
             input: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             input_hover: Color32::from_rgb(0xFB, 0xFB, 0xFB),

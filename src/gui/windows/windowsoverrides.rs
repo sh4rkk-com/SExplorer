@@ -232,6 +232,12 @@ pub fn consume_clipboard_dirty() -> bool {
     CLIPBOARD_DIRTY.swap(false, Ordering::AcqRel)
 }
 
+static SYSTEM_THEME_CHANGED: AtomicBool = AtomicBool::new(false);
+
+pub fn consume_system_theme_changed() -> bool {
+    SYSTEM_THEME_CHANGED.swap(false, Ordering::AcqRel)
+}
+
 pub fn mark_clipboard_dirty() {
     CLIPBOARD_DIRTY.store(true, Ordering::Release);
 }
@@ -605,6 +611,24 @@ unsafe extern "system" fn custom_wndproc(
                 LRESULT(0)
             }
         }
+        /* Windows broadcasts "ImmersiveColorSet" when the app mode changes. */
+        WM_SETTINGCHANGE => unsafe {
+            let area = (lparam.0 as *const u16).as_ref().map(|first| {
+                let start = first as *const u16;
+                let len = (0..256).take_while(|&i| *start.add(i) != 0).count();
+                String::from_utf16_lossy(std::slice::from_raw_parts(start, len))
+            });
+            if area.as_deref() == Some("ImmersiveColorSet") {
+                SYSTEM_THEME_CHANGED.store(true, Ordering::Release);
+                request_repaint();
+            }
+            if let Some(orig) = get_original_wndproc() {
+                CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        },
+
         WM_CLIPBOARDUPDATE => {
             mark_clipboard_dirty();
             LRESULT(0)

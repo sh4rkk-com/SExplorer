@@ -601,37 +601,14 @@ pub fn draw_tab_strip(
         responses.push(resp);
     }
 
-    /* Holding a dragged item over another tab for a moment switches to it, so the
-    item can be dropped into that tab's folder, as in File Explorer. */
-    let hover_key = egui::Id::new("sx_tab_drag_hover");
-    let drag_over = drag_pointer.and_then(|p| {
-        tab_rects
+    /* A dragged item over another tab switches to it at once, so the item can be
+    dropped into that tab's folder. */
+    if let Some(p) = drag_pointer
+        && let Some((id, _)) = tab_rects
             .iter()
             .find(|(id, r)| *id != active_id && r.contains(p))
-            .map(|(id, _)| *id)
-    });
-    match drag_over {
-        Some(id) => {
-            let now = ui.input(|i| i.time);
-            let since = ui.ctx().data_mut(|d| {
-                let entry = d.get_temp_mut_or_insert_with(hover_key, || (id, now));
-                if entry.0 != id {
-                    *entry = (id, now);
-                }
-                entry.1
-            });
-            const DRAG_HOVER_SWITCH_SECS: f64 = 0.5;
-            if now - since >= DRAG_HOVER_SWITCH_SECS {
-                action.activate = Some(id);
-                ui.ctx().data_mut(|d| d.remove::<(u64, f64)>(hover_key));
-            } else {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_secs_f64(
-                        DRAG_HOVER_SWITCH_SECS - (now - since),
-                    ));
-            }
-        }
-        None => ui.ctx().data_mut(|d| d.remove::<(u64, f64)>(hover_key)),
+    {
+        action.activate = Some(*id);
     }
 
     for (i, tab) in tabs.iter().take(visible).enumerate() {
@@ -650,7 +627,7 @@ pub fn draw_tab_strip(
                     sw: 0,
                     se: 0,
                 },
-                c.nav_row,
+                c.nav_row_surface,
             );
             // Concave "feet" joining the tab to the navigation row.
             for (corner_x, sign) in [(r.left(), -1.0f32), (r.right(), 1.0f32)] {
@@ -658,7 +635,7 @@ pub fn draw_tab_strip(
                 tab's bottom corner, so the strip behind (possibly Mica) shows through. */
                 let center = pos2(corner_x + sign * radius, r.bottom() - radius);
                 let mut mesh = egui::epaint::Mesh::default();
-                mesh.colored_vertex(pos2(corner_x, r.bottom()), c.nav_row);
+                mesh.colored_vertex(pos2(corner_x, r.bottom()), c.nav_row_surface);
                 const STEPS: usize = 8;
                 for step in 0..=STEPS {
                     let t = step as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_2;
@@ -667,7 +644,7 @@ pub fn draw_tab_strip(
                         center.x - sign * radius * t.cos(),
                         center.y + radius * t.sin(),
                     );
-                    mesh.colored_vertex(p, c.nav_row);
+                    mesh.colored_vertex(p, c.nav_row_surface);
                 }
                 for step in 0..STEPS as u32 {
                     mesh.add_triangle(0, step + 1, step + 2);
@@ -741,7 +718,11 @@ pub fn draw_tab_strip(
         );
 
         if let Some(close_resp) = close_resp {
-            let surface = if is_active { c.nav_row } else { c.tab_hover };
+            let surface = if is_active {
+                c.nav_row_surface
+            } else {
+                c.tab_hover
+            };
             if close_resp.hovered() {
                 painter.rect_filled(close_rect, 4.0, c.hover_on(surface));
             }
@@ -1056,7 +1037,7 @@ pub fn draw_nav_row(
 ) -> ItemViewerNavBarAction {
     let mut action = ItemViewerNavBarAction::default();
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, c.nav_row);
+    painter.rect_filled(rect, 0.0, c.nav_row_surface);
 
     let is_root = view.nav.is_root();
     let is_recycle = view.nav.is_recycle_bin();
@@ -1092,7 +1073,7 @@ pub fn draw_nav_row(
             },
         );
         if enabled {
-            button_fill(ui, &resp, r, c, c.nav_row);
+            button_fill(ui, &resp, r, c, c.nav_row_surface);
         }
         paint_glyph(
             &painter,
@@ -1198,9 +1179,9 @@ fn input_fill(
     let fill = if focused {
         c.content
     } else if hovered {
-        c.input_hover
+        c.input_hover_surface
     } else {
-        c.input
+        c.input_surface
     };
     painter.rect_filled(rect, xs::INPUT_RADIUS as f32, fill);
     if focused {
@@ -1483,7 +1464,7 @@ fn draw_address_bar(
             vec2(widths[i], rect.height() - 8.0),
         );
         let resp = ui.interact(r, ui.id().with(("sx_crumb", tab_id, i)), Sense::click());
-        button_fill(ui, &resp, r, c, c.input);
+        button_fill(ui, &resp, r, c, c.input_surface);
         painter.text(
             pos2(r.left() + PAD, r.center().y),
             Align2::LEFT_CENTER,
@@ -1557,7 +1538,7 @@ fn chevron_with_menu(
 ) {
     let resp = ui.interact(rect, ui.id().with(id_salt), Sense::click());
     let popup_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-    button_fill(ui, &resp, rect, c, c.input);
+    button_fill(ui, &resp, rect, c, c.input_surface);
     let shown = if popup_open && g == glyph::CHEVRON_RIGHT {
         glyph::CHEVRON_DOWN
     } else {
@@ -1683,7 +1664,7 @@ fn draw_search_box(
             ui.id().with(("sx_search_clear", tab_id)),
             Sense::click(),
         );
-        button_fill(ui, &resp, glyph_rect, c, c.input);
+        button_fill(ui, &resp, glyph_rect, c, c.input_surface);
         paint_glyph(&painter, glyph_rect, glyph::CLOSE, 9.0, c.text_secondary);
         if resp.clicked() {
             filter.query.clear();

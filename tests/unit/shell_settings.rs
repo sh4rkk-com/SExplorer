@@ -1,6 +1,6 @@
 use super::{
-    expand_env, is_protected_system_file, launch_folder_for, new_item_name, resolve_start_path,
-    shell_new_command_args, split_command_line,
+    app_mode_is_light, expand_env, is_protected_system_file, launch_folder_for, new_item_name,
+    resolve_start_path, shell_new_command_args, split_command_line,
 };
 use crate::core::fs::{MY_HOME_PATH, MY_PC_PATH};
 use std::path::{Path, PathBuf};
@@ -110,4 +110,11 @@ fn a_quoted_placeholder_is_still_one_argument() {
             r"C:\a b\c d.txt".to_string(),
         ]
     );
+}
+
+#[test]
+fn the_window_is_light_or_dark_as_windows_app_mode_says() {
+    assert!(!app_mode_is_light(Some(0)));
+    assert!(app_mode_is_light(Some(1)));
+    assert!(app_mode_is_light(None));
 }

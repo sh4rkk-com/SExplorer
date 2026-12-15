@@ -122,6 +122,14 @@ fn default_locale_for_system(system_locale: &str) -> &'static str {
     }
 }
 
+fn system_theme_mode() -> ThemeMode {
+    if crate::core::shell_settings::windows_app_mode_is_light() {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    }
+}
+
 impl Default for MainWindow {
     fn default() -> Self {
         // Load saved settings
@@ -133,7 +141,7 @@ impl Default for MainWindow {
             extra_actions_bar,
             window_size_mode,
             start_path,
-            saved_theme,
+            _saved_theme,
             pinned_tabs,
             remember_open_tabs,
             unremembered_tabs,
@@ -256,10 +264,7 @@ impl Default for MainWindow {
             sidebar_state: SidebarState::default(),
 
             rename_state: None,
-            theme: match saved_theme.as_deref() {
-                Some("light") => ThemeMode::Light,
-                Some("dark") | _ => ThemeMode::Dark,
-            },
+            theme: system_theme_mode(),
             display_file_explorer: true,
             sidebar_collapsed: false,
             theme_dirty: true,
@@ -490,6 +495,13 @@ impl eframe::App for MainWindow {
         self.refresh_changed_directories(ui.ctx());
         xs::set_window_focused(ui.ctx().input(|i| i.viewport().focused.unwrap_or(true)));
 
+        if crate::gui::windows::windowsoverrides::consume_system_theme_changed() {
+            let theme = system_theme_mode();
+            if theme != self.theme {
+                self.theme = theme;
+                self.theme_dirty = true;
+            }
+        }
         let palette = get_palette(self.theme);
 
         if self.hwnd.is_none() {

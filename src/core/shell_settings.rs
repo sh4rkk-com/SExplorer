@@ -76,6 +76,23 @@ fn key_exists(root: HKEY, key: &str) -> bool {
     }
 }
 
+/* Explorer is light or dark as Windows' app mode says ("Choose your app mode"
+in Settings), and follows it when it changes. Unset means light, as on a
+fresh install. */
+const PERSONALIZE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+pub(crate) fn app_mode_is_light(apps_use_light_theme: Option<u32>) -> bool {
+    apps_use_light_theme != Some(0)
+}
+
+pub fn windows_app_mode_is_light() -> bool {
+    app_mode_is_light(read_dword(
+        HKEY_CURRENT_USER,
+        PERSONALIZE,
+        "AppsUseLightTheme",
+    ))
+}
+
 pub fn explorer_dword(name: &str) -> Option<u32> {
     read_dword(HKEY_CURRENT_USER, EXPLORER_ADVANCED, name)
 }
