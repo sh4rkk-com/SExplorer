@@ -56,7 +56,68 @@ relearn, nothing to install: download the zip and run `SExplorer.exe`, no admin 
 
 Layouts were measured against Windows 11 Explorer pixel by pixel.
 
-Not there yet: the Favorites and Shared lists and the Activity column on Home, and the Filter button.
+What is still different is listed in [What is missing for a perfect 1:1](#what-is-missing-for-a-perfect-11).
+
+## What is missing for a perfect 1:1
+
+The goal is that nobody could tell the two apart, except that SExplorer is faster. This is what
+still gives it away, most noticeable first. Tick a box when it is done.
+
+**You would notice in the first minutes**
+
+- [ ] Drag a box over empty space to select several files
+- [ ] Shift+Delete to delete for good (today that is Ctrl+Delete)
+- [ ] Number order in names: `file2` before `file10`
+- [ ] Click a selected file's name once more to rename it
+- [ ] Ctrl + mouse wheel to change the icon size
+- [ ] The Share button
+- [ ] The Details pane (only the Preview pane exists)
+- [ ] The info box when the pointer rests on a file: type, size, date
+- [ ] Right-click on a tab: Close other tabs, Close tabs to the right, Duplicate tab
+- [ ] Drag a tab out into its own window, or into another window
+
+**Home, Gallery and the navigation pane**
+
+- [ ] Favorites and Shared lists, the Activity column and the Filter button on Home
+- [ ] A real Gallery: all photos by date (today it opens the Pictures folder)
+- [ ] Network inside SExplorer, with its folder tree (today it opens File Explorer)
+- [ ] Phones, cameras and Control Panel inside SExplorer (today they open File Explorer)
+- [ ] Libraries, Linux and "Show all folders" in the navigation pane
+
+**Files and folders**
+
+- [ ] OneDrive: the cloud and tick icons and the Status column
+- [ ] Rename several selected files at once
+- [ ] Every column Windows has (Dimensions, Length, Artists and so on)
+- [ ] The filter arrow on each column header
+- [ ] View > Show: Navigation pane, Item check boxes and File name extensions
+- [ ] Working previews: play a video, scroll a PDF, view Office files (today it shows a picture of
+      the first page or frame)
+- [ ] Drag with the right mouse button, with its "Copy here / Move here" menu
+- [ ] Map network drive and the other rarer commands in See more
+
+**Search**
+
+- [ ] Search inside files, not only their names
+- [ ] Windows' search index, filters such as `kind:` and `date:`, and Search options
+- [ ] Search from This PC across every drive, and from Home
+
+**Around the app**
+
+- [ ] The window in your Windows language (its buttons and menus are English only)
+- [ ] Windows' high contrast themes
+- [ ] Tested with Narrator, touch and pen
+- [ ] Pinned and recent folders when you right-click the taskbar icon
+- [ ] "Show in folder" from every app highlights the file, not only opens its folder
+- [ ] Win+E while an app running as administrator is in front
+
+**What Windows does not allow**
+
+- The Open and Save windows inside other apps belong to Windows and stay as they are.
+- The desktop and the taskbar are also part of File Explorer. SExplorer replaces its windows, so
+  File Explorer keeps running behind it.
+- A folder that only File Explorer can open first, such as the Recycle Bin on the desktop, takes
+  about a second to appear.
 
 ## Get it (portable, no admin rights)
 
