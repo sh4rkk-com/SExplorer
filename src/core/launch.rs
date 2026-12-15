@@ -260,6 +260,11 @@ pub fn acquire_or_forward(
     }
 }
 
+pub fn is_quit_request(lparam: LPARAM) -> bool {
+    let data = unsafe { (lparam.0 as *const COPYDATASTRUCT).as_ref() };
+    data.is_some_and(|data| data.dwData == COPYDATA_QUIT_ID)
+}
+
 pub fn receive_copydata(lparam: LPARAM) -> bool {
     let data = unsafe { (lparam.0 as *const COPYDATASTRUCT).as_ref() };
     let Some(data) = data else { return false };

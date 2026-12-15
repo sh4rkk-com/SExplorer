@@ -4,7 +4,7 @@ use crate::core::indexer::{
     WindowSizeMode, load_app_settings, save_app_settings, save_window_position,
     save_window_was_maximized,
 };
-use crate::core::launch::receive_copydata;
+use crate::core::launch::{is_quit_request, receive_copydata};
 use crate::gui::icon_system::AppIcon;
 use crate::gui::theme::ThemePalette;
 use crate::gui::utils::clickable_windows_icon;
@@ -607,6 +607,14 @@ unsafe extern "system" fn custom_wndproc(
         },
 
         WM_COPYDATA => {
+            /* A parked window is hidden and draws no frames, so nothing would act on
+            a quit request there. Parking already saved everything: end here. */
+            if is_quit_request(lparam)
+                && RESIDENT.load(Ordering::Acquire)
+                && !unsafe { IsWindowVisible(hwnd) }.as_bool()
+            {
+                std::process::exit(0);
+            }
             if receive_copydata(lparam) {
                 request_repaint();
                 LRESULT(1)
