@@ -106,7 +106,9 @@ impl Default for SidebarState {
             favorites: vec![],
             dragging_favorite: None,
             item_clicked: None,
-            sidebar_default_width: 190.0,
+            sidebar_default_width: crate::core::shell_settings::explorer_nav_pane_sizer()
+                .and_then(|sizer| crate::gui::explorer_style::nav_pane_width_from(&sizer))
+                .unwrap_or(crate::gui::explorer_style::NAV_PANE_WIDTH),
             cached_drives: Vec::new(),
             last_drive_refresh: now.checked_sub(Duration::from_secs(60)).unwrap_or(now),
             non_ntfs_popup_path: None,

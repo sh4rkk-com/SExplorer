@@ -1,3 +1,5 @@
 @echo off
-rem Runs the latest SExplorer build without changing any Windows settings.
-start "" "C:\Scripts\SExplorer-target\fast\SExplorer.exe" %*
+rem Opens the last build.
+set "CARGO_TARGET_DIR=%~dp0..\target"
+if exist "%~dp0local.bat" call "%~dp0local.bat"
+start "" "%CARGO_TARGET_DIR%\fast\SExplorer.exe" %*

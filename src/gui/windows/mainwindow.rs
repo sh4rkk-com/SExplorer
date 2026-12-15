@@ -643,11 +643,7 @@ impl eframe::App for MainWindow {
         if pointer_over_background {
             /* One wheel notch moves Windows' "lines per notch" setting worth of rows,
             as in File Explorer; egui's own step is one line_scroll_speed. */
-            let row = if xs::compact_view() {
-                xs::ROW_HEIGHT_COMPACT
-            } else {
-                xs::ROW_HEIGHT_NORMAL
-            };
+            let row = xs::density().details_row;
             let step = ui
                 .ctx()
                 .options(|o| o.input_options.line_scroll_speed)
@@ -721,15 +717,16 @@ impl eframe::App for MainWindow {
                     full.min,
                     egui::vec2(full.width(), xs::TAB_STRIP_HEIGHT),
                 );
-                /* Everything below the tab strip is opaque; the strip itself may be Mica. */
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_max(egui::pos2(full.left(), tab_rect.bottom()), full.max),
-                    0.0,
-                    xc.content,
-                );
                 let nav_rect = egui::Rect::from_min_size(
                     egui::pos2(full.left(), tab_rect.bottom()),
                     egui::vec2(full.width(), xs::NAV_ROW_HEIGHT),
+                );
+                /* Everything below the navigation row is opaque; it and the tab strip may
+                show Mica. */
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(full.left(), nav_rect.bottom()), full.max),
+                    0.0,
+                    xc.content,
                 );
                 let cmd_rect = egui::Rect::from_min_size(
                     egui::pos2(full.left(), nav_rect.bottom()),

@@ -111,3 +111,17 @@ fn a_forwarded_folder_that_no_longer_exists_is_dropped() {
     let gone = std::env::temp_dir().join("sexplorer-no-such-folder-7c2e");
     assert_eq!(decode_paths(&encode_paths(&[gone])), Vec::<PathBuf>::new());
 }
+
+#[test]
+fn default_switches_are_read() {
+    let read = |arg: &str| parse_args(["SExplorer.exe", arg]).unwrap().set_default;
+    assert_eq!(read("--make-default"), Some(true));
+    assert_eq!(read("--undo-default"), Some(false));
+    assert_eq!(read("--new-window"), None);
+}
+
+#[test]
+fn a_quoted_drive_root_survives_windows_argument_rules() {
+    let options = parse_args(["SExplorer.exe", "C:\""]).unwrap();
+    assert_eq!(options.paths, vec![PathBuf::from("C:\\")]);
+}

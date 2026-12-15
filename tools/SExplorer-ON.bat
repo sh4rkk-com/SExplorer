@@ -1,38 +1,20 @@
 @echo off
-rem SExplorer switch: ON
-rem Copies the latest build to C:\Scripts\SExplorer-app and makes Windows open folders in it.
-rem Changes only your own user keys (HKCU), including a sign-in entry that starts it hidden. Run SExplorer-OFF.bat to go back to File Explorer.
-
-set "SRC=C:\Scripts\SExplorer-target\fast\SExplorer.exe"
-set "APP=C:\Scripts\SExplorer-app"
-set "EXE=%APP%\SExplorer.exe"
-
+rem Copies the last build to its own folder and makes Windows open folders and Win+E in it.
+rem Changes only your own Windows user. SExplorer-OFF.bat goes back to File Explorer.
+set "CARGO_TARGET_DIR=%~dp0..\target"
+set "APP=%LOCALAPPDATA%\Programs\SExplorer"
+if exist "%~dp0local.bat" call "%~dp0local.bat"
+set "SRC=%CARGO_TARGET_DIR%\fast\SExplorer.exe"
 if not exist "%SRC%" (
   echo Build not found: %SRC%
   pause
   exit /b 1
 )
 if not exist "%APP%" mkdir "%APP%"
-rem SExplorer stays in memory after its window closes; stop that copy so the exe can be replaced.
-powershell -NoProfile -Command "Get-Process SExplorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq 'C:\Scripts\SExplorer-app\SExplorer.exe' } | Stop-Process -Force"
-timeout /t 1 /nobreak >nul
-copy /y "%SRC%" "%EXE%" >nul || (echo Could not copy. Close SExplorer first. & pause & exit /b 1)
-
-rem Win+E and "This PC" shortcuts
-reg add "HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command" /ve /d "\"%EXE%\"" /f >nul
-reg add "HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command" /v DelegateExecute /d "" /f >nul
-
-rem Folders and drives opened from the desktop, other apps and Run
-reg add "HKCU\Software\Classes\Directory\shell" /ve /d "sexplorer" /f >nul
-reg add "HKCU\Software\Classes\Directory\shell\sexplorer" /ve /d "Open in SExplorer" /f >nul
-reg add "HKCU\Software\Classes\Directory\shell\sexplorer\command" /ve /d "\"%EXE%\" \"%%1\"" /f >nul
-reg add "HKCU\Software\Classes\Drive\shell" /ve /d "sexplorer" /f >nul
-reg add "HKCU\Software\Classes\Drive\shell\sexplorer" /ve /d "Open in SExplorer" /f >nul
-reg add "HKCU\Software\Classes\Drive\shell\sexplorer\command" /ve /d "\"%EXE%\" \"%%1\"" /f >nul
-
-rem Start it hidden at sign-in, so the first window of the day opens instantly too
-reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v SExplorer /d "\"%EXE%\" --background" /f >nul
-start "" "%EXE%" --background
-
+rem The copy in memory locks the exe it runs from.
+"%SRC%" --quit
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Stop-Parked-SExplorer.ps1" "%APP%\SExplorer.exe"
+copy /y "%SRC%" "%APP%\SExplorer.exe" >nul || (echo Could not copy. Close SExplorer first. & pause & exit /b 1)
+"%APP%\SExplorer.exe" --make-default
 echo SExplorer is ON. Press Win+E to try it.
 pause

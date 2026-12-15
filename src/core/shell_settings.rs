@@ -291,9 +291,114 @@ pub fn perceived_kind(path: &Path) -> PerceivedKind {
     value
 }
 
-/* The name Explorer shows for an item: shortcut extensions dropped. */
+pub fn subkeys(root: HKEY, key: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut handle = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(root, &HSTRING::from(key), None, KEY_READ, &mut handle).is_err() {
+            return names;
+        }
+        loop {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            let status = RegEnumKeyExW(
+                handle,
+                names.len() as u32,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            );
+            if status.is_err() {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&name[..len as usize]));
+        }
+        let _ = RegCloseKey(handle);
+    }
+    names
+}
+
+/* Plain text as it is, or the text behind an "@{package?ms-resource://...}" reference. */
+pub fn resolve_resource_string(text: &str) -> Option<String> {
+    if !text.starts_with('@') {
+        return Some(text.to_string()).filter(|t| !t.is_empty() && !t.starts_with("ms-resource"));
+    }
+    let mut buffer = [0u16; 256];
+    unsafe {
+        windows::Win32::UI::Shell::SHLoadIndirectString(&HSTRING::from(text), &mut buffer, None)
+    }
+    .ok()?;
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..len])).filter(|t| !t.is_empty())
+}
+
+pub fn explorer_nav_pane_sizer() -> Option<Vec<u8>> {
+    let mut data = vec![0u8; 64];
+    let mut size = data.len() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Modules\\GlobalSettings\\Sizer",
+            ),
+            &HSTRING::from("PageSpaceControlSizer"),
+            windows::Win32::System::Registry::RRF_RT_REG_BINARY,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok().then(|| {
+        data.truncate(size as usize);
+        data
+    })
+}
+
+/* Explorer's "File name extensions" switch, read again now and then because SExplorer
+stays in memory while people change it. Windows hides them until told otherwise. */
+fn hides_known_extensions() -> bool {
+    static CACHE: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    let Ok(mut cache) = CACHE.lock() else {
+        return false;
+    };
+    if let Some((read, hidden)) = *cache
+        && read.elapsed().as_secs() < 2
+    {
+        return hidden;
+    }
+    let hidden = read_dword(HKEY_CURRENT_USER, EXPLORER_ADVANCED, "HideFileExt") != Some(0);
+    *cache = Some((std::time::Instant::now(), hidden));
+    hidden
+}
+
+fn is_registered_type(path: &Path) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext = format!(".{}", ext.to_ascii_lowercase());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(map) = cache.lock()
+        && let Some(&hit) = map.get(&ext)
+    {
+        return hit;
+    }
+    let registered = read_string(HKEY_CLASSES_ROOT, &ext, "").is_some_and(|p| !p.is_empty());
+    if let Ok(mut map) = cache.lock() {
+        map.insert(ext, registered);
+    }
+    registered
+}
+
+/* The name Explorer shows for an item: shortcut extensions are always dropped, known
+ones when Windows is set to hide them. */
 pub fn display_name(name: &str, path: &Path, is_dir: bool) -> String {
-    if !is_dir && never_shows_extension(path) {
+    if !is_dir
+        && (never_shows_extension(path) || (hides_known_extensions() && is_registered_type(path)))
+    {
         if let Some(stem) = Path::new(name).file_stem().and_then(|s| s.to_str()) {
             return stem.to_string();
         }
@@ -596,7 +701,7 @@ pub fn start_shortcut_wizard(dir: &Path) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-fn expand_env(text: &str) -> String {
+pub(crate) fn expand_env(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find('%') {

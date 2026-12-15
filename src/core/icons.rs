@@ -408,7 +408,11 @@ pub fn icon_rgba_at_size(path: &Path, size: u32) -> Option<(Vec<u8>, u32, u32)> 
     }
 }
 
-fn icon_resource_rgba(file: &HSTRING, index: i32, size: u32) -> Option<(Vec<u8>, u32, u32)> {
+pub(crate) fn icon_resource_rgba(
+    file: &HSTRING,
+    index: i32,
+    size: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
     use windows::Win32::UI::Shell::SHDefExtractIconW;
     unsafe {
         let mut large = HICON::default();

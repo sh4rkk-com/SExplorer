@@ -1,8 +1,8 @@
 @echo off
-rem Rebuilds SExplorer (about 20 s after the first build).
+rem Rebuilds SExplorer. Create tools\local.bat to set your own CARGO_TARGET_DIR.
 cd /d "%~dp0.."
-rem Build output stays outside OneDrive.
-set "CARGO_TARGET_DIR=C:\Scripts\SExplorer-target"
+set "CARGO_TARGET_DIR=%CD%\target"
+if exist "%~dp0local.bat" call "%~dp0local.bat"
 rem SExplorer stays in memory after its window closes, which locks the exe. Ask it to quit; if
 rem only the hidden copy is left after that, end it. An open window is left alone.
 set "EXE=%CARGO_TARGET_DIR%\fast\SExplorer.exe"

@@ -76,6 +76,8 @@ pub struct LaunchOptions {
     pub new_window: bool,
     pub background: bool,
     pub quit: bool,
+    /* Some(true) makes SExplorer the default for folders, Some(false) undoes it. */
+    pub set_default: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -209,6 +211,10 @@ where
             options.background = true;
         } else if !after_double_dash && arg == "--quit" {
             options.quit = true;
+        } else if !after_double_dash && arg == "--make-default" {
+            options.set_default = Some(true);
+        } else if !after_double_dash && arg == "--undo-default" {
+            options.set_default = Some(false);
         } else if !after_double_dash && arg.starts_with('-') {
             return Err(LaunchError::UnknownOption(arg));
         } else if !arg.is_empty() {
@@ -450,6 +456,11 @@ fn forward_paths(paths: &[PathBuf]) -> Result<(), LaunchError> {
 
 pub fn normalize_path(path: PathBuf) -> PathBuf {
     let value = path.to_string_lossy();
+
+    /* Windows opens a drive with "C:\", where \" reads as an escaped quote. */
+    if let Some(root) = value.strip_suffix('"') {
+        return normalize_path(PathBuf::from(format!("{root}\\")));
+    }
 
     if value.eq_ignore_ascii_case(MY_PC_PATH)
         || value.eq_ignore_ascii_case("file:\\")

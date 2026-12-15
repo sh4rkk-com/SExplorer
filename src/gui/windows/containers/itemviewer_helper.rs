@@ -79,13 +79,8 @@ pub fn compute_layout(
     is_recycle_bin_view: bool,
     palette: &ThemePalette,
 ) -> ItemViewerLayout {
-    // SExplorer: File Explorer's Details rows (compact 21 px, normal 30 px), 16 px icons.
     let _ = palette;
-    let row_height = if crate::gui::explorer_style::compact_view() {
-        crate::gui::explorer_style::ROW_HEIGHT_COMPACT
-    } else {
-        crate::gui::explorer_style::ROW_HEIGHT_NORMAL
-    };
+    let row_height = crate::gui::explorer_style::density().details_row;
 
     ItemViewerLayout {
         row_height,
@@ -412,6 +407,12 @@ pub fn handle_context_menu_actions(
         ));
         ui.close();
     }
+    crate::gui::windows::containers::explorer_chrome::draw_app_commands(
+        ui,
+        &xc,
+        &context_paths,
+        crate::core::app_commands::Place::Items,
+    );
     win11_menu_separator(ui, &xc);
     let has_native = hwnd.is_some() && explorer_state.windows_context_menu_cache.is_some();
     if win11_menu_item(
@@ -1635,8 +1636,14 @@ fn draw_header_cell(
                 xc.text_detail,
             );
         } else {
+            let inset = match column {
+                ItemViewerHeaderColumn::Name => {
+                    crate::gui::explorer_style::density().name_header_inset
+                }
+                _ => 0.0,
+            };
             ui.painter().text(
-                egui::pos2(cell.left() + 6.0, cell.top() + 12.0),
+                egui::pos2(cell.left() + 6.0 + inset, cell.top() + 12.0),
                 egui::Align2::LEFT_CENTER,
                 &label,
                 crate::gui::explorer_style::text_font(),

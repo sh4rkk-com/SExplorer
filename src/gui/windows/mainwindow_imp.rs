@@ -3032,6 +3032,16 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                 crate::gui::windows::containers::grouping::set_group_by_for(&view.nav.current, by);
                 view.item_viewer_filter_state.dirty = true;
             }
+            ItemViewerAction::ShowFolderShellMenu(dir) => {
+                if let Some(hwnd) = explorer.hwnd
+                    && let Ok(menu) =
+                        crate::gui::windows::shell_context_menu::ShellContextMenu::for_background(
+                            &dir, hwnd,
+                        )
+                {
+                    let _ = menu.show_native(hwnd);
+                }
+            }
             ItemViewerAction::ShowShellMenu(path) => {
                 if let Some(hwnd) = explorer.hwnd
                     && let Ok(menu) =

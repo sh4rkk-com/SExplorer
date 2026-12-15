@@ -1,25 +1,28 @@
 <h1 align="center">SExplorer</h1>
 
 <p align="center">
-  <b>A 1:1 recreation of the Windows 11 File Explorer, open source and yours to change.</b>
+  <b>A 1:1 recreation of the Windows 11 File Explorer in Rust, open source and yours to change.</b>
 </p>
 
 <p align="center">
-  SExplorer looks and works exactly like the File Explorer you already use, built on the fast
-  Rust engine of <a href="https://github.com/mtucciarone/EdenExplorer">EdenExplorer</a>.
+  SExplorer looks and works like the File Explorer you already use. It is a fork of
+  <a href="https://github.com/mtucciarone/EdenExplorer">EdenExplorer</a> and runs on its fast Rust engine.
   Because every pixel of it is open code, you can edit it, restyle it and add your own features.
 </p>
 
 ## Side by side
 
 Windows 11 File Explorer on the left, SExplorer on the right, same window size and folder.
-Over 90% of the pixels are identical in every view.
 
 ![Home, dark theme](docs/screenshots/compare-home-dark.png)
 ![A folder in Details view, dark theme](docs/screenshots/compare-folder-dark.png)
 ![This PC, dark theme](docs/screenshots/compare-thispc-dark.png)
 ![A folder, light theme](docs/screenshots/compare-folder-light.png)
 ![Home, light theme](docs/screenshots/compare-home-light.png)
+
+Compact view changes the whole window, the navigation pane included, the same way it does in Explorer:
+
+![A folder with Compact view on](docs/screenshots/compare-folder-compact.png)
 
 ## Why
 
@@ -34,10 +37,6 @@ relearn, nothing to install: download the zip and run `SExplorer.exe`, no admin 
   customise yourself.
 - **SExplorer+** (coming later): a custom edition with many more features on top of the
   Explorer look.
-- **SExplorer Troll**: a harmless prank edition that looks exactly like the normal Explorer,
-  for messing with your friends. Every time they press Refresh, one more file vanishes from
-  the list and stays gone. Files are only hidden on screen, never touched on disk; restart the
-  app or press Ctrl+Shift+F5 to bring them all back. Not part of this repository.
 
 ## What matches Windows 11 File Explorer
 
@@ -50,22 +49,49 @@ relearn, nothing to install: download the zip and run `SExplorer.exe`, no admin 
 - Details view columns, the column header menu, grouping and the status bar
 - Drag and drop with Explorer's move / copy rules, drag image and "Move to" label
 - Undo (Ctrl+Z) and Redo (Ctrl+Y) for copy, move, rename and delete
-- Your Windows file icons, shell context menus, progress and conflict dialogs
+- Right-click entries added by your apps (Blip, WinRAR, VS Code, PowerToys and so on), and the
+  classic menu under "Show more options"
+- Compact view, following the Windows setting
+- Your Windows file icons, progress and conflict dialogs
 
 Layouts were measured against Windows 11 Explorer pixel by pixel.
 
-## Running it
+Not there yet: the Favorites and Shared lists and the Activity column on Home, and the Filter button.
 
-Download the portable zip from Releases, unzip it anywhere and double-click `SExplorer.exe`.
-No install and no admin rights; settings are kept in `%LOCALAPPDATA%\SExplorer`.
+## Get it (portable, no admin rights)
 
-Like File Explorer, SExplorer stays in memory after you close its window, using about 15 MB
-and no CPU, so the next window opens instantly. `SExplorer.exe --quit` ends it.
+1. Download `SExplorer-v1.0.0-portable.zip` from [Releases](../../releases).
+2. Unzip it somewhere it can stay, for example `Documents\SExplorer`.
+3. Double-click `SExplorer.exe`.
 
-## Using it as your default
+There is nothing to install. Windows may say "Windows protected your PC" the first time, because
+this is a new app: choose **More info**, then **Run anyway**.
 
-`tools\SExplorer-ON.bat` makes Windows open folders (and Win+E) in SExplorer for your user
-account only. `tools\SExplorer-OFF.bat` switches back to File Explorer.
+Settings are kept in `%LOCALAPPDATA%\SExplorer`. Like File Explorer, SExplorer stays in memory
+after you close its window, so the next one opens instantly. `SExplorer.exe --quit` ends it.
+
+## Replace File Explorer with it
+
+None of this needs admin rights. It changes only your own Windows user and you can undo it.
+
+| What you want | What to do |
+| --- | --- |
+| **Folders and drives open in SExplorer** | Double-click `Make SExplorer my default.bat` in the unzipped folder |
+| **Win+E opens SExplorer** | The same file does this too |
+| **Ready right after you sign in** | The same file does this too |
+| **The taskbar icon** | Open SExplorer, right-click its taskbar icon, **Pin to taskbar**. Then right-click the old File Explorer icon, **Unpin from taskbar** |
+| **Go back to File Explorer** | Double-click `Go back to File Explorer.bat` |
+
+Moving or deleting the SExplorer folder? Run `Go back to File Explorer.bat` first, and the other
+one again from the new place.
+
+The same two switches as commands: `SExplorer.exe --make-default` and `SExplorer.exe --undo-default`.
+
+### What about the Open and Save windows inside apps?
+
+Those stay the Windows ones. They are part of Windows itself, not of File Explorer, and Windows has
+no setting to swap them for another app. "Show in folder" buttons may also still open File Explorer
+in apps that ask for it by name.
 
 ## Building and customising
 
@@ -75,13 +101,16 @@ Install Rust, then:
 cargo build --release
 ```
 
+`tools\SExplorer-ON.bat` and `tools\SExplorer-OFF.bat` make your own build the default and undo it.
+`tools\Package-Release.ps1` builds the portable zip.
+
 The Explorer look lives in `src/gui/explorer_style.rs` (sizes, colours, icons) and
 `src/gui/windows/containers/explorer_chrome.rs` (toolbar, address bar, navigation pane, menus).
 Start there to restyle it.
 
 ## Credits
 
-SExplorer is based on [EdenExplorer](https://github.com/mtucciarone/EdenExplorer) by
+SExplorer is a fork of [EdenExplorer](https://github.com/mtucciarone/EdenExplorer) by
 Matthew Tucciarone, released under the MIT licence. Eden's original README is kept in
 [EDEN-README.md](EDEN-README.md).
 

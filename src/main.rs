@@ -34,6 +34,10 @@ fn main() -> eframe::Result<()> {
         }
     };
 
+    if let Some(on) = launch_options.set_default {
+        std::process::exit(if apply_default(on) { 0 } else { 1 });
+    }
+
     if launch_options.quit {
         crate::core::launch::request_quit();
         return Ok(());
@@ -188,6 +192,24 @@ fn low_latency_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         wgpu_setup: WgpuSetup::CreateNew(setup),
         ..Default::default()
     }
+}
+
+/* Also starts the copy that waits in memory, or ends it, so the change counts at once. */
+fn apply_default(on: bool) -> bool {
+    if !on {
+        crate::core::default_app::turn_off();
+        crate::core::launch::request_quit();
+        return true;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    if let Err(err) = crate::core::default_app::turn_on(&exe) {
+        eprintln!("Could not make SExplorer the default: {err}");
+        return false;
+    }
+    let _ = std::process::Command::new(exe).arg("--background").spawn();
+    true
 }
 
 fn show_launch_error(error: &LaunchError) {

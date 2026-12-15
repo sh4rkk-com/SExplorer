@@ -331,6 +331,88 @@ pub(crate) fn new_menu_items(
     }
 }
 
+/* The rows installed apps add to Windows 11's menu, after a separator of their own. They
+appear as each app answers. */
+pub(crate) fn draw_app_commands(
+    ui: &mut egui::Ui,
+    c: &ExplorerColors,
+    paths: &[PathBuf],
+    place: crate::core::app_commands::Place,
+) {
+    let ctx = ui.ctx().clone();
+    let commands =
+        crate::core::app_commands::commands_for(paths, place, move || ctx.request_repaint());
+    /* The folder background menu already has a Terminal row of its own. */
+    let has_own_row = |label: &str| {
+        place == crate::core::app_commands::Place::FolderBackground && label == "Open in Terminal"
+    };
+    let rows: Vec<_> = commands
+        .iter()
+        .filter(|command| !has_own_row(&command.label))
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    menu_separator(ui, c);
+    for command in rows {
+        let id = egui::Id::new(("sx_app_command", &command.label));
+        draw_app_command(ui, c, command, id);
+    }
+}
+
+fn draw_app_command(
+    ui: &mut egui::Ui,
+    c: &ExplorerColors,
+    command: &crate::core::app_commands::AppCommand,
+    id: egui::Id,
+) {
+    const FALLBACK: char = '\u{E74C}';
+    let icon = command.icon_rgba.as_ref().map(|(w, h, pixels)| {
+        ui.ctx()
+            .data_mut(|d| d.get_temp::<egui::TextureHandle>(id))
+            .unwrap_or_else(|| {
+                let texture = ui.ctx().load_texture(
+                    format!("sx_app_command_{}", command.label),
+                    egui::ColorImage::from_rgba_unmultiplied([*w, *h], pixels),
+                    egui::TextureOptions::LINEAR,
+                );
+                ui.ctx().data_mut(|d| d.insert_temp(id, texture.clone()));
+                texture
+            })
+    });
+    if command.children.is_empty() {
+        ui.add_enabled_ui(command.enabled, |ui| {
+            if menu_icon_item(ui, c, icon, FALLBACK, &command.label) && command.enabled {
+                crate::core::app_commands::run(command);
+                ui.close();
+            }
+        });
+        return;
+    }
+    let row = submenu_row(
+        ui,
+        c,
+        icon.is_none().then_some(FALLBACK),
+        &command.label,
+        18.0,
+    );
+    if let Some(icon) = icon {
+        let center = pos2(row.rect.left() + 18.0, row.rect.center().y);
+        ui.painter().image(
+            icon.id(),
+            Rect::from_center_size(center, Vec2::splat(16.0)),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+    let key = format!("sx_app_submenu_{}", command.label);
+    submenu(ui, &row, c, &key, |ui| {
+        for child in &command.children {
+            draw_app_command(ui, c, child, id.with(&child.label));
+        }
+    });
+}
+
 /* Explorer's pin: the outline glyph carries the needle, the filled one the head. */
 fn paint_pin(painter: &egui::Painter, rect: Rect, size: f32, color: Color32) {
     paint_glyph(painter, rect, glyph::PIN_OUTLINE, size, color);
@@ -1384,6 +1466,7 @@ fn draw_address_bar(
         vec2(16.0, 16.0),
     );
     let crumbs = build_crumbs(&view.nav.current);
+    let is_home = view.nav.current == Path::new(MY_HOME_PATH);
     if view.nav.is_recycle_bin() {
         icon_image(
             &painter,
@@ -1393,8 +1476,9 @@ fn draw_address_bar(
             icon_rect,
         );
     } else {
-        // Explorer draws a monochrome "This PC" glyph here.
-        paint_glyph(&painter, icon_rect, '\u{E7F4}', 16.0, c.text);
+        // Explorer draws a monochrome "This PC" or house glyph here.
+        let place = if is_home { '\u{E80F}' } else { '\u{E7F4}' };
+        paint_glyph(&painter, icon_rect, place, 16.0, c.text);
     }
 
     // Fit crumbs: drop leading ones until they fit.
@@ -1466,7 +1550,7 @@ fn draw_address_bar(
         let resp = ui.interact(r, ui.id().with(("sx_crumb", tab_id, i)), Sense::click());
         button_fill(ui, &resp, r, c, c.input_surface);
         painter.text(
-            pos2(r.left() + PAD, r.center().y),
+            pos2(r.left() + PAD, r.center().y - 1.0),
             Align2::LEFT_CENTER,
             &cr.label,
             xs::address_font(),
@@ -1479,6 +1563,9 @@ fn draw_address_bar(
             action.nav_to = None;
         }
         x += widths[i];
+        if is_home {
+            continue;
+        }
         let chev = Rect::from_min_size(
             pos2(x, rect.top() + 4.0),
             vec2(CHEVRON_W, rect.height() - 8.0),
@@ -1819,7 +1906,8 @@ pub fn draw_command_bar(
 
     // "New" dropdown
     let new_rect = Rect::from_min_size(pos2(rect.left() + 8.0, cy - 16.0), vec2(81.0, 32.0));
-    let new_enabled = !is_recycle && !is_root;
+    let is_home = view.nav.current == Path::new(MY_HOME_PATH);
+    let new_enabled = !is_recycle && !is_root && !is_home;
     let new_resp = labeled_button(
         ui,
         new_rect,
@@ -1909,7 +1997,7 @@ pub fn draw_command_bar(
         glyph::SORT,
         "Sort",
         true,
-        true,
+        !is_home,
         ("sx_cmd_sort",),
     );
     let group_by = crate::gui::windows::containers::grouping::group_by_for(&view.nav.current);
@@ -2497,16 +2585,12 @@ pub fn draw_nav_pane(
     drop_targets: &mut crate::gui::dragdrop::DropTargets,
 ) -> SidebarAction {
     let mut action = SidebarAction::default();
-    /* Explorer ends the pane with a 17 px scrollbar strip and a 4 px divider; the rows
-    and their scrollbar stay left of the divider. */
+    let density = xs::density();
+    /* Explorer ends the pane with a 4 px divider; the rows and their scrollbar stay
+    left of it. */
     let full = rect;
     let rect = Rect::from_min_max(full.min, pos2(full.right() - 4.0, full.bottom()));
     ui.painter_at(rect).rect_filled(rect, 0.0, c.content);
-    ui.painter_at(full).rect_filled(
-        Rect::from_min_max(pos2(rect.right() - 17.0, full.top()), rect.right_bottom()),
-        0.0,
-        c.nav_track,
-    );
     for (i, color) in c.nav_split.iter().enumerate() {
         let x = rect.right() + i as f32;
         ui.painter_at(full).rect_filled(
@@ -2624,6 +2708,20 @@ pub fn draw_nav_pane(
         external: Some(SHELL_NETWORK),
     });
 
+    let rows_height = density.nav_top + 8.0 + entries.len() as f32 * density.nav_row;
+    let track = if rows_height > rect.height() {
+        xs::NAV_SCROLLBAR_WIDTH
+    } else {
+        0.0
+    };
+    if track > 0.0 {
+        ui.painter_at(full).rect_filled(
+            Rect::from_min_max(pos2(rect.right() - track, full.top()), rect.right_bottom()),
+            0.0,
+            c.nav_track,
+        );
+    }
+
     let pane_hovered = ui.rect_contains_pointer(rect);
     let mut pending_toggle: Option<NavToggle> = None;
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -2632,18 +2730,20 @@ pub fn draw_nav_pane(
             .id_salt("sx_nav_pane")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_space(3.0);
+                ui.add_space(density.nav_top);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (idx, entry) in entries.iter().enumerate() {
                     match entry {
                         NavEntry::Divider => {
-                            /* Measured on Explorer: a 24 px gap with the line on its 14th
-                            pixel row, from 11 px in to 26 px before the pane divider. */
-                            let (r, _) =
-                                ui.allocate_exact_size(vec2(rect.width(), 24.0), Sense::hover());
+                            /* A gap one row high; its line runs from 11 px in to 9 px before
+                            the scrollbar strip or the pane divider. */
+                            let (r, _) = ui.allocate_exact_size(
+                                vec2(rect.width(), density.nav_row),
+                                Sense::hover(),
+                            );
                             ui.painter().hline(
-                                rect.left() + 11.0..=rect.right() - 26.0,
-                                r.top().round() + 13.5,
+                                rect.left() + 11.0..=rect.right() - track - 9.0,
+                                r.top().round() + density.nav_divider_line,
                                 Stroke::new(1.0, c.nav_divider),
                             );
                         }
@@ -2658,7 +2758,7 @@ pub fn draw_nav_pane(
                             external,
                         } => {
                             let (r, resp) = ui.allocate_exact_size(
-                                vec2(rect.width(), xs::NAV_PANE_ROW_HEIGHT),
+                                vec2(rect.width(), density.nav_row),
                                 Sense::click(),
                             );
                             /* Explorer's tree highlights the whole row, edge to edge,
@@ -2725,13 +2825,14 @@ pub fn draw_nav_pane(
                             } else if resp.hovered() {
                                 painter.rect_filled(row, 0.0, c.hover);
                             }
-                            /* Explorer indents each tree level by 8 px; its arrows are
-                            5 x 9 px, centred 13 px in at the top level. */
-                            let indent_x = *indent as f32 * 8.0;
+                            let indent_x = *indent as f32 * density.nav_indent;
                             if let Some(expanded) = expandable {
-                                if pane_hovered || *expanded {
+                                if pane_hovered || *expanded || density.nav_chevrons_always {
                                     let chev = Rect::from_center_size(
-                                        pos2(r.left() + 13.0 + indent_x, r.center().y),
+                                        pos2(
+                                            r.left() + density.nav_chevron_x + indent_x,
+                                            r.center().y,
+                                        ),
                                         vec2(16.0, 16.0),
                                     );
                                     paint_glyph(
@@ -2756,17 +2857,17 @@ pub fn draw_nav_pane(
                                 }
                             }
                             let icon_rect = Rect::from_min_size(
-                                pos2(r.left() + 28.0 + indent_x, r.center().y - 8.0),
+                                pos2(r.left() + density.nav_icon_x + indent_x, r.center().y - 8.0),
                                 vec2(16.0, 16.0),
                             );
                             icon_image(painter, icon_cache, icon_path, true, icon_rect);
                             let text_left = icon_rect.right() + 4.0;
-                            /* Explorer's pin is centred 25 px from the row's end and labels
-                            run to 10 px before it. */
+                            /* Explorer's pin is centred 8 px from the end of the row's free
+                            width and labels run to 10 px before it. */
                             let text_right = if *pinned {
-                                r.right() - 35.0
+                                r.right() - track - 18.0
                             } else {
-                                row.right() - 4.0
+                                row.right() - track - 4.0
                             };
                             let text = elide(ui, label, (text_right - text_left).max(0.0));
                             paint_text(
@@ -2778,7 +2879,7 @@ pub fn draw_nav_pane(
                             );
                             if *pinned {
                                 let pin = Rect::from_center_size(
-                                    pos2(r.right() - 25.0, r.center().y + 1.0),
+                                    pos2(r.right() - track - 8.0, r.center().y + 1.0),
                                     vec2(14.0, 14.0),
                                 );
                                 paint_pin(painter, pin, 10.0, c.nav_pin);
@@ -2976,6 +3077,12 @@ fn nav_context_menu(
         ]));
         ui.close();
     }
+    draw_app_commands(
+        ui,
+        c,
+        &[path.to_path_buf()],
+        crate::core::app_commands::Place::Items,
+    );
     menu_separator(ui, c);
     if menu_item(ui, c, Some('\u{E712}'), "Show more options", false, true) {
         action.show_more_options = Some(path.to_path_buf());
@@ -3113,9 +3220,17 @@ pub(crate) fn draw_background_menu(
         *action = Some(ItemViewerAction::OpenTerminal);
         ui.close();
     }
+    draw_app_commands(
+        ui,
+        c,
+        &[current_dir.to_path_buf()],
+        crate::core::app_commands::Place::FolderBackground,
+    );
     menu_separator(ui, c);
     if menu_item(ui, c, Some('\u{E712}'), "Show more options", false, true) {
-        *action = Some(ItemViewerAction::ShowShellMenu(current_dir.to_path_buf()));
+        *action = Some(ItemViewerAction::ShowFolderShellMenu(
+            current_dir.to_path_buf(),
+        ));
         ui.close();
     }
 }
@@ -3139,8 +3254,12 @@ pub fn draw_status_bar(
     painter.rect_filled(rect, 0.0, c.status_bar);
     let cy = rect.center().y;
     let fs = &view.item_viewer_filter_state;
+    let is_home = view.nav.current == Path::new(MY_HOME_PATH);
     /* Collapsed groups hide items from the list but not from the count. */
-    let count = if !fs.groups.is_empty() {
+    let count = if is_home {
+        crate::core::quick_access::items(ui.ctx()).len()
+            + crate::core::quick_access::recent_files(ui.ctx(), HOME_RECENT_LIMIT).len()
+    } else if !fs.groups.is_empty() {
         fs.groups.iter().map(|g| g.total).sum()
     } else if fs.cached_indices.is_empty() && !fs.active {
         view.files.len()
@@ -3204,6 +3323,10 @@ pub fn draw_status_bar(
         );
     }
 
+    if is_home {
+        return None;
+    }
+
     // View toggles (right): Details, Large icons.
     let mut out = None;
     for (i, (g, mode, tip)) in [
@@ -3258,6 +3381,36 @@ pub fn draw_status_bar(
 (48 px icon, name, usage bar, "X free of Y"). */
 /* Explorer's Home page: Quick access folders as tiles (name, location, pin),
 then the Recent files list. */
+/* Home's fixed layout, measured on Explorer from the content area's top left corner. */
+const HOME_RECENT_LIMIT: usize = 20;
+const HOME_HEADING_Y: f32 = 25.0;
+const HOME_HEADING_X: f32 = 48.0;
+const HOME_CHEVRON_X: f32 = 22.0;
+const HOME_TILE_PITCH: Vec2 = vec2(284.0, 60.0);
+const HOME_TILE_MIN_WIDTH: f32 = 200.0;
+const HOME_TILES_LEFT: f32 = 72.0;
+const HOME_HEADING_FONT: f32 = 14.0;
+
+fn home_columns(width: f32) -> usize {
+    let spare = HOME_TILE_PITCH.x - HOME_TILE_MIN_WIDTH;
+    (((width - HOME_TILES_LEFT + spare) / HOME_TILE_PITCH.x).floor() as usize).max(1)
+}
+
+fn recent_location(file: &Path) -> String {
+    let Some(parent) = file.parent() else {
+        return String::new();
+    };
+    if known_folder_roots().iter().any(|r| parent.starts_with(r)) {
+        build_crumbs(parent)
+            .iter()
+            .map(|crumb| crumb.label.as_str())
+            .collect::<Vec<_>>()
+            .join("\\")
+    } else {
+        parent.to_string_lossy().into_owned()
+    }
+}
+
 pub fn draw_home_page(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -3266,15 +3419,14 @@ pub fn draw_home_page(
 ) -> Option<crate::gui::windows::containers::enums::ItemViewerAction> {
     ui.painter_at(rect).rect_filled(rect, 0.0, c.content);
     /* Tall enough for every tile and recent row; the scroll area clips it. */
-    let qa_count = crate::core::quick_access::items(ui.ctx()).len();
-    let cols = (((rect.width() - 20.0) / 254.0).floor() as usize).max(1);
-    let recent_count = crate::core::quick_access::recent_files(ui.ctx(), 20).len();
-    let height = 20.0
-        + 20.0
-        + qa_count.div_ceil(cols).max(1) as f32 * 68.0
-        + 24.0
-        + 36.0
-        + recent_count as f32 * 30.0
+    let density = xs::density();
+    let tiles = crate::core::quick_access::items(ui.ctx()).len();
+    let recents = crate::core::quick_access::recent_files(ui.ctx(), HOME_RECENT_LIMIT).len();
+    let tile_rows = tiles.div_ceil(home_columns(rect.width())).max(1) as f32;
+    let height = 78.5
+        + tile_rows * HOME_TILE_PITCH.y
+        + density.recent_first_row
+        + recents as f32 * density.recent_row
         + 24.0;
     let mut action = None;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
@@ -3282,11 +3434,44 @@ pub fn draw_home_page(
         .id_salt("sx_home_scroll")
         .auto_shrink([false, false])
         .show(&mut child, |ui| {
-            let content = Rect::from_min_size(ui.max_rect().min, vec2(rect.width() - 12.0, height));
+            let content = Rect::from_min_size(ui.max_rect().min, vec2(rect.width(), height));
             ui.allocate_rect(content, Sense::hover());
             action = draw_home_contents(ui, content, rect, c, icon_cache);
         });
     action
+}
+
+fn home_section_toggle(ui: &mut egui::Ui, heading: Rect, key: &str, c: &ExplorerColors) -> bool {
+    let id = egui::Id::new(("sx_home_collapsed", key));
+    let mut collapsed: bool = ui.ctx().data_mut(|d| d.get_temp(id)).unwrap_or(false);
+    let resp = ui.interact(
+        heading,
+        ui.id().with(("sx_home_section", key)),
+        Sense::click(),
+    );
+    if resp.clicked() {
+        collapsed = !collapsed;
+        ui.ctx().data_mut(|d| d.insert_temp(id, collapsed));
+    }
+    let chevron = Rect::from_center_size(
+        pos2(heading.left() - 12.0 + HOME_CHEVRON_X, heading.center().y),
+        Vec2::splat(12.0),
+    );
+    if resp.hovered() {
+        ui.painter().rect_filled(heading, 4.0, c.hover);
+    }
+    paint_glyph(
+        ui.painter(),
+        chevron,
+        if collapsed {
+            glyph::CHEVRON_RIGHT
+        } else {
+            glyph::CHEVRON_DOWN
+        },
+        12.0,
+        c.text,
+    );
+    collapsed
 }
 
 fn draw_home_contents(
@@ -3297,104 +3482,79 @@ fn draw_home_contents(
     icon_cache: &IconCache,
 ) -> Option<crate::gui::windows::containers::enums::ItemViewerAction> {
     use crate::gui::windows::containers::enums::ItemViewerAction;
+    let density = xs::density();
     let mut action = None;
     let painter = ui.painter_at(visible);
+    let at = |x: f32, y: f32| pos2(rect.left() + x, rect.top() + y);
+    let heading_font = egui::FontId::proportional(HOME_HEADING_FONT);
+    let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
-    let section = |ui: &mut egui::Ui, y: f32, key: &str, label: &str| -> bool {
-        let id = egui::Id::new(("sx_home_collapsed", key));
-        let mut collapsed: bool = ui.ctx().data_mut(|d| d.get_temp(id)).unwrap_or(false);
-        let band = Rect::from_min_size(pos2(rect.left() + 4.0, y - 12.0), vec2(160.0, 24.0));
-        let resp = ui.interact(band, ui.id().with(("sx_home_section", key)), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(band, 4.0, c.hover);
-        }
-        if resp.clicked() {
-            collapsed = !collapsed;
-            ui.ctx().data_mut(|d| d.insert_temp(id, collapsed));
-        }
-        paint_glyph(
-            ui.painter(),
-            Rect::from_center_size(pos2(band.left() + 8.0, y), vec2(12.0, 12.0)),
-            if collapsed {
-                glyph::CHEVRON_RIGHT
-            } else {
-                glyph::CHEVRON_DOWN
-            },
-            8.0,
-            c.text_secondary,
-        );
-        ui.painter().text(
-            pos2(band.left() + 20.0, y),
+    let heading = Rect::from_min_size(at(12.0, HOME_HEADING_Y - 19.5), vec2(134.0, 38.0));
+    let tiles_collapsed = home_section_toggle(ui, heading, "qa", c);
+    /* Explorer's heading is semibold; drawing it twice half a pixel apart gives the
+    bundled Segoe UI that weight. */
+    for nudge in [0.0, 0.5] {
+        painter.text(
+            at(HOME_HEADING_X + nudge, HOME_HEADING_Y - 1.5),
             Align2::LEFT_CENTER,
-            label,
-            egui::FontId::proportional(xs::GROUP_HEADER_TEXT_SIZE),
-            c.group_header_text(),
+            "Quick access",
+            heading_font.clone(),
+            c.text,
         );
-        collapsed
-    };
+    }
 
-    let mut y = rect.top() + 20.0;
-    let qa = crate::core::quick_access::items(ui.ctx());
-    if !section(ui, y, "qa", "Quick access") {
-        const PITCH_X: f32 = 254.0;
-        const TILE_H: f32 = 64.0;
-        let cols = (((rect.width() - 20.0) / PITCH_X).floor() as usize).max(1);
-        for (i, item) in qa.iter().enumerate() {
-            let tile = Rect::from_min_size(
-                pos2(
-                    rect.left() + 8.0 + (i % cols) as f32 * PITCH_X,
-                    y + 20.0 + (i / cols) as f32 * (TILE_H + 4.0),
-                ),
-                vec2(PITCH_X - 8.0, TILE_H),
+    let tiles = crate::core::quick_access::items(ui.ctx());
+    let recent_y = if tiles_collapsed {
+        HOME_HEADING_Y + 42.0
+    } else {
+        let cols = home_columns(rect.width());
+        let onedrive = std::env::var_os("OneDrive").map(PathBuf::from);
+        for (i, item) in tiles.iter().enumerate() {
+            let origin = at(
+                HOME_TILES_LEFT + (i % cols) as f32 * HOME_TILE_PITCH.x,
+                (i / cols) as f32 * HOME_TILE_PITCH.y,
             );
+            let tile = Rect::from_min_size(origin + vec2(0.0, 48.0), vec2(276.0, 56.0));
             let resp = ui.interact(tile, ui.id().with(("sx_home_tile", i)), Sense::click());
             if resp.hovered() {
                 painter.rect_filled(tile, 4.0, c.hover);
             }
-            let icon_rect = Rect::from_min_size(
-                pos2(tile.left() + 8.0, tile.center().y - 24.0),
-                vec2(48.0, 48.0),
-            );
             if let Some(tex) = icon_cache.get(&item.path, true) {
-                painter.image(
-                    tex.id(),
-                    icon_rect,
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
+                let icon = Rect::from_center_size(origin + vec2(32.0, 76.0), Vec2::splat(48.0));
+                painter.image(tex.id(), icon, full_uv, Color32::WHITE);
             }
-            let tx = tile.left() + 64.0;
+            let text_x = origin.x + 68.0;
+            let text_room = (tile.right().min(rect.right()) - text_x - 8.0).max(0.0);
             paint_text(
                 &painter,
-                pos2(tx, tile.center().y - 9.0),
+                pos2(text_x, origin.y + 62.0),
                 Align2::LEFT_CENTER,
-                &item.name,
+                &elide(ui, &item.name, text_room),
                 c.text,
             );
-            let location = item
-                .path
-                .parent()
-                .map(shell_display_name)
-                .unwrap_or_default();
-            if item.pinned {
-                paint_pin(
-                    &painter,
-                    Rect::from_center_size(
-                        pos2(tx + 6.0, tile.center().y + 11.0),
-                        Vec2::splat(12.0),
-                    ),
-                    10.0,
-                    c.nav_pin,
-                );
-            }
-            let loc_x = if item.pinned { tx + 18.0 } else { tx };
-            painter.text(
-                pos2(loc_x, tile.center().y + 11.0),
+            let location = if onedrive
+                .as_ref()
+                .is_some_and(|root| item.path.starts_with(root))
+            {
+                item.path
+                    .parent()
+                    .map(shell_display_name)
+                    .unwrap_or_default()
+            } else {
+                "Stored locally".to_string()
+            };
+            paint_text(
+                &painter,
+                pos2(text_x, origin.y + 78.0),
                 Align2::LEFT_CENTER,
-                elide(ui, &location, tile.right() - loc_x - 8.0),
-                egui::FontId::proportional(12.0),
+                &elide(ui, &location, text_room),
                 c.text_secondary,
             );
+            if item.pinned {
+                let pin =
+                    Rect::from_center_size(pos2(text_x + 8.5, origin.y + 92.5), Vec2::splat(12.0));
+                paint_pin(&painter, pin, 10.0, c.nav_pin);
+            }
             let resp = resp.on_hover_text(item.path.to_string_lossy());
             if resp.double_clicked() {
                 action = Some(ItemViewerAction::Open(item.path.clone()));
@@ -3403,93 +3563,124 @@ fn draw_home_contents(
                 action = Some(ItemViewerAction::ShowShellMenu(item.path.clone()));
             }
         }
-        let rows = qa.len().div_ceil(cols).max(1);
-        y += 20.0 + rows as f32 * (TILE_H + 4.0) + 24.0;
-    } else {
-        y += 36.0;
+        let rows = tiles.len().div_ceil(cols).max(1) as f32;
+        78.5 + rows * HOME_TILE_PITCH.y
+    };
+
+    let heading = Rect::from_min_size(at(12.0, recent_y - 16.0), vec2(28.0, 32.0));
+    let recent_collapsed = home_section_toggle(ui, heading, "recent", c);
+    let pill = Rect::from_min_size(at(HOME_HEADING_X, recent_y - 15.5), vec2(90.0, 31.0));
+    let on_pill = c.on_icon_accent();
+    painter.rect_filled(pill, 15.5, c.icon_accent);
+    paint_glyph(
+        &painter,
+        Rect::from_center_size(pos2(pill.left() + 19.0, pill.center().y), Vec2::splat(16.0)),
+        '\u{E823}',
+        16.0,
+        on_pill,
+    );
+    painter.text(
+        pos2(pill.left() + 35.0, pill.center().y - 1.5),
+        Align2::LEFT_CENTER,
+        "Recent",
+        heading_font.clone(),
+        on_pill,
+    );
+    if recent_collapsed {
+        return action;
     }
 
-    if !section(ui, y, "recent", "Recent") {
-        let row_h = 30.0;
-        let header_y = y + 22.0;
-        let name_x = rect.left() + 12.0;
-        let date_x = rect.left() + (rect.width() * 0.45).max(260.0);
-        let loc_x = date_x + 170.0;
-        for (label, x) in [
-            ("Name", name_x),
-            ("Date accessed", date_x),
-            ("File location", loc_x),
-        ] {
+    /* Columns share the width like Explorer's; its compact rows give the location a
+    column of its own instead of a second line. */
+    const NAME_X: f32 = 80.0;
+    let room = (rect.width() - NAME_X).max(0.0);
+    let (date_x, location_x) = if density.recent_two_lines {
+        (NAME_X + room * 0.452, None)
+    } else {
+        (NAME_X + room * 0.357, Some(NAME_X + room * 0.564))
+    };
+    let columns = [
+        (NAME_X, Some("Name")),
+        (date_x, Some("Date accessed")),
+        (
+            location_x.unwrap_or_default(),
+            location_x.map(|_| "File location"),
+        ),
+    ];
+    for (x, label) in columns {
+        if let Some(label) = label {
             painter.text(
-                pos2(x, header_y),
+                at(x, recent_y + 49.0),
                 Align2::LEFT_CENTER,
                 label,
-                xs::text_font(),
-                c.text_detail,
-            );
-        }
-        let mut row_top = header_y + 14.0;
-        for (i, recent) in crate::core::quick_access::recent_files(ui.ctx(), 20)
-            .iter()
-            .enumerate()
-        {
-            let row = Rect::from_min_size(
-                pos2(rect.left() + 4.0, row_top),
-                vec2(rect.width() - 16.0, row_h - 2.0),
-            );
-            let resp = ui.interact(row, ui.id().with(("sx_home_recent", i)), Sense::click());
-            if resp.hovered() {
-                painter.rect_filled(row, 4.0, c.hover);
-            }
-            if let Some(tex) = icon_cache.get_small(&recent.path, false) {
-                painter.image(
-                    tex.id(),
-                    Rect::from_center_size(pos2(name_x + 8.0, row.center().y), Vec2::splat(16.0)),
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
-            let name = recent
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let name = crate::core::shell_settings::display_name(&name, &recent.path, false);
-            paint_text(
-                &painter,
-                pos2(name_x + 24.0, row.center().y),
-                Align2::LEFT_CENTER,
-                &elide(ui, &name, date_x - name_x - 36.0),
+                heading_font.clone(),
                 c.text,
             );
-            let accessed: chrono::DateTime<chrono::Local> = recent.accessed.into();
-            paint_text(
-                &painter,
-                pos2(date_x, row.center().y),
-                Align2::LEFT_CENTER,
-                &accessed.format("%-m/%-d/%Y %-I:%M %p").to_string(),
-                c.text_detail,
+        }
+    }
+
+    let recents = crate::core::quick_access::recent_files(ui.ctx(), HOME_RECENT_LIMIT);
+    for (i, recent) in recents.iter().enumerate() {
+        let y = recent_y + density.recent_first_row + i as f32 * density.recent_row;
+        let row = Rect::from_min_max(
+            at(HOME_TILES_LEFT - 4.0, y - density.recent_row * 0.5 + 1.0),
+            pos2(
+                rect.right() - 16.0,
+                rect.top() + y + density.recent_row * 0.5 - 1.0,
+            ),
+        );
+        let resp = ui.interact(row, ui.id().with(("sx_home_recent", i)), Sense::click());
+        if resp.hovered() {
+            painter.rect_filled(row, 4.0, c.hover);
+        }
+        if let Some(tex) = icon_cache.get(&recent.path, false) {
+            let icon = Rect::from_center_size(
+                at(density.recent_icon_x, y),
+                Vec2::splat(density.recent_icon),
             );
-            let location = recent
-                .path
-                .parent()
-                .map(shell_display_name)
-                .unwrap_or_default();
-            paint_text(
-                &painter,
-                pos2(loc_x, row.center().y),
-                Align2::LEFT_CENTER,
-                &elide(ui, &location, row.right() - loc_x - 8.0),
-                c.text_detail,
-            );
-            let resp = resp.on_hover_text(recent.path.to_string_lossy());
-            if resp.double_clicked() {
-                action = Some(ItemViewerAction::OpenWithDefault(vec![recent.path.clone()]));
-            }
-            if resp.secondary_clicked() {
-                action = Some(ItemViewerAction::ShowShellMenu(recent.path.clone()));
-            }
-            row_top += row_h;
+            painter.image(tex.id(), icon, full_uv, Color32::WHITE);
+        }
+        let name = recent
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let name = crate::core::shell_settings::display_name(&name, &recent.path, false);
+        let location = recent_location(&recent.path);
+        let name_room = (date_x - density.recent_text_x - 12.0).max(0.0);
+        let name_y = if density.recent_two_lines { y - 7.0 } else { y };
+        paint_text(
+            &painter,
+            at(density.recent_text_x, name_y),
+            Align2::LEFT_CENTER,
+            &elide(ui, &name, name_room),
+            c.text,
+        );
+        let (x, location_y, location_room) = match location_x {
+            Some(x) => (x, y, (rect.width() - x - 24.0).max(0.0)),
+            None => (density.recent_text_x, y + 9.0, name_room),
+        };
+        paint_text(
+            &painter,
+            at(x, location_y),
+            Align2::LEFT_CENTER,
+            &elide(ui, &location, location_room),
+            c.text_secondary,
+        );
+        let accessed: chrono::DateTime<chrono::Local> = recent.accessed.into();
+        paint_text(
+            &painter,
+            at(date_x, y),
+            Align2::LEFT_CENTER,
+            &accessed.format("%-m/%-d/%Y %-I:%M %p").to_string(),
+            c.text_secondary,
+        );
+        let resp = resp.on_hover_text(recent.path.to_string_lossy());
+        if resp.double_clicked() {
+            action = Some(ItemViewerAction::OpenWithDefault(vec![recent.path.clone()]));
+        }
+        if resp.secondary_clicked() {
+            action = Some(ItemViewerAction::ShowShellMenu(recent.path.clone()));
         }
     }
     action
@@ -3509,7 +3700,7 @@ pub fn draw_this_pc_tiles(
     painter.rect_filled(rect, 0.0, c.content);
 
     // Group header.
-    let header_y = rect.top() + 20.0;
+    let header_y = rect.top() + 17.0;
     let collapsed_id = egui::Id::new("sx_thispc_drives_collapsed");
     let mut collapsed: bool = ui
         .ctx()
@@ -3530,23 +3721,26 @@ pub fn draw_this_pc_tiles(
         ui.ctx()
             .data_mut(|d| d.insert_temp(collapsed_id, collapsed));
     }
+    /* Explorer hangs the arrow over the pane's left padding. */
+    let mut arrow_painter = ui.painter().clone();
+    arrow_painter.set_clip_rect(rect.expand2(vec2(8.0, 0.0)));
     paint_glyph(
-        &painter,
-        Rect::from_center_size(pos2(rect.left() + 1.0, header_y), vec2(12.0, 12.0)),
+        &arrow_painter,
+        Rect::from_center_size(pos2(rect.left(), header_y), vec2(12.0, 12.0)),
         if collapsed {
             glyph::CHEVRON_RIGHT
         } else {
             glyph::CHEVRON_DOWN
         },
-        8.0,
+        12.0,
         c.text_secondary,
     );
     painter.text(
         pos2(rect.left() + 11.0, header_y),
         Align2::LEFT_CENTER,
         "Devices and drives",
-        egui::FontId::proportional(14.0),
-        c.text,
+        egui::FontId::proportional(15.0),
+        c.group_heading,
     );
     if collapsed {
         return None;

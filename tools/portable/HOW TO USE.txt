@@ -1,0 +1,26 @@
+SExplorer - portable version
+============================
+
+No install and no admin rights needed.
+
+1. Unzip this folder somewhere it can stay, for example Documents\SExplorer.
+2. Double-click SExplorer.exe. That is all you need to use it.
+
+Open every folder and Win+E in SExplorer
+   Double-click "Make SExplorer my default.bat".
+
+Go back to Windows File Explorer
+   Double-click "Go back to File Explorer.bat".
+   Do this BEFORE you move or delete this folder.
+
+Replace the taskbar icon
+   Open SExplorer, right-click its taskbar icon and choose "Pin to taskbar".
+   Then right-click the old File Explorer icon and choose "Unpin from taskbar".
+
+Good to know
+   Windows may say "Windows protected your PC" the first time, because this is a new app.
+   Choose More info, then Run anyway.
+   SExplorer stays in memory after you close it, so it opens instantly next time.
+   Your settings are kept in %LOCALAPPDATA%\SExplorer.
+
+Everything else: https://github.com/sh4rkk-com/SExplorer

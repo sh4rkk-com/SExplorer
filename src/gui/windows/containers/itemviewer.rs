@@ -747,8 +747,12 @@ pub fn draw_item_viewer(
                             Popup::context_menu(&row_resp)
                                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                                 .show(|ui| {
+                                    /* Apps' entries arrive after the menu is up. Without a
+                                    minimum, the area keeps its first height and cuts them off. */
+                                    let room = ui.ctx().viewport_rect().height() * 0.75;
                                     egui::ScrollArea::vertical()
-                                        .max_height(ui.ctx().viewport_rect().height() * 0.75)
+                                        .max_height(room)
+                                        .min_scrolled_height(room)
                                         .show(ui, |ui| {
                                             handle_context_menu_actions(
                                                 ui,

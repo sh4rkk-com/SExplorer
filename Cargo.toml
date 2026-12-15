@@ -1,6 +1,6 @@
 [package]
 name = "SExplorer"
-version = "1.8.0"
+version = "1.0.0"
 edition = "2024"
 build = "src/build.rs"
 
@@ -12,7 +12,7 @@ path = "src/main.rs"
 winres = "0.1"
 
 [package.metadata.winres]
-OriginalFilename = "EdenExplorer.exe"
+OriginalFilename = "SExplorer.exe"
 LegalCopyright = "Copyright © 2026"
 
 [dependencies]

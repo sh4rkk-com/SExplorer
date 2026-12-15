@@ -52,6 +52,7 @@ pub enum ItemViewerAction {
     SetIconSize(crate::gui::windows::containers::structs::GalleryThumbnailSize),
     SetGroupBy(crate::gui::windows::containers::grouping::GroupBy),
     ShowShellMenu(PathBuf),
+    ShowFolderShellMenu(PathBuf),
     RangeSelect(Vec<PathBuf>),
     Open(PathBuf),
     OpenWithDefault(Vec<PathBuf>),

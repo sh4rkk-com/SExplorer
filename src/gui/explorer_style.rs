@@ -20,12 +20,80 @@ pub const INPUT_HEIGHT: f32 = 32.0;
 pub const INPUT_RADIUS: u8 = 4;
 /* Square nav buttons (back, forward, up, refresh). */
 pub const NAV_BUTTON_SIZE: f32 = 40.0;
-/* Navigation pane default width and row height (compact view). */
-pub const NAV_PANE_WIDTH: f32 = 190.0;
-pub const NAV_PANE_ROW_HEIGHT: f32 = 24.0;
-/* Details view row height (compact view = 21, normal = 30). */
-pub const ROW_HEIGHT_COMPACT: f32 = 21.0;
-pub const ROW_HEIGHT_NORMAL: f32 = 30.0;
+/* Navigation pane width in a fresh Windows, used until Explorer has saved its own. */
+pub const NAV_PANE_WIDTH: f32 = 160.0;
+/* Width of the scrollbar strip the navigation pane gets when its rows do not fit. */
+pub const NAV_SCROLLBAR_WIDTH: f32 = 17.0;
+
+/* Everything that differs between Explorer's normal and compact view, measured on
+Windows 11 at 100% scaling. */
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Density {
+    pub details_row: f32,
+    pub name_header_inset: f32,
+    pub nav_row: f32,
+    pub nav_top: f32,
+    pub nav_divider_line: f32,
+    pub nav_icon_x: f32,
+    pub nav_chevron_x: f32,
+    pub nav_indent: f32,
+    pub nav_chevrons_always: bool,
+    pub recent_row: f32,
+    pub recent_first_row: f32,
+    pub recent_icon: f32,
+    pub recent_icon_x: f32,
+    pub recent_text_x: f32,
+    pub recent_two_lines: bool,
+}
+
+pub const DENSITY_COMPACT: Density = Density {
+    details_row: 21.0,
+    name_header_inset: 0.0,
+    nav_row: 24.0,
+    nav_top: 3.0,
+    nav_divider_line: 13.5,
+    nav_icon_x: 28.0,
+    nav_chevron_x: 13.0,
+    nav_indent: 8.0,
+    nav_chevrons_always: false,
+    recent_row: 36.0,
+    recent_first_row: 99.5,
+    recent_icon: 24.0,
+    recent_icon_x: 91.5,
+    recent_text_x: 116.0,
+    recent_two_lines: false,
+};
+
+pub const DENSITY_NORMAL: Density = Density {
+    details_row: 28.0,
+    name_header_inset: 13.0,
+    nav_row: 32.0,
+    nav_top: 5.0,
+    nav_divider_line: 17.5,
+    nav_icon_x: 36.0,
+    nav_chevron_x: 17.0,
+    nav_indent: 8.0,
+    nav_chevrons_always: true,
+    recent_row: 44.0,
+    recent_first_row: 103.5,
+    recent_icon: 32.0,
+    recent_icon_x: 96.0,
+    recent_text_x: 124.0,
+    recent_two_lines: true,
+};
+
+pub fn density() -> Density {
+    density_for(compact_view())
+}
+
+pub fn density_for(compact: bool) -> Density {
+    if compact {
+        DENSITY_COMPACT
+    } else {
+        DENSITY_NORMAL
+    }
+}
+
 /* Explorer hides item check boxes by default. */
 pub const SHOW_CHECKBOX_COLUMN: bool = false;
 /* The navigation row's search box replaces Eden's type-to-filter popup;
@@ -71,6 +139,12 @@ pub fn window_focused() -> bool {
 
 pub fn set_compact_view(on: bool) {
     COMPACT.store(on as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/* Explorer keeps its navigation pane width as the first DWORD of PageSpaceControlSizer. */
+pub fn nav_pane_width_from(sizer: &[u8]) -> Option<f32> {
+    let width = u32::from_le_bytes(sizer.get(..4)?.try_into().ok()?);
+    (80..=1000).contains(&width).then_some(width as f32)
 }
 
 /* Reads a DWORD from HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced. */
@@ -231,6 +305,8 @@ pub struct ExplorerColors {
     pub row_selected_hover: Color32,
     /* Primary text. */
     pub text: Color32,
+    /* Group headings in the file list, such as "Devices and drives". */
+    pub group_heading: Color32,
     /* Secondary text (placeholder, captions). */
     pub text_secondary: Color32,
     /* Detail text: list columns after Name, column headers, status bar. */
@@ -316,6 +392,7 @@ fn base_colors(dark: bool) -> ExplorerColors {
             row_selected: Color32::from_rgb(0x41, 0x41, 0x41),
             row_selected_hover: Color32::from_rgb(0x4A, 0x4A, 0x4A),
             text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            group_heading: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             text_secondary: Color32::from_rgb(0xCF, 0xCF, 0xCF),
             text_detail: Color32::from_rgb(0xDE, 0xDE, 0xDE),
             nav_pin: Color32::from_rgb(0x95, 0xA0, 0xA6),
@@ -359,6 +436,7 @@ fn base_colors(dark: bool) -> ExplorerColors {
             row_selected: Color32::from_rgb(0xCC, 0xE8, 0xFF),
             row_selected_hover: Color32::from_rgb(0xBE, 0xE0, 0xFC),
             text: Color32::from_rgb(0x00, 0x00, 0x00),
+            group_heading: Color32::from_rgb(0x1E, 0x32, 0x87),
             text_secondary: Color32::from_rgb(0x5D, 0x5D, 0x5D),
             text_detail: Color32::from_rgb(0x21, 0x21, 0x21),
             nav_pin: Color32::from_rgb(0x6E, 0x77, 0x7D),
@@ -369,14 +447,13 @@ fn base_colors(dark: bool) -> ExplorerColors {
             command_separator: Color32::from_rgb(0xE0, 0xE0, 0xE0),
             nav_divider: Color32::from_rgb(0xE5, 0xE5, 0xE5),
             scrollbar: Color32::from_rgb(0x8A, 0x8A, 0x8A),
-            /* Light theme: the dark theme's steps mirrored onto white. */
             icon_accent: Color32::from_rgb(0x00, 0x5F, 0xB8),
             nav_track: Color32::from_rgb(0xFA, 0xFA, 0xFA),
             nav_split: [
-                Color32::from_rgb(0xF0, 0xF0, 0xF0),
-                Color32::from_rgb(0xE8, 0xE8, 0xE8),
-                Color32::from_rgb(0xDB, 0xDB, 0xDB),
-                Color32::from_rgb(0xE8, 0xE8, 0xE8),
+                Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                Color32::from_rgb(0xF7, 0xF7, 0xF7),
+                Color32::from_rgb(0xFF, 0xFF, 0xFF),
             ],
         }
     }
@@ -599,6 +676,16 @@ pub fn flat_button(
 
 impl ExplorerColors {
     /* Group headers read a step quieter than item names. */
+    pub fn on_icon_accent(&self) -> Color32 {
+        let [r, g, b, _] = self.icon_accent.to_array();
+        let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+        if luma > 140.0 {
+            Color32::BLACK
+        } else {
+            Color32::WHITE
+        }
+    }
+
     pub fn group_header_text(&self) -> Color32 {
         self.text_detail
     }
@@ -642,3 +729,7 @@ pub fn set_surface(ui: &egui::Ui, surface: Color32) {
 pub fn system_accent() -> Color32 {
     system_accent_opt().unwrap_or(Color32::from_rgb(0, 120, 212))
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/explorer_style.rs"]
+mod tests;
