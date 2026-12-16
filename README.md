@@ -1,5 +1,8 @@
 <h1 align="center">SExplorer</h1>
 
+> [!WARNING]
+> **SExplorer is vibecoded and not properly tested yet.** Please don't use it to handle important files: copying, moving or deleting with it could lead to data loss. Keep backups and use it at your own risk.
+
 <p align="center">
   <b>A 1:1 recreation of the Windows 11 File Explorer in Rust, open source and yours to change.</b>
 </p>
