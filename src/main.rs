@@ -6,8 +6,12 @@ use crate::core::indexer::{
     WindowSizeMode, load_window_position_on_start, load_window_was_maximized_on_start,
     load_windows_size_mode_on_start,
 };
-use crate::core::launch::{LaunchError, acquire_or_forward, existing_directories, parse_args};
+use crate::core::launch::{
+    Instance, LaunchError, acquire_or_forward, existing_directories, parse_args,
+    resident_is_running,
+};
 use crate::core::utils::fonts::apply_custom_font_definitions;
+use crate::core::window_family;
 use crate::gui::MainWindow;
 use crate::gui::windows::windowsoverrides::set_egui_ctx;
 use eframe::{NativeOptions, egui};
@@ -35,34 +39,47 @@ fn main() -> eframe::Result<()> {
     };
 
     if let Some(on) = launch_options.set_default {
-        std::process::exit(if apply_default(on) { 0 } else { 1 });
+        std::process::exit(apply_default(on));
     }
 
     if launch_options.quit {
-        crate::core::launch::request_quit();
+        window_family::request_quit();
         return Ok(());
     }
 
-    let instance_guard = if launch_options.new_window {
+    /* Started by another SExplorer to wait hidden until a window is needed. */
+    let spare = launch_options.new_window && launch_options.background;
+    let instance_guard = if spare {
+        if !window_family::start_as_spare() {
+            return Ok(());
+        }
+        None
+    } else if launch_options.new_window {
         None
     } else {
         match acquire_or_forward(&launch_paths, launch_options.background) {
-            Ok(Some(guard)) => Some(guard),
-            Ok(None) => return Ok(()),
+            Ok(Instance::Resident(guard)) => Some(guard),
+            Ok(Instance::Extra) => None,
+            Ok(Instance::Done) => return Ok(()),
             Err(error) => {
                 show_launch_error(&error);
                 return Ok(());
             }
         }
     };
+    let start_hidden = spare || (instance_guard.is_some() && launch_options.background);
+    if !start_hidden {
+        window_family::start_in_use();
+    }
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    crate::gui::windows::windowsoverrides::set_resident(
-        instance_guard.is_some(),
-        launch_options.background,
-    );
+    crate::gui::windows::windowsoverrides::set_resident(instance_guard.is_some(), start_hidden);
+
+    if instance_guard.is_some() {
+        crate::gui::windows::windowsoverrides::watch_win_e();
+    }
 
     let icon = load_icon();
     let window_size_mode = load_windows_size_mode_on_start();
@@ -194,22 +211,32 @@ fn low_latency_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     }
 }
 
-/* Also starts the copy that waits in memory, or ends it, so the change counts at once. */
-fn apply_default(on: bool) -> bool {
+/* Also starts the copy that waits in memory, or ends it, so the change counts at once.
+Returns the exit code: SIGN_OUT_NEEDED when Windows gets Win+E back only at the next
+sign-in. */
+fn apply_default(on: bool) -> i32 {
+    const SIGN_OUT_NEEDED: i32 = 2;
     if !on {
         crate::core::default_app::turn_off();
-        crate::core::launch::request_quit();
-        return true;
+        window_family::request_quit();
+        for _ in 0..30 {
+            if !resident_is_running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let unanswered = crate::gui::windows::windowsoverrides::win_e_is_unanswered();
+        return if unanswered { SIGN_OUT_NEEDED } else { 0 };
     }
     let Ok(exe) = std::env::current_exe() else {
-        return false;
+        return 1;
     };
     if let Err(err) = crate::core::default_app::turn_on(&exe) {
         eprintln!("Could not make SExplorer the default: {err}");
-        return false;
+        return 1;
     }
     let _ = std::process::Command::new(exe).arg("--background").spawn();
-    true
+    0
 }
 
 fn show_launch_error(error: &LaunchError) {

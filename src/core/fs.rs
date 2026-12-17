@@ -152,7 +152,7 @@ fn path_to_wide(path: &Path) -> Vec<u16> {
 }
 
 // Open directory handle
-fn open_directory_handle(path: &PathBuf) -> Option<HANDLE> {
+fn open_directory_handle(path: &Path) -> Option<HANDLE> {
     let wide = path_to_wide(path);
     let pcw = PCWSTR(wide.as_ptr());
 
@@ -297,128 +297,158 @@ pub fn scan_dir_async(
             return;
         }
 
-        let handle = match open_directory_handle(&path) {
-            Some(h) => h,
-            None => return,
+        let found = |item| {
+            let _ = tx.send(item);
         };
+        list_directory(
+            &path,
+            date_style,
+            time_format_24h,
+            |_, _| true,
+            found,
+            || false,
+        );
+    });
+}
 
-        unsafe {
-            let mut buffer = vec![0u8; 64 * 1024];
-            let mut io_status: IO_STATUS_BLOCK = std::mem::zeroed();
+/* Reads one folder. `wanted` sees each name and its attributes before the rest of the item
+is put together. */
+pub fn list_directory(
+    path: &Path,
+    date_style: DateStyle,
+    time_format_24h: bool,
+    mut wanted: impl FnMut(&str, u32) -> bool,
+    mut found: impl FnMut(FileItem),
+    cancelled: impl Fn() -> bool,
+) {
+    let handle = match open_directory_handle(path) {
+        Some(h) => h,
+        None => return,
+    };
 
-            loop {
-                let status = NtQueryDirectoryFile(
-                    handle.0 as *mut _,
-                    std::ptr::null_mut(),
-                    None,
-                    std::ptr::null_mut(),
-                    &mut io_status,
-                    buffer.as_mut_ptr() as *mut _,
-                    buffer.len() as u32,
-                    1,
-                    0,
-                    std::ptr::null_mut(),
-                    0,
-                );
+    unsafe {
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut io_status: IO_STATUS_BLOCK = std::mem::zeroed();
 
-                if status == STATUS_NO_MORE_FILES || status < 0 {
-                    break;
-                }
+        while !cancelled() {
+            let status = NtQueryDirectoryFile(
+                handle.0 as *mut _,
+                std::ptr::null_mut(),
+                None,
+                std::ptr::null_mut(),
+                &mut io_status,
+                buffer.as_mut_ptr() as *mut _,
+                buffer.len() as u32,
+                1,
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
 
-                let mut offset = 0;
+            if status == STATUS_NO_MORE_FILES || status < 0 {
+                break;
+            }
 
-                while offset < io_status.Information as usize {
-                    let entry_ptr =
-                        buffer.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION;
-                    let entry = &*entry_ptr;
+            let mut offset = 0;
 
-                    let name_len = entry.FileNameLength as usize / 2;
+            while offset < io_status.Information as usize {
+                let entry_ptr = buffer.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION;
+                let entry = &*entry_ptr;
 
-                    let name_os = OsString::from_wide(std::slice::from_raw_parts(
-                        entry.FileName.as_ptr(),
-                        name_len,
-                    ));
+                let name_len = entry.FileNameLength as usize / 2;
 
-                    let name = name_os.to_string_lossy().to_string();
+                let name_os = OsString::from_wide(std::slice::from_raw_parts(
+                    entry.FileName.as_ptr(),
+                    name_len,
+                ));
 
-                    if name == "." || name == ".." {
-                        if entry.NextEntryOffset == 0 {
-                            break;
-                        }
-                        offset += entry.NextEntryOffset as usize;
-                        continue;
-                    }
+                let name = name_os.to_string_lossy().to_string();
 
-                    /* desktop.ini, thumbs.db and the like: hidden and system. */
-                    if crate::core::shell_settings::is_protected_system_file(entry.FileAttributes)
-                        && !crate::core::shell_settings::shows_protected_files()
-                    {
-                        if entry.NextEntryOffset == 0 {
-                            break;
-                        }
-                        offset += entry.NextEntryOffset as usize;
-                        continue;
-                    }
-
-                    let full_path = path.join(&name_os);
-
-                    let is_dir = (entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-                    let is_hidden = (entry.FileAttributes & FILE_ATTRIBUTE_HIDDEN.0) != 0;
-
-                    let file_size = if is_dir {
-                        None
-                    } else {
-                        Some(*entry.EndOfFile.QuadPart() as u64)
-                    };
-
-                    let modified_time_filetime = *entry.LastWriteTime.QuadPart();
-                    let created_time_filetime = *entry.CreationTime.QuadPart();
-
-                    let modified_time =
-                        filetime_to_string(modified_time_filetime, date_style, time_format_24h);
-                    let created_time =
-                        filetime_to_string(created_time_filetime, date_style, time_format_24h);
-
-                    let modified_time_raw = if modified_time_filetime == 0 {
-                        None
-                    } else {
-                        Some(modified_time_filetime)
-                    };
-                    let created_time_raw = if created_time_filetime == 0 {
-                        None
-                    } else {
-                        Some(created_time_filetime)
-                    };
-
-                    let item = FileItem::new(
-                        name,
-                        full_path.clone(),
-                        is_dir,
-                        is_hidden,
-                        None,
-                        file_size,
-                        modified_time,
-                        created_time,
-                        None,
-                        modified_time_raw,
-                        created_time_raw,
-                        None,
-                        None,
-                    );
-
-                    let _ = tx.send(item);
-
+                if name == "." || name == ".." {
                     if entry.NextEntryOffset == 0 {
                         break;
                     }
-
                     offset += entry.NextEntryOffset as usize;
+                    continue;
                 }
-            }
 
-            let _ = CloseHandle(handle);
+                /* desktop.ini, thumbs.db and the like: hidden and system. */
+                if crate::core::shell_settings::is_protected_system_file(entry.FileAttributes)
+                    && !crate::core::shell_settings::shows_protected_files()
+                {
+                    if entry.NextEntryOffset == 0 {
+                        break;
+                    }
+                    offset += entry.NextEntryOffset as usize;
+                    continue;
+                }
+
+                if !wanted(&name, entry.FileAttributes) {
+                    if entry.NextEntryOffset == 0 {
+                        break;
+                    }
+                    offset += entry.NextEntryOffset as usize;
+                    continue;
+                }
+
+                let full_path = path.join(&name_os);
+
+                let is_dir = (entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                let is_hidden = (entry.FileAttributes & FILE_ATTRIBUTE_HIDDEN.0) != 0;
+
+                let file_size = if is_dir {
+                    None
+                } else {
+                    Some(*entry.EndOfFile.QuadPart() as u64)
+                };
+
+                let modified_time_filetime = *entry.LastWriteTime.QuadPart();
+                let created_time_filetime = *entry.CreationTime.QuadPart();
+
+                let modified_time =
+                    filetime_to_string(modified_time_filetime, date_style, time_format_24h);
+                let created_time =
+                    filetime_to_string(created_time_filetime, date_style, time_format_24h);
+
+                let modified_time_raw = if modified_time_filetime == 0 {
+                    None
+                } else {
+                    Some(modified_time_filetime)
+                };
+                let created_time_raw = if created_time_filetime == 0 {
+                    None
+                } else {
+                    Some(created_time_filetime)
+                };
+
+                let item = FileItem::new(
+                    name,
+                    full_path.clone(),
+                    is_dir,
+                    is_hidden,
+                    None,
+                    file_size,
+                    modified_time,
+                    created_time,
+                    None,
+                    modified_time_raw,
+                    created_time_raw,
+                    None,
+                    None,
+                );
+
+                found(item);
+
+                if entry.NextEntryOffset == 0 {
+                    break;
+                }
+
+                offset += entry.NextEntryOffset as usize;
+            }
         }
-    });
+
+        let _ = CloseHandle(handle);
+    }
 }
 
 // ⚡ Fast, accurate folder size calculation with progress updates.
@@ -513,7 +543,7 @@ pub fn parallel_directory_scan(
     tx.send((path, total_size, true)).is_ok()
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FileItem {
     pub name: String,
     pub path: PathBuf,

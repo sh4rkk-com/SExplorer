@@ -193,10 +193,6 @@ launch-invalid-directory =
 launch-mutex-create = 
     Tidak dapat membuat mutex instance: 
     {$error}
-launch-window-not-ready = 
-    Jendela EdenExplorer yang sedang berjalan tidak siap.
-launch-window-rejected = 
-    Jendela EdenExplorer yang sedang berjalan tidak menerima permintaan.
 theme_sidebar_item_spacing_y = Spasi Vertikal Item Sidebar
 restore = Pulihkan
 maximize = Maksimalkan

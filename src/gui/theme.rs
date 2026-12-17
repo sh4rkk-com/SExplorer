@@ -564,6 +564,7 @@ pub fn apply_font_to_context(ctx: &egui::Context, palette: &ThemePalette) {
     apply_custom_font_definitions(&mut fonts);
     // SExplorer: Segoe Fluent Icons for the Explorer chrome glyphs.
     crate::gui::explorer_style::register_fluent_icons(&mut fonts);
+    crate::gui::explorer_style::register_semibold(&mut fonts);
 
     ctx.set_fonts(fonts);
     ctx.request_repaint();

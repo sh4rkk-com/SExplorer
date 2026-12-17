@@ -552,6 +552,153 @@ fn invoke_shell_menu_item(
     }
 }
 
+const TEXT_LEFT_PADDING: f32 = 2.0;
+const ICON_HORIZONTAL_PADDING: f32 = 2.0;
+// SExplorer: Explorer puts the icon 8 px into the Name column and the text at 27 px.
+const NAME_LEFT_INSET: f32 = 6.0;
+
+fn name_text_offset(layout: &ItemViewerLayout, show_icon: bool) -> f32 {
+    if show_icon {
+        NAME_LEFT_INSET + layout.icon_size + ICON_HORIZONTAL_PADDING * 2.0 + 1.0
+    } else {
+        TEXT_LEFT_PADDING + NAME_LEFT_INSET
+    }
+}
+
+/* The part of a Name cell its text fills. The icon lies to its left. */
+pub fn name_text_rect(
+    ctx: &egui::Context,
+    cell: egui::Rect,
+    file: &FileItem,
+    layout: &ItemViewerLayout,
+    show_icon: bool,
+    font_id: &egui::FontId,
+) -> egui::Rect {
+    let name = crate::core::shell_settings::display_name(&file.name, &file.path, file.is_dir);
+    let width = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(name, font_id.clone(), egui::Color32::WHITE)
+            .size()
+            .x
+    });
+    let left = cell.left() + name_text_offset(layout, show_icon);
+    egui::Rect::from_min_max(
+        egui::pos2(left, cell.top()),
+        egui::pos2((left + width).min(cell.right()).max(left), cell.bottom()),
+    )
+}
+
+/* Explorer renames an item when the name of the only selected one is clicked again. Call
+with the click, before it changes the selection. */
+pub fn note_name_click(
+    ctx: &egui::Context,
+    file: &FileItem,
+    name: egui::Rect,
+    explorer_state: &mut ExplorerState,
+) {
+    let (time, pressed_at, pointer, modified) = ctx.input(|i| {
+        (
+            i.time,
+            i.pointer.press_start_time(),
+            i.pointer.interact_pos(),
+            i.modifiers.any(),
+        )
+    });
+    /* The click that brings the window to the front only does that. */
+    let focused_at: f64 = ctx
+        .data(|d| d.get_temp(egui::Id::new(FOCUSED_AT_KEY)))
+        .unwrap_or(f64::NEG_INFINITY);
+    let window_was_in_front = pressed_at.unwrap_or(time) - focused_at > 0.3;
+    let only_selected = explorer_state.selected_paths.len() == 1
+        && explorer_state.selected_paths.contains(&file.path);
+    explorer_state.name_click = (only_selected
+        && !modified
+        && window_was_in_front
+        && pointer.is_some_and(|p| name.contains(p)))
+    .then(|| (file.path.clone(), time));
+}
+
+const FOCUSED_AT_KEY: &str = "sx_window_focused_at";
+
+/* The rename a click on a selected name asked for, once no double-click can follow. */
+pub fn due_name_click(
+    ctx: &egui::Context,
+    explorer_state: &mut ExplorerState,
+) -> Option<ItemViewerAction> {
+    let (time, interrupted, gained_focus) = ctx.input(|i| {
+        (
+            i.time,
+            i.pointer.any_pressed()
+                || i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Key { pressed: true, .. })),
+            i.events.contains(&egui::Event::WindowFocused(true)),
+        )
+    });
+    if gained_focus {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(FOCUSED_AT_KEY), time));
+    }
+    let (path, clicked) = explorer_state.name_click.take()?;
+    let still_selected =
+        explorer_state.selected_paths.len() == 1 && explorer_state.selected_paths.contains(&path);
+    if interrupted || !still_selected || !ctx.input(|i| i.focused) {
+        return None;
+    }
+    let wait = crate::gui::windows::windowsoverrides::double_click_seconds();
+    if time - clicked >= wait {
+        /* Nothing else wakes the window to draw the name box. */
+        ctx.request_repaint();
+        return Some(ItemViewerAction::StartEdit(path));
+    }
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait - (time - clicked)));
+    explorer_state.name_click = Some((path, clicked));
+    None
+}
+
+/* The view Ctrl + mouse wheel over the list asks for. */
+pub fn wheel_view_change(
+    ui: &egui::Ui,
+    mode: crate::gui::windows::containers::structs::ItemViewerDisplayMode,
+    size: crate::gui::windows::containers::structs::GalleryThumbnailSize,
+) -> Option<ItemViewerAction> {
+    use crate::gui::windows::containers::structs::{ItemViewerDisplayMode, view_after_steps};
+    if !ui.rect_contains_pointer(ui.max_rect()) {
+        return None;
+    }
+    const POINTS_PER_NOTCH: f32 = 50.0;
+    let turned: f32 = ui.input(|i| {
+        i.events
+            .iter()
+            .map(|event| match event {
+                egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl => match unit {
+                    egui::MouseWheelUnit::Point => delta.y / POINTS_PER_NOTCH,
+                    _ => delta.y,
+                },
+                _ => 0.0,
+            })
+            .sum()
+    });
+    if turned == 0.0 {
+        return None;
+    }
+    /* Touchpads send small parts of a notch. */
+    let id = egui::Id::new("sx_ctrl_wheel");
+    let total = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0) + turned;
+    let steps = total.trunc();
+    ui.data_mut(|d| d.insert_temp(id, total - steps));
+    let current = (mode == ItemViewerDisplayMode::Gallery).then_some(size);
+    let next = view_after_steps(current, steps as i32);
+    (next != current).then(|| match next {
+        Some(size) => ItemViewerAction::SetIconSize(size),
+        None => ItemViewerAction::SetDisplayMode(ItemViewerDisplayMode::Details),
+    })
+}
+
 pub fn handle_draw_col_name(
     ui: &mut egui::Ui,
     i18n: &I18n,
@@ -565,9 +712,6 @@ pub fn handle_draw_col_name(
     rename_state: &mut Option<RenameState>,
     show_item_viewer_icons: bool,
 ) -> Option<ItemViewerAction> {
-    const TEXT_LEFT_PADDING: f32 = 2.0;
-    const ICON_HORIZONTAL_PADDING: f32 = 2.0;
-
     let available_width = ui.available_width();
 
     let (rect, _) = ui.allocate_exact_size(
@@ -579,8 +723,6 @@ pub fn handle_draw_col_name(
     let icon_size = egui::vec2(layout.icon_size, layout.icon_size);
     let icon_area_width = icon_size.x + ICON_HORIZONTAL_PADDING * 2.0;
 
-    // SExplorer: Explorer puts the icon 8 px into the Name column and the text at 27 px.
-    const NAME_LEFT_INSET: f32 = 6.0;
     let text_offset_x = if show_item_viewer_icons {
         let icon_area = egui::Rect::from_min_size(
             rect.min + egui::vec2(NAME_LEFT_INSET, 0.0),
@@ -625,9 +767,9 @@ pub fn handle_draw_col_name(
             }
         }
 
-        NAME_LEFT_INSET + icon_area_width + 1.0
+        name_text_offset(layout, true)
     } else {
-        TEXT_LEFT_PADDING + NAME_LEFT_INSET
+        name_text_offset(layout, false)
     };
 
     let text_rect =
@@ -1204,6 +1346,20 @@ pub fn draw_filter_popup(
         });
 }
 
+pub fn paste_event() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::V,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+    }
+}
+
+fn is_paste_event(event: &egui::Event) -> bool {
+    *event == paste_event()
+}
+
 pub fn handle_global_actions(
     ui: &mut egui::Ui,
     files: &[FileItem],
@@ -1258,7 +1414,8 @@ pub fn handle_global_actions(
         }
     };
 
-    if filter_state.active {
+    /* With the search box, results are a normal list: every shortcut works on them. */
+    if filter_state.active && !crate::gui::explorer_style::EXPLORER_SEARCH_BOX {
         let open_selected_items = || {
             if is_recycle_bin_view {
                 return None;
@@ -1314,10 +1471,9 @@ pub fn handle_global_actions(
         }
 
         let (delete, permanent) = ui.input(|input| {
-            let delete = input.key_pressed(egui::Key::Delete);
             (
-                delete && !input.modifiers.ctrl,
-                delete && input.modifiers.ctrl,
+                input.key_pressed(egui::Key::Delete),
+                input.modifiers.shift && input.events.contains(&egui::Event::Cut),
             )
         });
         if (delete || permanent) && !is_drive_view {
@@ -1345,6 +1501,16 @@ pub fn handle_global_actions(
                         action = Some(ItemViewerAction::Context(ItemViewerContextAction::Copy(
                             explorer_state.selected_paths.iter().cloned().collect(),
                         )));
+                    }
+                }
+                /* egui reads Shift+Delete as the old shortcut for Cut. On files it deletes
+                them for good, after Windows has asked. */
+                egui::Event::Cut if i.modifiers.shift && !i.modifiers.command => {
+                    if !is_drive_view && !explorer_state.selected_paths.is_empty() {
+                        action = Some(ItemViewerAction::Context(ItemViewerContextAction::Delete {
+                            paths: explorer_state.selected_paths.iter().cloned().collect(),
+                            permanent: true,
+                        }));
                     }
                 }
                 egui::Event::Cut => {
@@ -1396,12 +1562,7 @@ pub fn handle_global_actions(
         {
             action = Some(ItemViewerAction::Redo);
         }
-        if i.modifiers.command
-            && i.key_released(egui::Key::V)
-            && !is_recycle_bin_view
-            && !is_drive_view
-        {
-            // Any other key functions won't work with egui v0.33.x
+        if i.events.iter().any(is_paste_event) && !is_recycle_bin_view && !is_drive_view {
             action = Some(ItemViewerAction::Context(ItemViewerContextAction::Paste));
         }
         if i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::C) {
@@ -1428,7 +1589,7 @@ pub fn handle_global_actions(
 
             action = Some(ItemViewerAction::Context(ItemViewerContextAction::Delete {
                 paths,
-                permanent: i.modifiers.ctrl,
+                permanent: false,
             }));
         }
     });
@@ -2697,7 +2858,7 @@ pub fn table_background_response(ui: &mut egui::Ui) -> egui::Response {
     ui.interact(
         rect,
         ui.id().with("item_viewer_background"),
-        egui::Sense::click(),
+        egui::Sense::click_and_drag(),
     )
 }
 

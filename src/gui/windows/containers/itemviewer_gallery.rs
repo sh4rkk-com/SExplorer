@@ -11,13 +11,14 @@ use crate::core::utils::files::{folder_type_name, format_size, get_file_type_nam
 use crate::core::utils::thumbnails::ThumbnailService;
 use crate::gui::explorer_style::{self as xs, ExplorerColors};
 use crate::gui::theme::ThemePalette;
+use crate::gui::windows::containers::box_select;
 use crate::gui::windows::containers::enums::ItemViewerAction;
 use crate::gui::windows::containers::explorer_chrome::draw_group_header;
 use crate::gui::windows::containers::grouping::GroupSpan;
 use crate::gui::windows::containers::itemviewer_helper::{
     double_click_action, draw_background_context_menu, draw_empty_item_viewer_area,
     handle_context_menu_actions, handle_editing_file_name, handle_keyboard_navigation,
-    handle_row_click,
+    handle_row_click, note_name_click,
 };
 use crate::gui::windows::containers::structs::{
     DragState, ExplorerState, GalleryState, GalleryThumbnailSize, RenameState,
@@ -450,6 +451,7 @@ pub fn draw_gallery_view(
     };
 
     let mut scroll_to: Option<Rect> = None;
+    let mut box_began: Option<Pos2> = None;
     if !modal_input_blocked && is_focused && rename_state.is_none() && !ui.ctx().text_edit_focused()
     {
         let focus = explorer_state
@@ -539,6 +541,14 @@ pub fn draw_gallery_view(
         }
     }
 
+    if let Some(offset) = explorer_state.box_select.as_ref().and_then(|b| b.scroll_to) {
+        scroll = if horizontal {
+            scroll.horizontal_scroll_offset(offset)
+        } else {
+            scroll.vertical_scroll_offset(offset)
+        };
+    }
+
     scroll.show_viewport(ui, |ui, viewport| {
         let content_w = if horizontal {
             let used_cols = layout
@@ -563,8 +573,11 @@ pub fn draw_gallery_view(
         let bg_response = ui.interact(
             bg_rect,
             ui.id().with(("gallery_background", active_tab_id)),
-            egui::Sense::click(),
+            egui::Sense::click_and_drag(),
         );
+        if !modal_input_blocked {
+            box_began = box_select::drag_began(&bg_response);
+        }
 
         let visible_band = |y: f32, h: f32| -> bool {
             if horizontal {
@@ -668,6 +681,10 @@ pub fn draw_gallery_view(
                         }
 
                         if response.clicked() && !drag_state.active && !modal_input_blocked {
+                            if is_focused {
+                                let (_, name) = tile_parts(rect, &m);
+                                note_name_click(&response.ctx, file, name, explorer_state);
+                            }
                             if let Some(a) = handle_row_click(
                                 pos,
                                 file,
@@ -716,6 +733,30 @@ pub fn draw_gallery_view(
                 }
             }
         }
+
+        box_select::update(
+            ui,
+            explorer_state,
+            box_began,
+            &box_select::ListArea {
+                origin,
+                view: view_rect.intersect(ui.clip_rect()),
+                horizontal,
+            },
+            |area| {
+                layout
+                    .bands
+                    .iter()
+                    .filter_map(|(_, _, band)| match band {
+                        Band::Items { start, count } => Some(*start..*start + *count),
+                        Band::Header { .. } => None,
+                    })
+                    .flatten()
+                    .filter(|&pos| item_rect(&layout, &m, Pos2::ZERO, pos).intersects(area))
+                    .map(|pos| (pos, files[filtered_indices[pos]].path.clone()))
+                    .collect()
+            },
+        );
 
         if let Some((is_dir, path, rect)) = best_hovered_tile
             && is_dir
@@ -963,6 +1004,34 @@ fn fit_rect_bottom(image_size: Vec2, bounds: Rect) -> Rect {
     )
 }
 
+/* Where a tile's picture and its text go. */
+fn tile_parts(rect: Rect, m: &Metrics) -> (Rect, Rect) {
+    match m.flow {
+        Flow::Grid => {
+            let picture = Rect::from_min_size(
+                pos2(rect.center().x - m.icon / 2.0, rect.top() + 4.0),
+                Vec2::splat(m.icon),
+            );
+            let text = Rect::from_min_max(
+                pos2(rect.left() + 3.0, picture.bottom() + 2.0),
+                pos2(rect.right() - 3.0, rect.bottom()),
+            );
+            (picture, text)
+        }
+        Flow::Cells | Flow::Columns | Flow::Rows => {
+            let picture = Rect::from_min_size(
+                pos2(rect.left() + 4.0, rect.center().y - m.icon / 2.0),
+                Vec2::splat(m.icon),
+            );
+            let text = Rect::from_min_max(
+                pos2(picture.right() + 6.0, rect.top()),
+                pos2(rect.right() - 4.0, rect.bottom()),
+            );
+            (picture, text)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_tile(
     ui: &mut egui::Ui,
@@ -1029,30 +1098,7 @@ fn draw_tile(
         }
     };
 
-    let (picture, text_rect) = match m.flow {
-        Flow::Grid => {
-            let picture = Rect::from_min_size(
-                pos2(rect.center().x - m.icon / 2.0, rect.top() + 4.0),
-                Vec2::splat(m.icon),
-            );
-            let text = Rect::from_min_max(
-                pos2(rect.left() + 3.0, picture.bottom() + 2.0),
-                pos2(rect.right() - 3.0, rect.bottom()),
-            );
-            (picture, text)
-        }
-        Flow::Cells | Flow::Columns | Flow::Rows => {
-            let picture = Rect::from_min_size(
-                pos2(rect.left() + 4.0, rect.center().y - m.icon / 2.0),
-                Vec2::splat(m.icon),
-            );
-            let text = Rect::from_min_max(
-                pos2(picture.right() + 6.0, rect.top()),
-                pos2(rect.right() - 4.0, rect.bottom()),
-            );
-            (picture, text)
-        }
-    };
+    let (picture, text_rect) = tile_parts(rect, m);
     paint_picture(
         ui,
         &painter,

@@ -8,6 +8,8 @@ No install and no admin rights needed.
 
 Open every folder and Win+E in SExplorer
    Double-click "Make SExplorer my default.bat".
+   Every Win+E opens another window. Folders that other apps open in
+   File Explorer stay in File Explorer.
 
 Go back to Windows File Explorer
    Double-click "Go back to File Explorer.bat".

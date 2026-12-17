@@ -193,10 +193,6 @@ launch-invalid-directory =
 launch-mutex-create = 
     无法创建实例互斥锁: 
     {$error}
-launch-window-not-ready = 
-    运行中的 EdenExplorer 窗口未准备好。
-launch-window-rejected = 
-    运行中的 EdenExplorer 窗口拒绝了请求。
 theme_sidebar_item_spacing_y = 侧边栏项目垂直间距
 restore = 恢复
 maximize = 最大化

@@ -42,7 +42,7 @@ pub(crate) const HOTKEYS: &[(&str, &str, bool)] = &[
     ("Alt+Right Arrow", "hotkey_navigate_forward", true),
     ("Alt+Up Arrow", "hotkey_navigate_up", true),
     ("Enter", "hotkey_run_default_program", true),
-    ("Ctrl+Delete", "hotkey_permanent_delete", false),
+    ("Shift+Delete", "hotkey_permanent_delete", false),
     ("PageUp / PageDown", "hotkey_page_navigation", false),
 ];
 

@@ -6,6 +6,7 @@ Folders and files without a preview show their large icon. */
 
 use crate::core::fs::FileItem;
 use crate::core::icons::IconCache;
+use crate::core::utils::thumbnails::ThumbnailService;
 use crate::gui::explorer_style::{self as xs, ExplorerColors};
 use crate::gui::windows::containers::structs::TabView;
 use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Rect, Stroke, pos2, vec2};
@@ -132,7 +133,8 @@ fn read_text_head(path: &Path) -> Option<String> {
 pub fn draw_preview_pane(
     ui: &mut egui::Ui,
     rect: Rect,
-    view: &mut TabView,
+    view: &TabView,
+    pictures: &mut ThumbnailService,
     c: &ExplorerColors,
     icon_cache: &IconCache,
 ) {
@@ -145,7 +147,7 @@ pub fn draw_preview_pane(
     );
     let inner = rect.shrink2(vec2(16.0, 16.0));
 
-    view.thumbnail_service.pump_completed(ui.ctx());
+    pictures.pump_completed(ui.ctx());
 
     let selected: Vec<&PathBuf> = view.explorer_state.selected_paths.iter().collect();
     if selected.len() != 1 {
@@ -192,8 +194,8 @@ pub fn draw_preview_pane(
 
     // Shell thumbnail (images, video, PDF, PSD, ...)
     if !file.is_dir {
-        view.thumbnail_service.request(&file);
-        if let Some(tex) = view.thumbnail_service.texture_for(ui.ctx(), &file) {
+        pictures.request(&file);
+        if let Some(tex) = pictures.texture_for(ui.ctx(), &file) {
             let size = tex.size_vec2();
             let scale = (inner.width() / size.x)
                 .min(inner.height() / size.y)

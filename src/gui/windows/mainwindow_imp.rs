@@ -3,8 +3,8 @@ use crate::core::fs::{FileItem, get_shell_item_metadata};
 use crate::core::fs::{MY_RECYCLE_BIN_PATH, parallel_directory_scan, scan_dir_async};
 use crate::core::i18n::I18n;
 use crate::core::indexer::{
-    DirectorySettingsSnapshot, WindowSizeMode, load_app_settings, load_directory_settings,
-    save_app_settings, save_favorites, save_tags, save_theme_settings,
+    DirectorySettingsSnapshot, WindowSizeMode, load_directory_settings, save_app_settings,
+    save_favorites, save_tags, save_theme_settings,
 };
 use crate::core::utils::files::resolve_shortcut_target;
 use crate::gui::MainWindow;
@@ -126,7 +126,10 @@ pub(crate) fn apply_directory_settings_to_view(view: &mut TabView, settings: &Ap
         .find(|entry| paths_equal_ignore_case(&entry.directory, &view.nav.current))
         .cloned()
         .unwrap_or_else(|| default_directory_settings_snapshot(view.nav.current.clone(), settings));
+    apply_directory_snapshot(view, snapshot);
+}
 
+pub(crate) fn apply_directory_snapshot(view: &mut TabView, snapshot: DirectorySettingsSnapshot) {
     view.column_state = ItemViewerColumnState::from_saved_orders(
         snapshot.item_viewer_file_column_order,
         snapshot.item_viewer_drive_column_order,
@@ -786,11 +789,93 @@ impl MainWindow {
         self.load_view(self.focused_split);
     }
 
+    /* Follows the search box: typing searches everything below the folder, clearing it
+    brings the folder's own list back. */
+    pub(crate) fn update_searches(&mut self, ctx: &egui::Context) {
+        const TYPING_PAUSE: f64 = 0.25;
+        for side in [SplitSide::Primary, SplitSide::Secondary] {
+            if side == SplitSide::Secondary && self.active_tab().split_view.is_none() {
+                continue;
+            }
+            let view = self.active_tab().view(side);
+            let wanted = self.wanted_search(view);
+            let running = view.search.as_ref().map(|search| &search.request);
+            if wanted.as_ref() == running {
+                continue;
+            }
+            let Some(request) = wanted else {
+                self.active_tab_mut().view_mut(side).search = None;
+                self.load_view(side);
+                continue;
+            };
+            let typed = ctx.input(|i| i.time) - view.item_viewer_filter_state.last_input_time;
+            if typed < TYPING_PAUSE {
+                ctx.request_repaint_after(Duration::from_secs_f64(TYPING_PAUSE - typed));
+                continue;
+            }
+            self.search_view(side, request);
+        }
+    }
+
+    fn wanted_search(&self, view: &TabView) -> Option<crate::core::search::SearchRequest> {
+        let query = view.item_viewer_filter_state.query.trim();
+        let folder = &view.nav.current;
+        let searchable = !view.nav.is_root()
+            && !crate::core::launch::is_virtual_path(folder)
+            && !crate::core::portable::is_portable_path(folder)
+            && !is_raw_physical_drive_path(folder);
+        (searchable && !query.is_empty()).then(|| crate::core::search::SearchRequest {
+            folder: folder.clone(),
+            query: query.to_string(),
+            include_hidden: self
+                .settings_window
+                .current_settings
+                .show_hidden_files_folders,
+        })
+    }
+
+    /* What already matches stays on screen; the rest joins as it is found. Repeating the
+    same search, after a change on disk, swaps its results in once complete. */
+    fn search_view(&mut self, side: SplitSide, request: crate::core::search::SearchRequest) {
+        let settings = &self.settings_window.current_settings;
+        let (search, rx) = crate::core::search::start_search(
+            request,
+            settings.date_style,
+            settings.time_format_24h,
+            crate::gui::windows::windowsoverrides::request_repaint,
+        );
+        let view = self.active_tab_mut().view_mut(side);
+        let again = view
+            .search
+            .as_ref()
+            .is_some_and(|running| running.request == search.request);
+        if again {
+            view.staged_files = Some(Vec::new());
+        } else {
+            let query = crate::core::search::NameQuery::new(&search.request.query);
+            view.staged_files = None;
+            view.files.retain(|file| query.matches(&file.name));
+            view.item_viewer_filter_state.dirty = true;
+        }
+        view.search = Some(search);
+        view.rx = Some(rx);
+        view.is_loading = true;
+    }
+
     pub(crate) fn load_view(&mut self, side: SplitSide) {
         let (current_path, is_root) = {
             let view = self.active_tab().view(side);
             (view.nav.current.clone(), view.nav.is_root())
         };
+
+        let running = self.active_tab().view(side).search.as_ref();
+        if let Some(request) = running.map(|search| search.request.clone()) {
+            if request.folder == current_path {
+                self.search_view(side, request);
+                return;
+            }
+            self.active_tab_mut().view_mut(side).search = None;
+        }
 
         let in_place = !is_root
             && current_path.to_string_lossy() != MY_RECYCLE_BIN_PATH
@@ -1975,6 +2060,14 @@ impl MainWindow {
         }
     }
 
+    pub(crate) fn request_window_close(&self) {
+        if let Some(hwnd) = self.hwnd {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     pub fn handle_tabs_action(
         &mut self,
         tabs_action: Option<TabsAction>,
@@ -2052,73 +2145,11 @@ impl MainWindow {
             if let Some(id) = action.close {
                 if self.tabs.len() > 1 {
                     if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
-                        if let Some(tab) = self.tabs.get(idx) {
-                            let snapshot = directory_settings_snapshot_for_view(&tab.primary_view);
-                            let _ = persist_directory_settings_snapshot(
-                                &mut self.settings_window.current_settings,
-                                snapshot,
-                            );
-                            if let Some(split) = tab.split_view.as_ref() {
-                                let snapshot = directory_settings_snapshot_for_view(split);
-                                let _ = persist_directory_settings_snapshot(
-                                    &mut self.settings_window.current_settings,
-                                    snapshot,
-                                );
-                            }
-                        }
-                        self.tabs.remove(idx);
-                        self.active_tab =
-                            active_tab_after_close(self.active_tab, idx, self.tabs.len());
-                        self.focused_split = SplitSide::Primary;
-                        if let Some(active_id) = self.tabs.get(self.active_tab).map(|t| t.id) {
-                            self.pending_tab_scroll_id = Some(active_id);
-                        }
-                        self.mark_tab_infos_dirty();
-                        self.load_path();
-                        self.save_remembered_tabs_if_enabled();
+                        self.remove_tab(idx);
                     }
                 } else {
-                    let snapshot = directory_settings_snapshot_for_view(&self.tabs[0].primary_view);
-                    let _ = persist_directory_settings_snapshot(
-                        &mut self.settings_window.current_settings,
-                        snapshot,
-                    );
-                    let (
-                        _folder_scanning_enabled,
-                        _show_hidden_files_folders,
-                        _show_item_viewer_icons,
-                        _windows_context_menu_enabled,
-                        _extra_actions_bar,
-                        _window_size_mode,
-                        start_path,
-                        _saved_theme,
-                        _pinned_tabs,
-                        _remember_open_tabs,
-                        _unremembered_tabs,
-                        _remembered_active_tab,
-                        _time_format_24h,
-                        _sort_column,
-                        _sort_ascending,
-                        _language,
-                        _date_style,
-                        _item_viewer_file_column_order,
-                        _item_viewer_drive_column_order,
-                        _recycle_bin_column_order,
-                        _item_viewer_file_column_sizes,
-                        _item_viewer_drive_column_sizes,
-                        _recycle_bin_column_sizes,
-                        _directory_settings,
-                        _hotkey_values,
-                    ) = load_app_settings();
-                    self.tabs[0].primary_view.nav = Navigation::new(
-                        crate::core::shell_settings::resolve_start_path(&start_path),
-                    );
-                    self.tabs[0].split_view = None;
-                    self.active_tab = 0;
-                    self.focused_split = SplitSide::Primary;
-                    self.mark_tab_infos_dirty();
-                    self.load_path();
-                    self.save_remembered_tabs_if_enabled();
+                    /* The last tab takes the window with it, like the window's own X. */
+                    self.request_window_close();
                 }
             }
             if let Some(path) = action.toggle_pin {
@@ -2164,6 +2195,9 @@ impl MainWindow {
                 self.save_app_settings_to_disk();
 
                 self.mark_tab_infos_dirty();
+            }
+            if action.pull_out.is_some() {
+                self.tab_pull = action.pull_out;
             }
             if let Some((tab_id, insertion)) = action.reorder {
                 if let Some(from) = self.tabs.iter().position(|t| t.id == tab_id) {
@@ -2301,12 +2335,7 @@ impl MainWindow {
                 self.handle_context_action(context);
             }
             if let Some(path) = action.open_new_window {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe)
-                        .arg("--new-window")
-                        .arg(&path)
-                        .spawn();
-                }
+                crate::gui::windows::tab_moves::open_in_new_window(path);
             }
             if let Some(path) = action.show_more_options
                 && let Some(hwnd) = self.hwnd
@@ -2359,11 +2388,7 @@ impl MainWindow {
             }
 
             if action.exit {
-                if let Some(hwnd) = self.hwnd {
-                    unsafe {
-                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                }
+                self.request_window_close();
             }
             if let Some(explorer_mode) =
                 action.file_explorer_mode_change(self.display_file_explorer)
@@ -2711,6 +2736,13 @@ impl MainWindow {
             }
         }
 
+        let view = self.active_tab().view(side);
+        if view.search.is_some() && view.staged_files.is_none() && !batch.is_empty() {
+            let shown: std::collections::HashSet<&Path> =
+                view.files.iter().map(|file| file.path.as_path()).collect();
+            batch.retain(|item| !shown.contains(item.path.as_path()));
+        }
+
         if !batch.is_empty() {
             let folder_scanning_enabled = self
                 .settings_window
@@ -2773,7 +2805,7 @@ unsafe fn pwstr_to_string(pw: windows::core::PWSTR) -> String {
     String::from_utf16_lossy(slice)
 }
 
-fn active_tab_after_close(active: usize, closed: usize, remaining: usize) -> usize {
+pub(crate) fn active_tab_after_close(active: usize, closed: usize, remaining: usize) -> usize {
     if closed < active {
         active - 1
     } else {

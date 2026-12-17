@@ -10,5 +10,6 @@ pub mod navigation;
 pub mod settings;
 pub mod shell_context_menu;
 pub mod structs;
+pub mod tab_moves;
 pub mod updates;
 pub mod windowsoverrides;

@@ -8,6 +8,7 @@ app already handles, so file logic stays in one place. */
 use crate::core::drives::DriveInfo;
 use crate::core::fs::{MY_HOME_PATH, MY_PC_PATH, MY_RECYCLE_BIN_PATH};
 use crate::core::icons::IconCache;
+use crate::core::indexer::SidePane;
 use crate::core::quick_access::QuickAccessItem;
 use crate::gui::explorer_style::{
     self as xs, ExplorerColors, glyph, paint_glyph, paint_glyph_two_tone,
@@ -21,6 +22,7 @@ use crate::gui::windows::containers::structs::{
     ItemViewerDisplayMode, ItemViewerNavBarAction, SidebarAction, TabInfo, TabView, TabsAction,
     TopbarAction,
 };
+use crate::gui::windows::tab_moves::TabPull;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2,
 };
@@ -129,13 +131,27 @@ fn button_fill(
     rect: Rect,
     c: &ExplorerColors,
     surface: Color32,
-) {
-    if resp.is_pointer_button_down_on() {
-        ui.painter()
-            .rect_filled(rect, 4.0, c.hover_on(c.hover_on(surface)));
+) -> Color32 {
+    let fill = if resp.is_pointer_button_down_on() {
+        c.hover_on(c.hover_on(surface))
     } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 4.0, c.hover_on(surface));
-    }
+        c.hover_on(surface)
+    } else {
+        return surface;
+    };
+    ui.painter().rect_filled(rect, 4.0, fill);
+    fill
+}
+
+/* The shell's own name for Eden's virtual locations, so it can give their icons. */
+pub(crate) fn shell_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    let place = match path.to_string_lossy().as_ref() {
+        p if p == MY_PC_PATH => SHELL_THIS_PC,
+        p if p == MY_HOME_PATH => SHELL_HOME,
+        p if p == MY_RECYCLE_BIN_PATH => SHELL_RECYCLE_BIN,
+        _ => return path.into(),
+    };
+    PathBuf::from(place).into()
 }
 
 fn icon_image(
@@ -145,24 +161,7 @@ fn icon_image(
     is_dir: bool,
     rect: Rect,
 ) {
-    // Eden's virtual locations use the shell's own icons.
-    let mapped;
-    let path = match path.to_string_lossy().as_ref() {
-        p if p == MY_PC_PATH => {
-            mapped = PathBuf::from(SHELL_THIS_PC);
-            mapped.as_path()
-        }
-        p if p == MY_HOME_PATH => {
-            mapped = PathBuf::from(SHELL_HOME);
-            mapped.as_path()
-        }
-        p if p == MY_RECYCLE_BIN_PATH => {
-            mapped = PathBuf::from(SHELL_RECYCLE_BIN);
-            mapped.as_path()
-        }
-        _ => path,
-    };
-    if let Some(tex) = icon_cache.get_small(path, is_dir) {
+    if let Some(tex) = icon_cache.get_small(&shell_path(path), is_dir) {
         painter.image(
             (&tex).into(),
             rect,
@@ -631,6 +630,33 @@ fn submenu(
 // Tab strip
 // ------------------------------------------------------------------
 
+pub const TAB_RECTS: &str = "sx_tab_rects";
+pub type TabRects = Vec<(u64, Rect)>;
+
+/* The place among the tabs that a tab dropped at `x` takes. */
+pub fn tab_insertion(tabs: &[(u64, Rect)], x: f32) -> usize {
+    tabs.iter().filter(|(_, r)| x > r.center().x).count()
+}
+
+fn insertion_line(
+    painter: &egui::Painter,
+    strip: Rect,
+    tabs: &[(u64, Rect)],
+    at: usize,
+    c: &ExplorerColors,
+) {
+    let x = match (tabs.get(at), tabs.last()) {
+        (Some((_, r)), _) => r.left(),
+        (None, Some((_, r))) => r.right(),
+        (None, None) => return,
+    };
+    painter.vline(
+        x,
+        strip.top() + 10.0..=strip.bottom() - 6.0,
+        Stroke::new(2.0, c.accent),
+    );
+}
+
 /* Draws the tab strip plus the caption buttons. Returns tab actions. */
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tab_strip(
@@ -642,6 +668,7 @@ pub fn draw_tab_strip(
     icon_cache: &IconCache,
     hwnd: Option<HWND>,
     drag_pointer: Option<Pos2>,
+    incoming_tab_x: Option<f32>,
 ) -> TabsAction {
     let mut action = TabsAction::default();
     let painter = ui.painter_at(rect);
@@ -655,8 +682,8 @@ pub fn draw_tab_strip(
     let caption_w = xs::CAPTION_BUTTON_WIDTH * 3.0;
     let plus_w = 40.0;
     let min_drag = 46.0;
-    let left = rect.left() + 8.0;
-    let avail = (rect.width() - 8.0 - caption_w - plus_w - min_drag).max(0.0);
+    let left = rect.left() + xs::TAB_STRIP_LEFT;
+    let avail = (rect.width() - xs::TAB_STRIP_LEFT - caption_w - plus_w - min_drag).max(0.0);
     let n = tabs.len().max(1) as f32;
     let tab_w = (avail / n)
         .clamp(xs::TAB_MIN_WIDTH, xs::TAB_MAX_WIDTH)
@@ -664,7 +691,7 @@ pub fn draw_tab_strip(
     let visible = ((avail / tab_w).floor() as usize).max(1).min(tabs.len());
 
     let reorder_key = egui::Id::new("sx_tab_reorder");
-    let mut tab_rects: Vec<(u64, Rect)> = Vec::with_capacity(visible);
+    let mut tab_rects: TabRects = Vec::with_capacity(visible);
     let active_index = tabs.iter().position(|t| t.id == active_id);
     let mut hovered_index: Option<usize> = None;
 
@@ -676,7 +703,8 @@ pub fn draw_tab_strip(
             vec2(tab_w, xs::TAB_HEIGHT),
         );
         let resp = ui.interact(r, ui.id().with(("sx_tab", tab.id)), Sense::click_and_drag());
-        if resp.hovered() {
+        /* The close button lies on top of its tab; pointing at it is still on the tab. */
+        if ui.rect_contains_pointer(r) {
             hovered_index = Some(i);
         }
         tab_rects.push((tab.id, r));
@@ -736,8 +764,8 @@ pub fn draw_tab_strip(
         } else if is_hovered {
             painter.rect_filled(
                 Rect::from_min_max(
-                    pos2(r.left() + 2.0, r.top() + 2.0),
-                    pos2(r.right() - 2.0, r.bottom() - 6.0),
+                    pos2(r.left() + 2.0, r.top() + 1.0),
+                    pos2(r.right() - 2.0, r.bottom() - 5.0),
                 ),
                 6.0,
                 c.tab_hover,
@@ -769,7 +797,7 @@ pub fn draw_tab_strip(
         // Close button (active or hovered tab)
         let close_rect = Rect::from_center_size(
             pos2(r.right() - 17.0, icon_rect.center().y),
-            vec2(28.0, 24.0),
+            vec2(24.0, 20.0),
         );
         let show_close = is_active || is_hovered;
         let close_resp = if show_close {
@@ -821,46 +849,57 @@ pub fn draw_tab_strip(
             action.activate = Some(tab.id);
         }
         if resp.drag_started() {
-            ui.ctx().data_mut(|d| d.insert_temp(reorder_key, tab.id));
+            if tabs.len() == 1 {
+                /* The only tab takes its window along. */
+                crate::gui::windows::windowsoverrides::set_moving_only_tab(true);
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            } else {
+                let held = ui.input(|i| i.pointer.press_origin()).unwrap_or(r.min);
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(reorder_key, (tab.id, held - r.min)));
+            }
         }
-        if resp.hovered() && tab.full_path.to_string_lossy() != tab.title {
+        if resp.hovered()
+            && !crate::core::launch::is_virtual_path(&tab.full_path)
+            && tab.full_path.to_string_lossy() != tab.title
+        {
             // Explorer shows the folder path as the tab tooltip.
             let _ = resp.clone().on_hover_text(tab.full_path.to_string_lossy());
         }
     }
 
-    // Tab reordering by drag.
-    let dragged: Option<u64> = ui.ctx().data(|d| d.get_temp(reorder_key));
-    if let Some(dragged_id) = dragged {
-        let released = ui.input(|i| i.pointer.any_released() || !i.pointer.any_down());
-        if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+    /* A dragged tab moves within the strip, or leaves it for a window of its own. */
+    let dragged: Option<(u64, Vec2)> = ui.ctx().data(|d| d.get_temp(reorder_key));
+    if let Some((dragged_id, grab)) = dragged {
+        let mut released = ui.input(|i| i.pointer.any_released() || !i.pointer.any_down());
+        if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
             let from = tab_rects.iter().position(|(id, _)| *id == dragged_id);
-            let insertion = tab_rects
-                .iter()
-                .filter(|(_, r)| pointer.x > r.center().x)
-                .count();
-            if let Some(from) = from {
-                if insertion != from && insertion != from + 1 && tab_rects.len() > 1 {
-                    let x = if insertion < tab_rects.len() {
-                        tab_rects[insertion].1.left()
-                    } else {
-                        tab_rects[tab_rects.len() - 1].1.right()
-                    };
-                    painter.vline(
-                        x,
-                        rect.top() + 10.0..=rect.bottom() - 6.0,
-                        Stroke::new(2.0, c.accent),
-                    );
-                    if released {
-                        action.reorder = Some((dragged_id, insertion));
-                    }
+            let insertion = tab_insertion(&tab_rects, pointer.x);
+            if !rect.expand(xs::TAB_PULL_DISTANCE).contains(pointer) {
+                action.pull_out = Some(TabPull {
+                    id: dragged_id,
+                    grab,
+                });
+                released = true;
+            } else if let Some(from) = from
+                && insertion != from
+                && insertion != from + 1
+            {
+                insertion_line(&painter, rect, &tab_rects, insertion, c);
+                if released {
+                    action.reorder = Some((dragged_id, insertion));
                 }
             }
         }
         if released {
-            ui.ctx().data_mut(|d| d.remove::<u64>(reorder_key));
+            ui.ctx().data_mut(|d| d.remove::<(u64, Vec2)>(reorder_key));
         }
     }
+    if let Some(x) = incoming_tab_x {
+        insertion_line(&painter, rect, &tab_rects, tab_insertion(&tab_rects, x), c);
+    }
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(TAB_RECTS), tab_rects));
 
     // "+" new tab
     let plus_left = left + visible as f32 * tab_w + 4.0;
@@ -892,6 +931,7 @@ pub fn draw_tab_strip(
                 crate::gui::windows::windowsoverrides::toggle_window_fullscreen(hwnd);
             }
         } else if drag_resp.drag_started() {
+            crate::gui::windows::windowsoverrides::set_moving_only_tab(false);
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
     }
@@ -905,7 +945,7 @@ pub fn draw_tab_strip(
     action
 }
 
-fn elide(ui: &egui::Ui, text: &str, max_w: f32) -> String {
+pub(crate) fn elide(ui: &egui::Ui, text: &str, max_w: f32) -> String {
     if text_width(ui, text) <= max_w {
         return text.to_string();
     }
@@ -1143,8 +1183,8 @@ pub fn draw_nav_row(
         (glyph::REFRESH, true, "Refresh (F5)"),
     ];
     for (i, (g, enabled, tip)) in buttons.into_iter().enumerate() {
-        let center = pos2(rect.left() + 28.0 + i as f32 * 48.0, cy);
-        let r = Rect::from_center_size(center, vec2(40.0, 32.0));
+        let center = pos2(rect.left() + 27.0 + i as f32 * 48.0, cy);
+        let r = Rect::from_center_size(center, xs::ICON_BUTTON);
         let resp = ui.interact(
             r,
             ui.id().with(("sx_nav_btn", i)),
@@ -1161,7 +1201,7 @@ pub fn draw_nav_row(
             &painter,
             r,
             g,
-            16.0,
+            12.0,
             if enabled { c.icon } else { c.text_disabled },
         );
         let resp = tooltip(resp, tip);
@@ -1345,9 +1385,10 @@ fn draw_address_bar(
             view.breadcrumb_just_started_editing = true;
         }
         action.is_breadcrumb_path_edit_active = resp.has_focus();
-        let (enter, escape) = ui.input(|i| {
+        /* Taken away from the file list, which would open what is selected. */
+        let (enter, escape) = ui.input_mut(|i| {
             (
-                i.key_pressed(egui::Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
                 i.key_pressed(egui::Key::Escape),
             )
         });
@@ -1478,7 +1519,7 @@ fn draw_address_bar(
     } else {
         // Explorer draws a monochrome "This PC" or house glyph here.
         let place = if is_home { '\u{E80F}' } else { '\u{E7F4}' };
-        paint_glyph(&painter, icon_rect, place, 16.0, c.text);
+        paint_glyph(&painter, icon_rect, place, 16.0, c.command_icon);
     }
 
     // Fit crumbs: drop leading ones until they fit.
@@ -1631,7 +1672,13 @@ fn chevron_with_menu(
     } else {
         g
     };
-    paint_glyph(ui.painter(), rect, shown, 8.0, c.text);
+    paint_glyph(
+        ui.painter(),
+        rect.translate(vec2(1.0, 0.0)),
+        shown,
+        10.0,
+        c.text,
+    );
 
     egui::Popup::menu(&resp)
         .frame(menu_frame(c))
@@ -1678,7 +1725,7 @@ fn list_child_folders(parent: &Path) -> Vec<(String, PathBuf)> {
                 .collect()
         })
         .unwrap_or_default();
-    out.sort_by_key(|(n, _)| n.to_lowercase());
+    out.sort_by_cached_key(|(n, _)| crate::core::utils::sorting::name_sort_key(n));
     out.truncate(500);
     out
 }
@@ -1734,8 +1781,13 @@ fn draw_search_box(
         resp.request_focus();
         state.focus_search = false;
     }
+    if resp.lost_focus() {
+        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    }
     if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         filter.query.clear();
+        filter.active = false;
+        filter.dirty = true;
         ui.memory_mut(|m| m.surrender_focus(id));
     }
     if filter.query != before {
@@ -1759,7 +1811,7 @@ fn draw_search_box(
             filter.dirty = true;
         }
     } else {
-        paint_glyph(&painter, glyph_rect, glyph::SEARCH, 14.0, c.text_secondary);
+        paint_glyph(&painter, glyph_rect, glyph::SEARCH, 12.0, c.text);
     }
 }
 
@@ -1773,13 +1825,14 @@ pub struct CommandBarOut {
     pub topbar: TopbarAction,
     pub item: Option<ItemViewerAction>,
     pub toggle_hidden: bool,
-    pub toggle_preview: bool,
+    pub toggle_pane: Option<SidePane>,
     pub toggle_compact: bool,
     pub set_display_mode: Option<ItemViewerDisplayMode>,
     pub set_icon_size: Option<crate::gui::windows::containers::structs::GalleryThumbnailSize>,
     pub set_group_by: Option<crate::gui::windows::containers::grouping::GroupBy>,
     pub open_terminal: bool,
     pub context_command: Option<ContextCommand>,
+    pub share: Option<Vec<PathBuf>>,
 }
 
 /* The extra command bar buttons Explorer shows for what is selected or open. */
@@ -1872,7 +1925,7 @@ pub fn draw_command_bar(
     c: &ExplorerColors,
     clipboard_has_files: bool,
     show_hidden: bool,
-    preview_open: bool,
+    side_pane: SidePane,
     compact: bool,
     dark_mode: bool,
     has_split: bool,
@@ -1900,12 +1953,17 @@ pub fn draw_command_bar(
     let has_sel = !selected.is_empty();
     let can_edit = has_sel && !is_recycle && !is_root;
     let can_paste = clipboard_has_files && !is_recycle && !is_root;
+    let can_share = can_edit
+        && view
+            .files
+            .iter()
+            .all(|f| !f.is_dir || !view.explorer_state.selected_paths.contains(&f.path));
     /* Positions below are measured on Explorer's command bar, whose content sits
     one pixel below the bar's centre. */
     let cy = rect.center().y + 1.0;
 
     // "New" dropdown
-    let new_rect = Rect::from_min_size(pos2(rect.left() + 8.0, cy - 16.0), vec2(81.0, 32.0));
+    let new_rect = Rect::from_min_size(pos2(rect.left() + 8.0, cy - 18.0), vec2(81.0, 36.0));
     let is_home = view.nav.current == Path::new(MY_HOME_PATH);
     let new_enabled = !is_recycle && !is_root && !is_home;
     let new_resp = labeled_button(
@@ -1929,7 +1987,7 @@ pub fn draw_command_bar(
                 new_menu_items(ui, c, icon_cache, &view.nav.current, hwnd, &mut out.item);
             });
     }
-    vsep(&painter, rect.left() + 96.0, cy, c);
+    vsep(&painter, rect.left() + 95.0, cy, c);
 
     // Cut / copy / paste / rename / share / delete
     let icons: [(char, bool, &str); 6] = [
@@ -1941,12 +1999,12 @@ pub fn draw_command_bar(
             can_edit && selected.len() == 1,
             "Rename (F2)",
         ),
-        (glyph::SHARE, false, "Share (not available yet)"),
+        (glyph::SHARE, can_share, "Share"),
         (glyph::DELETE, has_sel && !is_root, "Delete (Delete)"),
     ];
     for (i, (g, enabled, tip)) in icons.into_iter().enumerate() {
-        let center = pos2(rect.left() + 123.0 + i as f32 * 48.0, cy);
-        let r = Rect::from_center_size(center, vec2(40.0, 32.0));
+        let center = pos2(rect.left() + 122.0 + i as f32 * 48.0, cy);
+        let r = Rect::from_center_size(center, xs::ICON_BUTTON);
         let resp = ui.interact(
             r,
             ui.id().with(("sx_cmd_icon", i)),
@@ -1956,19 +2014,12 @@ pub fn draw_command_bar(
                 Sense::hover()
             },
         );
-        if enabled {
-            button_fill(ui, &resp, r, c, c.content);
-        }
-        let accent = if enabled {
-            c.icon_accent
+        let surface = if enabled {
+            button_fill(ui, &resp, r, c, c.content)
         } else {
-            c.icon_accent.lerp_to_gamma(c.content, 0.65)
+            c.content
         };
-        let base = if enabled { c.icon } else { c.text_disabled };
-        match command_icon_accent(g) {
-            Some(part) => paint_glyph_two_tone(&painter, r, g, 16.0, base, accent, part),
-            None => paint_glyph(&painter, r, g, 16.0, base),
-        }
+        paint_command_icon(&painter, r, g, c.command_tones(enabled), surface);
         let resp = tooltip(resp, tip);
         if enabled && resp.clicked() {
             match i {
@@ -1976,6 +2027,7 @@ pub fn draw_command_bar(
                 1 => out.nav.context_action = Some(ItemViewerContextAction::Copy(selected.clone())),
                 2 => out.nav.context_action = Some(ItemViewerContextAction::Paste),
                 3 => out.nav.rename_path = selected.first().cloned(),
+                4 => out.share = Some(selected.clone()),
                 _ => {
                     let permanent = is_recycle || ui.input(|i| i.modifiers.shift);
                     out.nav.context_action = Some(ItemViewerContextAction::Delete {
@@ -1986,10 +2038,10 @@ pub fn draw_command_bar(
             }
         }
     }
-    vsep(&painter, rect.left() + 389.0, cy, c);
+    vsep(&painter, rect.left() + 388.0, cy, c);
 
     // Sort
-    let sort_rect = Rect::from_min_size(pos2(rect.left() + 396.0, cy - 16.0), vec2(79.0, 32.0));
+    let sort_rect = Rect::from_min_size(pos2(rect.left() + 395.0, cy - 18.0), vec2(79.0, 36.0));
     let sort_resp = labeled_button(
         ui,
         sort_rect,
@@ -2061,7 +2113,7 @@ pub fn draw_command_bar(
         });
 
     // View
-    let view_rect = Rect::from_min_size(pos2(rect.left() + 484.0, cy - 16.0), vec2(82.0, 32.0));
+    let view_rect = Rect::from_min_size(pos2(rect.left() + 482.0, cy - 18.0), vec2(83.0, 36.0));
     let view_resp = labeled_button(
         ui,
         view_rect,
@@ -2107,9 +2159,14 @@ pub fn draw_command_bar(
                 }
             }
             menu_separator(ui, c);
-            if menu_radio_item(ui, c, Some(glyph::PREVIEW), "Preview pane", preview_open) {
-                out.toggle_preview = true;
-                ui.close();
+            for (pane, g, label) in [
+                (SidePane::Details, glyph::DETAILS_PANE, "Details pane"),
+                (SidePane::Preview, glyph::PREVIEW, "Preview pane"),
+            ] {
+                if menu_radio_item(ui, c, Some(g), label, side_pane == pane) {
+                    out.toggle_pane = Some(pane);
+                    ui.close();
+                }
             }
             menu_separator(ui, c);
             let sub = menu_submenu_item(ui, c, Some('\u{E7B3}'), "Show");
@@ -2124,14 +2181,14 @@ pub fn draw_command_bar(
                 }
             });
         });
-    vsep(&painter, rect.left() + 573.0, cy, c);
+    vsep(&painter, rect.left() + 571.0, cy, c);
 
     /* Context buttons follow View: Explorer puts each icon 19 px after the separator
     and 24 px before its label, 25 px between buttons, and a separator 20 px after the
     last label. Buttons that would reach the Preview button move into See more. */
     let commands = contextual_commands(&view.nav.current, is_recycle, &selected, |p| p.is_file());
     let right_limit = rect.right() - 12.0 - 86.0 - 12.0 - 52.0;
-    let mut sep_x = rect.left() + 573.0;
+    let mut sep_x = rect.left() + 571.0;
     let mut overflow: Vec<ContextCommand> = Vec::new();
     let mut x = sep_x + 9.0;
     for (i, command) in commands.iter().enumerate() {
@@ -2140,7 +2197,7 @@ pub fn draw_command_bar(
             overflow.push(command.clone());
             continue;
         }
-        let r = Rect::from_min_size(pos2(x, cy - 16.0), vec2(w, 32.0));
+        let r = Rect::from_min_size(pos2(x, cy - 18.0), vec2(w, 36.0));
         let resp = labeled_button(
             ui,
             r,
@@ -2157,22 +2214,22 @@ pub fn draw_command_bar(
         x += w + 4.0;
         sep_x = r.right() - 1.0;
     }
-    if sep_x > rect.left() + 573.0 {
+    if sep_x > rect.left() + 571.0 {
         vsep(&painter, sep_x, cy, c);
     }
 
     // "..." See more
-    let more_rect = Rect::from_center_size(pos2(sep_x + 26.0, cy), vec2(40.0, 32.0));
+    let more_rect = Rect::from_center_size(pos2(sep_x + 25.0, cy), xs::ICON_BUTTON);
     let more_resp = ui.interact(more_rect, ui.id().with("sx_cmd_more"), Sense::click());
     button_fill(ui, &more_resp, more_rect, c, c.content);
     /* Explorer's "See more" is three 4 px dots, 6 px apart. */
     for k in -1..=1 {
         painter.circle_filled(
             pos2(
-                more_rect.center().x - 1.5 + k as f32 * 6.0,
-                more_rect.center().y,
+                more_rect.center().x + k as f32 * 6.0,
+                more_rect.center().y + 0.5,
             ),
-            1.6,
+            1.5,
             c.icon,
         );
     }
@@ -2302,61 +2359,97 @@ pub fn draw_command_bar(
             }
         });
 
-    // Preview toggle (right)
+    /* The button at the right belongs to whichever pane was used last. */
+    let (pane, pane_glyph, pane_label, pane_tip) = if side_pane.button_is_preview() {
+        (
+            SidePane::Preview,
+            glyph::PREVIEW,
+            "Preview",
+            "Show or hide the preview pane (Alt+P)",
+        )
+    } else {
+        (
+            SidePane::Details,
+            glyph::DETAILS_PANE,
+            "Details",
+            "Show or hide the details pane (Alt+Shift+P)",
+        )
+    };
     let prev_w = 86.0;
     let prev_rect = Rect::from_min_size(
-        pos2(rect.right() - 12.0 - prev_w, cy - 16.0),
-        vec2(prev_w, 32.0),
+        pos2(rect.right() - 12.0 - prev_w, cy - 18.0),
+        vec2(prev_w, 36.0),
     );
     let prev_resp = labeled_button(
         ui,
         prev_rect,
         c,
-        glyph::PREVIEW,
-        "Preview",
+        pane_glyph,
+        pane_label,
         false,
         true,
         ("sx_cmd_preview",),
     );
-    /* Explorer's Preview icon always shows its reading pane in the accent. */
-    let _ = preview_open;
-    let icon_rect = Rect::from_center_size(pos2(prev_rect.left() + 18.0, cy), Vec2::splat(16.0));
-    let pane_clip = Rect::from_min_max(
-        pos2(icon_rect.center().x + 1.0, icon_rect.top()),
-        icon_rect.max,
-    );
-    paint_glyph(
-        &painter.with_clip_rect(pane_clip.intersect(painter.clip_rect())),
-        icon_rect,
-        glyph::PREVIEW,
-        16.0,
-        c.input_focus_line,
-    );
-    if tooltip(prev_resp, "Show the preview pane (Alt+P)").clicked() {
-        out.toggle_preview = true;
+    if tooltip(prev_resp, pane_tip).clicked() {
+        out.toggle_pane = Some(pane);
     }
     if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::P)) {
-        out.toggle_preview = true;
+        out.toggle_pane = Some(if ui.input(|i| i.modifiers.shift) {
+            SidePane::Details
+        } else {
+            SidePane::Preview
+        });
     }
     if ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::N))
         && new_enabled
     {
         out.nav.create_folder = true;
     }
+    use crate::gui::windows::containers::structs::GalleryThumbnailSize as S;
+    let view_keys = [
+        (egui::Key::Num1, Some(S::ExtraLarge)),
+        (egui::Key::Num2, Some(S::Medium)),
+        (egui::Key::Num3, Some(S::Small)),
+        (egui::Key::Num4, Some(S::ExtraSmall)),
+        (egui::Key::Num5, Some(S::List)),
+        (egui::Key::Num6, None),
+        (egui::Key::Num7, Some(S::Tiles)),
+        (egui::Key::Num8, Some(S::Content)),
+    ];
+    let pressed = ui.input(|i| {
+        if !(i.modifiers.ctrl && i.modifiers.shift) {
+            return None;
+        }
+        view_keys
+            .iter()
+            .find(|(key, _)| i.events.iter().any(|event| is_digit_press(event, *key)))
+            .map(|(_, size)| *size)
+    });
+    match pressed {
+        Some(None) => out.set_display_mode = Some(ItemViewerDisplayMode::Details),
+        Some(size) => out.set_icon_size = size,
+        None => {}
+    }
     out
+}
+
+/* With Shift held a digit key types a symbol on most keyboards, so the key's place counts. */
+fn is_digit_press(event: &egui::Event, digit: egui::Key) -> bool {
+    matches!(
+        event,
+        egui::Event::Key { key, physical_key, pressed: true, .. }
+            if *key == digit || *physical_key == Some(digit)
+    )
 }
 
 fn vsep(painter: &egui::Painter, x: f32, cy: f32, c: &ExplorerColors) {
     painter.vline(
         x.round() + 0.5,
-        cy - 12.0..=cy + 12.0,
+        cy - 16.0..=cy + 16.0,
         Stroke::new(1.0, c.command_separator),
     );
 }
 
-/* Command-bar button with glyph + label (+ optional dropdown chevron). */
-/* The blue part of Explorer's command bar icons, as fractions of the glyph square:
-the plus of New, scissor handles, the front sheet, the pasted sheet, the "A", and the share arrow. */
 fn run_context_button(
     command: &ContextCommand,
     view: &TabView,
@@ -2375,22 +2468,37 @@ fn run_context_button(
     }
 }
 
-fn command_icon_accent(g: char) -> Option<Rect> {
+/* The blue parts of Explorer's command bar icons, as fractions of the glyph square:
+the plus of New, scissor handles, the front sheet, the pasted sheet, the "A" and its text
+cursor, the share arrow and the reading pane. */
+fn command_icon_accent(g: char) -> Vec<Rect> {
     let part =
-        |x0: f32, y0: f32, x1: f32, y1: f32| Some(Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)));
+        |x0: f32, y0: f32, x1: f32, y1: f32| vec![Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))];
     match g {
         glyph::NEW => part(0.24, 0.24, 0.76, 0.76),
         glyph::CUT => part(0.0, 0.56, 1.0, 1.0),
-        glyph::COPY => part(0.0, 0.24, 0.76, 1.0),
+        glyph::COPY => part(0.34, 0.0, 1.0, 0.79),
         glyph::PASTE => part(0.42, 0.33, 1.0, 1.0),
-        glyph::RENAME => part(0.14, 0.24, 0.62, 0.76),
+        glyph::RENAME => [part(0.14, 0.24, 0.5, 0.76), part(0.48, 0.0, 0.81, 1.0)].concat(),
+        glyph::PREVIEW | glyph::DETAILS_PANE => part(0.56, 0.0, 1.0, 1.0),
         glyph::SHARE => part(0.4, 0.0, 1.0, 0.6),
         glyph::SORT => part(0.5, 0.0, 1.0, 1.0),
         glyph::EXTRACT_ALL => part(0.45, 0.4, 1.0, 1.0),
         glyph::SET_BACKGROUND => part(0.1, 0.1, 0.62, 0.6),
         glyph::ROTATE_LEFT | glyph::ROTATE_RIGHT | glyph::RESTORE_ITEMS => part(0.0, 0.0, 1.0, 1.0),
-        _ => None,
+        _ => Vec::new(),
     }
+}
+
+pub(crate) fn paint_command_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    g: char,
+    [base, accent]: [Color32; 2],
+    surface: Color32,
+) {
+    let parts = command_icon_accent(g);
+    paint_glyph_two_tone(painter, rect, g, 16.0, base, accent, surface, &parts);
 }
 
 fn labeled_button(
@@ -2412,33 +2520,28 @@ fn labeled_button(
             Sense::hover()
         },
     );
-    if enabled {
-        button_fill(ui, &resp, rect, c, c.content);
-    }
+    let surface = if enabled {
+        button_fill(ui, &resp, rect, c, c.content)
+    } else {
+        c.content
+    };
     let color = if enabled { c.text } else { c.text_disabled };
     let painter = ui.painter();
     let cy = rect.center().y;
     let icon_rect = Rect::from_center_size(pos2(rect.left() + 18.0, cy), Vec2::splat(16.0));
-    let base = if enabled { c.icon } else { c.text_disabled };
+    let tones = c.command_tones(enabled);
     if g == glyph::VIEW_LINES {
         /* Explorer's View button shows four plain lines, not a bulleted list. */
         for i in 0..4 {
-            let y = (icon_rect.top() + 3.5 + i as f32 * 3.0).round() + 0.5;
+            let y = (icon_rect.top() + 2.5 + i as f32 * 3.0).round() + 0.5;
             painter.hline(
                 icon_rect.left() + 0.5..=icon_rect.right() - 0.5,
                 y,
-                Stroke::new(1.0, base),
+                Stroke::new(1.0, tones[0]),
             );
         }
-    } else if let Some(part) = command_icon_accent(g) {
-        let accent = if enabled {
-            c.icon_accent
-        } else {
-            c.icon_accent.lerp_to_gamma(c.content, 0.65)
-        };
-        paint_glyph_two_tone(painter, icon_rect, g, 16.0, base, accent, part);
     } else {
-        paint_glyph(painter, icon_rect, g, 16.0, base);
+        paint_command_icon(painter, icon_rect, g, tones, surface);
     }
     paint_text(
         painter,
@@ -2450,7 +2553,7 @@ fn labeled_button(
     if dropdown {
         paint_glyph(
             painter,
-            Rect::from_center_size(pos2(rect.right() - 13.0, cy + 1.0), Vec2::splat(12.0)),
+            Rect::from_center_size(pos2(rect.right() - 14.0, cy), Vec2::splat(12.0)),
             glyph::CHEVRON_DOWN,
             8.0,
             color,
@@ -2499,7 +2602,7 @@ fn nav_subfolders(path: &Path) -> Vec<(PathBuf, String)> {
                 .collect()
         })
         .unwrap_or_default();
-    folders.sort_by_key(|(_, name)| name.to_lowercase());
+    folders.sort_by_cached_key(|(_, name)| crate::core::utils::sorting::name_sort_key(name));
     folders
 }
 
@@ -3244,6 +3347,46 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
 // Status bar
 // ------------------------------------------------------------------
 
+/* Explorer's own artwork, drawn pixel for pixel: a 16 px icon in a 24 px square. Explorer
+moves it one pixel while its view is the active one; here it stays put on purpose. */
+fn paint_view_toggle(
+    painter: &egui::Painter,
+    r: Rect,
+    mode: ItemViewerDisplayMode,
+    active: bool,
+    hovered: bool,
+    t: &xs::ViewToggleColors,
+) {
+    let frame = |fill: Color32, border: Color32| {
+        painter.rect_filled(r, 0.0, border);
+        painter.rect_filled(r.shrink(1.0), 0.0, fill);
+    };
+    if active {
+        frame(t.selected_fill, t.selected_border);
+    } else if hovered {
+        let line = Stroke::new(1.0, t.hover_border);
+        painter.rect_stroke(r, 0.0, line, egui::StrokeKind::Inside);
+    }
+    let origin = r.min + Vec2::splat(4.0);
+    if let Some([selected, plain]) = t.tile {
+        let tile = Rect::from_min_size(origin, Vec2::splat(16.0));
+        painter.rect_filled(tile, 2.0, if active { selected } else { plain });
+    }
+    let bar = |x: f32, y: f32, w: f32, h: f32, color: Color32| {
+        let min = origin + vec2(x, y);
+        painter.rect_filled(Rect::from_min_size(min, vec2(w, h)), 0.0, color);
+    };
+    if mode == ItemViewerDisplayMode::Details {
+        for y in [3.0, 6.0, 9.0, 12.0] {
+            bar(2.0, y, 12.0, 1.0, t.line);
+        }
+    } else {
+        bar(2.0, 2.0, 12.0, 10.0, t.line);
+        bar(3.0, 3.0, 10.0, 8.0, t.picture);
+        bar(2.0, 13.0, 12.0, 1.0, t.line);
+    }
+}
+
 pub fn draw_status_bar(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -3321,6 +3464,17 @@ pub fn draw_status_bar(
             cy - 7.0..=cy + 7.0,
             Stroke::new(1.0, c.text_secondary),
         );
+        /* A search result can come from any folder below this one: say which. */
+        if let (Some(search), Some(only), 1) =
+            (&view.search, selected.iter().next(), selected.len())
+            && let Some(below) = crate::core::search::location_below(only, &search.request.folder)
+            && !below.as_os_str().is_empty()
+        {
+            let room = rect.right() - 60.0 - (x + 9.0);
+            let place = elide(ui, &format!("In {}", below.display()), room);
+            let at = pos2(x + 9.0, cy);
+            paint_text(&painter, at, Align2::LEFT_CENTER, &place, c.text_detail);
+        }
     }
 
     if is_home {
@@ -3329,14 +3483,12 @@ pub fn draw_status_bar(
 
     // View toggles (right): Details, Large icons.
     let mut out = None;
-    for (i, (g, mode, tip)) in [
+    for (i, (mode, tip)) in [
         (
-            glyph::VIEW_DETAILS,
             ItemViewerDisplayMode::Details,
             "Display information about each item in the window. (Ctrl+Shift+6)",
         ),
         (
-            '\u{E739}',
             ItemViewerDisplayMode::Gallery,
             "Display items by using large thumbnails. (Ctrl+Shift+2)",
         ),
@@ -3344,31 +3496,21 @@ pub fn draw_status_bar(
     .into_iter()
     .enumerate()
     {
-        let center = pos2(rect.right() - 40.0 + i as f32 * 23.0, cy);
-        let r = Rect::from_center_size(center, vec2(20.0, 20.0));
+        let corner = pos2(rect.right() - 52.0 + i as f32 * 24.0, rect.top());
+        let r = Rect::from_min_size(corner, Vec2::splat(24.0));
         let resp = ui.interact(r, ui.id().with(("sx_status_view", i)), Sense::click());
         let active = view.display_mode == mode;
-        /* Explorer marks the active view with a light filled box and dark glyph. */
-        let glyph_color = if active {
-            painter.rect_filled(r, 3.0, c.hover_on(c.status_bar));
-            painter.rect_filled(r.shrink(3.0), 2.0, c.text_detail);
-            c.status_bar
-        } else {
-            if resp.hovered() {
-                painter.rect_filled(r, 3.0, c.hover_on(c.status_bar));
-            }
-            c.text
-        };
-        paint_glyph(&painter, r, g, 13.0, glyph_color);
+        paint_view_toggle(
+            ui.painter(),
+            r,
+            mode,
+            active,
+            resp.hovered(),
+            &c.view_toggle,
+        );
         if tooltip(resp, tip).clicked() && !active {
             out = Some(mode);
         }
-    }
-    if ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Num6)) {
-        out = Some(ItemViewerDisplayMode::Details);
-    }
-    if ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Num2)) {
-        out = Some(ItemViewerDisplayMode::Gallery);
     }
     out
 }

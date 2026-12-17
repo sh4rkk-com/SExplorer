@@ -1,11 +1,13 @@
 use crate::core::i18n::I18n;
 use crate::core::icons::IconCache;
+use crate::core::indexer::SidePane;
 use crate::core::indexer::{
     load_app_settings, load_favorites, load_tags, load_theme_settings,
     load_window_position_on_start, load_window_was_maximized_on_start,
 };
-use crate::core::launch::{InstanceRequest, take_instance_requests};
 use crate::core::utils::tabs::update_tab_infos_cache;
+use crate::core::utils::thumbnails::ThumbnailService;
+use crate::core::window_family::{Request, take_requests};
 use crate::gui::dragdrop::{DragDropBackend, DropTargets};
 use crate::gui::explorer_style as xs;
 use crate::gui::theme::{
@@ -13,11 +15,14 @@ use crate::gui::theme::{
 };
 use crate::gui::utils::{SortColumn, sort_files_by_keys};
 use crate::gui::windows::containers::enums::ItemViewerAction;
+use crate::gui::windows::containers::enums::ItemViewerContextAction;
 use crate::gui::windows::containers::explorer::draw_tab_content;
 use crate::gui::windows::containers::explorer_chrome::{
     CommandBarOut, NavPaneDrag, NavPaneState, NavRowState, draw_command_bar, draw_nav_pane,
     draw_nav_row, draw_status_bar, draw_tab_strip,
 };
+use crate::gui::windows::containers::explorer_details::{self, PaneAction};
+use crate::gui::windows::containers::explorer_preview;
 use crate::gui::windows::containers::structs::{
     FavoriteItem, FileOpState, ItemViewerColumnState, ItemViewerFolderSizeState,
     ItemViewerNavBarAction, RenameState, SidebarAction, SplitSide, TabInfo, TabState, TabsAction,
@@ -33,6 +38,8 @@ use crate::gui::windows::mainwindow_imp::{
 use crate::gui::windows::structs::{
     AboutWindow, AppSettings, Navigation, SettingsWindow, SidebarState, ThemeCustomizer,
 };
+use crate::gui::windows::tab_moves::{FloatingTab, TabPull};
+use crate::gui::windows::windowsoverrides as native;
 use crate::gui::windows::windowsoverrides::{
     CAPTION_CONTROLS_WIDTH, TITLE_BAR_HEIGHT, apply_window_override, apply_window_theme,
     consume_clipboard_dirty, install_wndproc, set_window_position,
@@ -49,6 +56,13 @@ use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reveal {
+    Done,
+    Draw { focus: bool },
+    Drawn { focus: bool },
+}
+
 pub struct MainWindow {
     // MainWindow General Variables
     pub(crate) theme: ThemeMode,
@@ -60,6 +74,10 @@ pub struct MainWindow {
     pub(crate) parked: bool,
     /* Started with --background: cloaked on the first frame, hidden on the next. */
     background_start: Option<bool>,
+    /* A window that waited hidden stays cloaked until its new content is drawn. */
+    reveal: Reveal,
+    pub(crate) tab_pull: Option<TabPull>,
+    pub(crate) floating_tab: Option<FloatingTab>,
     pub(crate) theme_customizer: ThemeCustomizer,
     pub(crate) settings_window: SettingsWindow,
     pub(crate) about_window: AboutWindow,
@@ -85,6 +103,7 @@ pub struct MainWindow {
     pub(crate) rename_state: Option<RenameState>,
     pub(crate) dragdrop: Option<Box<dyn DragDropBackend>>,
     pub(crate) file_type_cache: HashMap<String, String>,
+    pub(crate) pane_pictures: ThumbnailService,
     pub(crate) tags_state: TagsState,
     pub(crate) file_op: Option<FileOpState>,
     pub(crate) undo_history: crate::core::undo::UndoHistory,
@@ -274,6 +293,9 @@ impl Default for MainWindow {
             applied_font_name: None,
             parked: false,
             background_start: None,
+            reveal: Reveal::Done,
+            tab_pull: None,
+            floating_tab: None,
             theme_save_pending: false,
             window_override_set: false,
             dragdrop: None,
@@ -281,6 +303,7 @@ impl Default for MainWindow {
             icon_cache_needs_invalidation: false,
 
             file_type_cache: HashMap::new(),
+            pane_pictures: ThumbnailService::for_pane(),
             tags_state: load_tags()
                 .map(TagsState::from_snapshot)
                 .unwrap_or_default(),
@@ -376,31 +399,97 @@ impl MainWindow {
         app
     }
 
-    /* A later launch asked for a window. A parked window comes back as a new
-    one would open; a window already on screen gets the folders as new tabs, or
-    a new tab at the start folder for a plain launch. */
-    fn open_requested(&mut self, paths: &[PathBuf]) {
+    /* A waiting window becomes a new one. The folder views, the theme and the window size
+    may have changed in another window since this one was made, so it starts from disk. */
+    fn begin_anew(&mut self) {
         if std::mem::take(&mut self.parked) {
-            if !paths.is_empty() {
-                self.open_startup_paths(paths);
-            }
+            self.start_over();
+        }
+    }
+
+    fn open_requested(&mut self, paths: &[PathBuf]) {
+        self.begin_anew();
+        if !paths.is_empty() {
+            self.open_startup_paths(paths);
+        }
+        if let Some(hwnd) = self.hwnd.filter(|_| self.window_override_set) {
+            native::match_maximized(hwnd, self.opens_maximized());
+            self.place_window(hwnd);
+        }
+    }
+
+    fn opens_maximized(&self) -> bool {
+        load_window_was_maximized_on_start()
+            || matches!(
+                self.settings_window.current_settings.window_size_mode,
+                crate::core::indexer::WindowSizeMode::FullScreen
+            )
+    }
+
+    /* The native viewport applies the maximized state at start-up. Avoid calling ShowWindow
+    again here, which causes a visible normal-to-maximized flash. */
+    fn place_window(&self, hwnd: HWND) {
+        if self.opens_maximized() {
             return;
         }
-        if paths.is_empty() {
-            let start = self
-                .settings_window
-                .current_settings
-                .start_path
-                .clone()
-                .unwrap_or_else(|| PathBuf::from(crate::core::fs::MY_PC_PATH));
-            self.open_new_tab(crate::core::shell_settings::resolve_start_path(&start));
-        } else {
-            for path in paths {
-                self.open_new_tab(path.clone());
-            }
+        native::set_window_mode(
+            hwnd,
+            &self.settings_window.current_settings.window_size_mode,
+        );
+        if let Some((x, y)) = load_window_position_on_start() {
+            set_window_position(hwnd, x, y);
         }
-        self.focused_split = SplitSide::Primary;
-        self.load_path();
+        native::clamp_window_to_monitor_work_area(hwnd);
+        native::cascade_window(hwnd);
+    }
+
+    fn handle_request(&mut self, ctx: &egui::Context, request: Request) {
+        match request {
+            Request::Quit => {
+                native::allow_close();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Request::Open(paths) => {
+                self.open_requested(&paths);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                self.reveal = Reveal::Draw { focus: true };
+            }
+            Request::Float { tab, .. } => {
+                self.begin_anew();
+                self.become_window_of(tab);
+                self.reveal = Reveal::Draw { focus: false };
+            }
+            Request::Land => {
+                if let Some(hwnd) = self.hwnd {
+                    native::stop_floating(hwnd);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            Request::Discard => self.discard_window(ctx),
+            Request::AddTab { tab, screen_x } => {
+                native::forget_tab_over_strip();
+                self.add_received_tab(ctx, tab, screen_x);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            Request::Retire => {}
+        }
+    }
+
+    fn discard_window(&mut self, ctx: &egui::Context) {
+        if let Some(hwnd) = self.hwnd {
+            native::stop_floating(hwnd);
+            native::hide_window(hwnd);
+        }
+        self.start_over();
+        self.wait_hidden(ctx);
+    }
+
+    fn wait_hidden(&mut self, ctx: &egui::Context) {
+        self.parked = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        crate::core::window_family::wait_again();
+        crate::core::launch::trim_working_set();
     }
 
     /* Closing the resident window: save as an exit would, then start over
@@ -409,6 +498,13 @@ impl MainWindow {
     native window, its hooks, the icon cache, undo and clipboard state stay. */
     fn park(&mut self) {
         self.cleanup_resources();
+        self.start_over();
+    }
+
+    fn start_over(&mut self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let window_override_set = self.window_override_set;
         let hwnd = self.hwnd.take();
         let dragdrop = self.dragdrop.take();
         let icon_cache = self.icon_cache.take();
@@ -424,11 +520,10 @@ impl MainWindow {
 
         *self = Self::default();
 
-        self.parked = true;
         self.hwnd = hwnd;
         self.dragdrop = dragdrop;
         self.icon_cache = icon_cache;
-        self.window_override_set = true;
+        self.window_override_set = window_override_set;
         self.undo_history = undo_history;
         self.applied_font_name = applied_font_name;
         self.theme_dirty = theme_dirty;
@@ -454,6 +549,14 @@ impl MainWindow {
 }
 
 impl eframe::App for MainWindow {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if crate::gui::windows::windowsoverrides::take_paste_press() {
+            raw_input
+                .events
+                .push(crate::gui::windows::containers::itemviewer_helper::paste_event());
+        }
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         if xs::mica_active() {
             return [0.0; 4];
@@ -464,22 +567,19 @@ impl eframe::App for MainWindow {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        for request in take_instance_requests() {
-            match request {
-                InstanceRequest::Quit => {
-                    crate::gui::windows::windowsoverrides::allow_close();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                InstanceRequest::Open(paths) => {
-                    if let Some(hwnd) = self.hwnd {
-                        crate::gui::windows::windowsoverrides::set_window_cloaked(hwnd, false);
-                    }
-                    self.open_requested(&paths);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
+        if let Reveal::Drawn { focus } = self.reveal {
+            self.reveal = Reveal::Done;
+            if let Some(hwnd) = self.hwnd {
+                native::set_window_cloaked(hwnd, false);
+            }
+            if focus {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
+        for request in take_requests() {
+            self.handle_request(ctx, request);
+        }
+        self.join_window_below();
         if self.background_start == Some(true) {
             self.background_start = None;
             if self.parked {
@@ -489,14 +589,14 @@ impl eframe::App for MainWindow {
         }
         if crate::gui::windows::windowsoverrides::take_park_request() {
             self.park();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            crate::core::launch::trim_working_set();
+            self.wait_hidden(ctx);
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // The watcher thread wakes the UI on each event; no idle heartbeat.
         self.refresh_changed_directories(ui.ctx());
+        self.update_searches(ui.ctx());
         xs::set_window_focused(ui.ctx().input(|i| i.viewport().focused.unwrap_or(true)));
 
         if crate::gui::windows::windowsoverrides::consume_system_theme_changed() {
@@ -516,6 +616,9 @@ impl eframe::App for MainWindow {
                     crate::gui::windows::windowsoverrides::set_window_cloaked(hwnd, true);
                     self.background_start = Some(true);
                     ui.ctx().request_repaint();
+                } else {
+                    /* Windows keeps a window back that the user did not start directly. */
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
 
                 unsafe {
@@ -546,27 +649,7 @@ impl eframe::App for MainWindow {
                         ),
                 );
 
-                let was_maximized = load_window_was_maximized_on_start();
-                let configured_mode = &self.settings_window.current_settings.window_size_mode;
-                let should_maximize = was_maximized
-                    || matches!(
-                        configured_mode,
-                        crate::core::indexer::WindowSizeMode::FullScreen
-                    );
-
-                // The native viewport already applied the maximized state.
-                // Avoid calling ShowWindow again here, which causes a visible
-                // normal-to-maximized flash during startup.
-                if !should_maximize {
-                    crate::gui::windows::windowsoverrides::set_window_mode(hwnd, configured_mode);
-
-                    if let Some((x, y)) = load_window_position_on_start() {
-                        set_window_position(hwnd, x, y);
-                    }
-
-                    crate::gui::windows::windowsoverrides::clamp_window_to_monitor_work_area(hwnd);
-                }
-
+                self.place_window(hwnd);
                 self.window_override_set = true;
             }
         }
@@ -692,14 +775,16 @@ impl eframe::App for MainWindow {
             .ctx()
             .data_mut(|d| d.get_temp(pane_state_id))
             .unwrap_or_default();
-        let mut preview_open: bool = ui
+        let mut side_pane: SidePane = ui
             .ctx()
             .data_mut(|d| d.get_temp(preview_id))
             .unwrap_or_else(|| {
                 crate::core::indexer::load_view_options()
-                    .is_some_and(|options| options.preview_pane)
+                    .map(|options| options.side_pane)
+                    .unwrap_or_default()
             });
         let mut cmd_out: Option<CommandBarOut> = None;
+        let mut pane_action: Option<PaneAction> = None;
         let mut status_mode: Option<
             crate::gui::windows::containers::structs::ItemViewerDisplayMode,
         > = None;
@@ -769,6 +854,7 @@ impl eframe::App for MainWindow {
                     &icon_cache,
                     self.hwnd,
                     drag_pointer,
+                    self.incoming_tab_x(ui.ctx()),
                 ));
 
                 // ---- Navigation row (acts on the focused view) ----
@@ -795,7 +881,7 @@ impl eframe::App for MainWindow {
                     self.settings_window
                         .current_settings
                         .show_hidden_files_folders,
-                    preview_open,
+                    side_pane,
                     xs::compact_view(),
                     dark,
                     has_split,
@@ -869,29 +955,62 @@ impl eframe::App for MainWindow {
                             .clamp(120.0, (body.width() - 200.0).max(120.0));
                 }
 
-                // ---- Preview pane (right) ----
-                let preview_w = if preview_open {
-                    (body.width() * 0.28).clamp(220.0, 480.0)
+                // ---- Details or preview pane (right) ----
+                let (narrowest, first_width) = xs::SIDE_PANE_WIDTH;
+                let widest = (body.width() - pane_rect.width() - narrowest).max(narrowest);
+                let pane_width_id = egui::Id::new("sx_side_pane_width");
+                let mut preview_w = if side_pane.is_open() {
+                    ui.data(|d| d.get_temp(pane_width_id))
+                        .unwrap_or(first_width)
+                        .clamp(narrowest, widest)
                 } else {
                     0.0
                 };
+                if side_pane.is_open() {
+                    let grip = egui::Rect::from_min_size(
+                        egui::pos2(body.right() - preview_w - 1.0, body.top()),
+                        egui::vec2(5.0, body.height()),
+                    );
+                    let id = egui::Id::new("sx_side_pane_splitter");
+                    let response = ui.interact(grip, id, egui::Sense::drag());
+                    if response.hovered() || response.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    if response.dragged() {
+                        preview_w = (preview_w - response.drag_delta().x).clamp(narrowest, widest);
+                        ui.data_mut(|d| d.insert_temp(pane_width_id, preview_w));
+                    }
+                }
                 let content_rect = egui::Rect::from_min_max(
                     egui::pos2(pane_rect.right() + xs::LIST_LEFT_MARGIN, body.top()),
                     egui::pos2(body.right() - preview_w, body.bottom()),
                 );
-                if preview_open {
+                if side_pane.is_open() {
                     let preview_rect = egui::Rect::from_min_max(
                         egui::pos2(body.right() - preview_w, body.top()),
                         body.right_bottom(),
                     );
-                    let view = self.tabs[self.active_tab].view_mut(focused_side);
-                    crate::gui::windows::containers::explorer_preview::draw_preview_pane(
-                        ui,
-                        preview_rect,
-                        view,
-                        &xc,
-                        &icon_cache,
-                    );
+                    let view = self.tabs[self.active_tab].view(focused_side);
+                    if side_pane == SidePane::Details {
+                        pane_action = explorer_details::draw_details_pane(
+                            ui,
+                            preview_rect,
+                            view,
+                            &mut self.pane_pictures,
+                            &mut self.file_type_cache,
+                            &xc,
+                            &icon_cache,
+                        );
+                    } else {
+                        explorer_preview::draw_preview_pane(
+                            ui,
+                            preview_rect,
+                            view,
+                            &mut self.pane_pictures,
+                            &xc,
+                            &icon_cache,
+                        );
+                    }
                 }
 
                 // ---- File list ----
@@ -1004,17 +1123,26 @@ impl eframe::App for MainWindow {
             });
 
         // Apply command-bar / status-bar requests that are not plain navigation actions.
-        if let Some(out) = cmd_out {
-            if out.toggle_preview {
-                preview_open = !preview_open;
+        if let Some(mut out) = cmd_out {
+            match pane_action {
+                Some(PaneAction::Share(path)) => out.share = Some(vec![path]),
+                Some(PaneAction::Properties(path)) => {
+                    out.item = Some(ItemViewerAction::Context(
+                        ItemViewerContextAction::Properties(vec![path]),
+                    ));
+                }
+                None => {}
+            }
+            if let Some(pane) = out.toggle_pane {
+                side_pane = side_pane.toggled(pane);
             }
             if out.toggle_compact {
                 xs::set_compact_view(!xs::compact_view());
             }
-            if out.toggle_preview || out.toggle_compact {
+            if out.toggle_pane.is_some() || out.toggle_compact {
                 let options = crate::core::indexer::ViewOptions {
                     compact: xs::compact_view(),
-                    preview_pane: preview_open,
+                    side_pane,
                 };
                 if let Err(err) = crate::core::indexer::save_view_options(options) {
                     eprintln!("Could not save view options: {err}");
@@ -1045,6 +1173,11 @@ impl eframe::App for MainWindow {
             if let Some(command) = out.context_command {
                 self.run_context_command(command);
             }
+            if let (Some(paths), Some(hwnd)) = (out.share, self.hwnd)
+                && let Err(err) = crate::core::share::share_files(paths, hwnd)
+            {
+                eprintln!("Could not open the Share window: {err}");
+            }
             if out.open_terminal {
                 let dir = self.tabs[self.active_tab]
                     .view(focused_side)
@@ -1070,7 +1203,7 @@ impl eframe::App for MainWindow {
         ui.ctx().data_mut(|d| {
             d.insert_temp(nav_state_id, nav_state);
             d.insert_temp(pane_state_id, pane_state);
-            d.insert_temp(preview_id, preview_open);
+            d.insert_temp(preview_id, side_pane);
         });
 
         if let Some(backend) = self.dragdrop.as_ref() {
@@ -1326,6 +1459,11 @@ impl eframe::App for MainWindow {
         self.handle_topbar_action(topbar_action);
         self.handle_sidebar_action(sidebar_action, sidebar_drag_sources.as_deref());
         self.handle_tabs_action(tabs_action, tabs_drag_sources.as_deref());
+        self.follow_pulled_tab(ui.ctx());
+        if let Reveal::Draw { focus } = self.reveal {
+            self.reveal = Reveal::Drawn { focus };
+            ui.ctx().request_repaint();
+        }
 
         // Route each view's breadcrumb actions with focus pinned to that view for the
         // duration of the call, since the shared handlers resolve via self.focused_split.

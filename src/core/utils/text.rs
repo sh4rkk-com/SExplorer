@@ -15,23 +15,6 @@ lazy_static! {
         RwLock::new(LruCache::new(NonZeroUsize::new(1024).unwrap()));
 }
 
-pub fn fuzzy_match(name: &str, query: &str) -> bool {
-    let mut query_chars = query.chars().map(|c| c.to_ascii_lowercase());
-    let mut current = query_chars.next();
-
-    for c in name.chars().map(|c| c.to_ascii_lowercase()) {
-        if let Some(q) = current {
-            if c == q {
-                current = query_chars.next();
-            }
-        } else {
-            return true;
-        }
-    }
-
-    current.is_none()
-}
-
 // Expands Windows environment variables in a path (e.g., %appdata% -> C:\Users\...\AppData\Roaming)
 pub fn expand_environment_variables(path: &str) -> String {
     let mut result = String::new();

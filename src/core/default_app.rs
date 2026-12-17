@@ -1,5 +1,8 @@
 /* Makes Windows open folders, drives and Win+E in SExplorer, and undoes it.
 
+File Explorer itself stays within reach: its taskbar and Start icons, its own "Open" in a
+folder's right-click menu, and every program that asks for it by name are left alone.
+
 Only the current user's own keys are written, so neither direction needs admin rights.
 Whatever opened folders before is remembered under SExplorer's own key and put back. */
 
@@ -17,9 +20,13 @@ const CLASSES: &str = "Software\\Classes";
 const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const OWN: &str = "Software\\SExplorer";
 const VERB: &str = "sexplorer";
-/* The shell object behind Win+E. */
+/* The shell object behind File Explorer's own icons. SExplorer
+used to redirect it, so turning on also cleans that up. */
 const FILE_EXPLORER: &str = "CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
-const OPEN_WINDOW: &str = "shell\\opennewwindow\\command";
+/* Windows leaves Win plus any letter listed here alone, from the next sign-in on. */
+const EXPLORER_SETTINGS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+const DISABLED_HOTKEYS: &str = "DisabledHotkeys";
+const DISABLED_BY_US: &str = "DisabledWinE";
 const FOLDER_CLASSES: [&str; 2] = ["Directory", "Drive"];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,9 +42,6 @@ pub fn entries(exe: &Path) -> Vec<Entry> {
     let mut add = |key: String, name: &'static str, value: String| {
         list.push(Entry { key, name, value });
     };
-    let win_e = format!("{CLASSES}\\{FILE_EXPLORER}\\{OPEN_WINDOW}");
-    add(win_e.clone(), "", format!("\"{exe}\""));
-    add(win_e, "DelegateExecute", String::new());
     for class in FOLDER_CLASSES {
         let shell = format!("{CLASSES}\\{class}\\shell");
         let verb = format!("{shell}\\{VERB}");
@@ -58,22 +62,27 @@ pub fn turn_on(exe: &Path) -> windows::core::Result<()> {
             write(OWN, &format!("Previous{class}"), &previous)?;
         }
     }
+    give_back_file_explorer();
     for entry in entries(exe) {
         write(&entry.key, entry.name, &entry.value)?;
+    }
+    let letters = read_string(HKEY_CURRENT_USER, EXPLORER_SETTINGS, DISABLED_HOTKEYS);
+    if let Some(letters) = with_e(letters.as_deref()) {
+        write(EXPLORER_SETTINGS, DISABLED_HOTKEYS, &letters)?;
+        write(OWN, DISABLED_BY_US, "1")?;
     }
     announce();
     Ok(())
 }
 
+pub fn is_on() -> bool {
+    let shell = format!("{CLASSES}\\{}\\shell", FOLDER_CLASSES[0]);
+    read_string(HKEY_CURRENT_USER, &shell, "").as_deref() == Some(VERB)
+}
+
 pub fn turn_off() {
     delete_value(RUN, "SExplorer");
-    let file_explorer = format!("{CLASSES}\\{FILE_EXPLORER}");
-    delete_tree(&format!("{file_explorer}\\shell\\opennewwindow"));
-    for empty in [format!("{file_explorer}\\shell"), file_explorer] {
-        if subkeys(HKEY_CURRENT_USER, &empty).is_empty() {
-            delete_tree(&empty);
-        }
-    }
+    give_back_file_explorer();
     for class in FOLDER_CLASSES {
         let shell = format!("{CLASSES}\\{class}\\shell");
         delete_tree(&format!("{shell}\\{VERB}"));
@@ -87,8 +96,40 @@ pub fn turn_off() {
             }
         }
     }
+    if read_string(HKEY_CURRENT_USER, OWN, DISABLED_BY_US).is_some()
+        && let Some(letters) = read_string(HKEY_CURRENT_USER, EXPLORER_SETTINGS, DISABLED_HOTKEYS)
+    {
+        match without_e(&letters) {
+            Some(rest) => {
+                let _ = write(EXPLORER_SETTINGS, DISABLED_HOTKEYS, &rest);
+            }
+            None => delete_value(EXPLORER_SETTINGS, DISABLED_HOTKEYS),
+        }
+    }
     delete_tree(OWN);
     announce();
+}
+
+fn give_back_file_explorer() {
+    let file_explorer = format!("{CLASSES}\\{FILE_EXPLORER}");
+    delete_tree(&format!("{file_explorer}\\shell\\opennewwindow"));
+    for empty in [format!("{file_explorer}\\shell"), file_explorer] {
+        if subkeys(HKEY_CURRENT_USER, &empty).is_empty() {
+            delete_tree(&empty);
+        }
+    }
+}
+
+/* None: E is in the list already, so it is not ours to add or take away. */
+fn with_e(letters: Option<&str>) -> Option<String> {
+    let letters = letters.unwrap_or_default();
+    (!letters.contains(['e', 'E'])).then(|| format!("{letters}E"))
+}
+
+/* None: nothing is left, so the value itself goes. */
+fn without_e(letters: &str) -> Option<String> {
+    let rest = letters.replace(['e', 'E'], "");
+    (!rest.is_empty()).then_some(rest)
 }
 
 fn write(key: &str, name: &str, value: &str) -> windows::core::Result<()> {

@@ -68,16 +68,16 @@ still gives it away, most noticeable first. Tick a box when it is done.
 
 **You would notice in the first minutes**
 
-- [ ] Drag a box over empty space to select several files
-- [ ] Shift+Delete to delete for good (today that is Ctrl+Delete)
-- [ ] Number order in names: `file2` before `file10`
-- [ ] Click a selected file's name once more to rename it
-- [ ] Ctrl + mouse wheel to change the icon size
-- [ ] The Share button
-- [ ] The Details pane (only the Preview pane exists)
+- [x] Drag a box over empty space to select several files
+- [x] Shift+Delete to delete for good
+- [x] Number order in names: `file2` before `file10`
+- [x] Click a selected file's name once more to rename it
+- [x] Ctrl + mouse wheel to change the icon size
+- [x] The Share button
+- [x] The Details pane
 - [ ] The info box when the pointer rests on a file: type, size, date
 - [ ] Right-click on a tab: Close other tabs, Close tabs to the right, Duplicate tab
-- [ ] Drag a tab out into its own window, or into another window
+- [x] Drag a tab out into its own window, or into another window
 
 **Home, Gallery and the navigation pane**
 
@@ -111,16 +111,14 @@ still gives it away, most noticeable first. Tick a box when it is done.
 - [ ] Windows' high contrast themes
 - [ ] Tested with Narrator, touch and pen
 - [ ] Pinned and recent folders when you right-click the taskbar icon
-- [ ] "Show in folder" from every app highlights the file, not only opens its folder
-- [ ] Win+E while an app running as administrator is in front
+- [ ] "Show in folder" in other apps opens SExplorer (it opens File Explorer)
 
 **What Windows does not allow**
 
 - The Open and Save windows inside other apps belong to Windows and stay as they are.
 - The desktop and the taskbar are also part of File Explorer. SExplorer replaces its windows, so
   File Explorer keeps running behind it.
-- A folder that only File Explorer can open first, such as the Recycle Bin on the desktop, takes
-  about a second to appear.
+- The Recycle Bin on the desktop opens in File Explorer.
 
 ## Get it (portable, no admin rights)
 
@@ -141,7 +139,7 @@ None of this needs admin rights. It changes only your own Windows user and you c
 | What you want | What to do |
 | --- | --- |
 | **Folders and drives open in SExplorer** | Double-click `Make SExplorer my default.bat` in the unzipped folder |
-| **Win+E opens SExplorer** | The same file does this too |
+| **Win+E opens a new SExplorer window, every time** | The same file does this too. It also turns off Windows' own Win+E |
 | **Ready right after you sign in** | The same file does this too |
 | **The taskbar icon** | Open SExplorer, right-click its taskbar icon, **Pin to taskbar**. Then right-click the old File Explorer icon, **Unpin from taskbar** |
 | **Go back to File Explorer** | Double-click `Go back to File Explorer.bat` |
@@ -153,9 +151,11 @@ The same two switches as commands: `SExplorer.exe --make-default` and `SExplorer
 
 ### What about the Open and Save windows inside apps?
 
-Those stay the Windows ones. They are part of Windows itself, not of File Explorer, and Windows has
-no setting to swap them for another app. "Show in folder" buttons may also still open File Explorer
-in apps that ask for it by name.
+Those stay the Windows ones. Apps load them from Windows itself, and it has no setting to swap them.
+
+### And folders that other apps open in File Explorer?
+
+They stay in File Explorer. SExplorer never closes or replaces a File Explorer window.
 
 ## Building and customising
 

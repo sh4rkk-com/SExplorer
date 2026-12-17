@@ -32,6 +32,10 @@ pub struct ExplorerState {
     pub windows_context_menu_cache: Option<WindowsContextMenuCache>,
     pub navigation_history: HashMap<PathBuf, PathBuf>, // parent_dir -> last_visited_child
     pub navigation_selection: Option<PathBuf>,         // path to select after navigation loads
+    pub box_select: Option<crate::gui::windows::containers::box_select::BoxSelect>,
+    /* The selected item whose name was clicked again, and when: it is renamed unless a
+    double-click follows. */
+    pub name_click: Option<(PathBuf, f64)>,
 }
 
 pub struct WindowsContextMenuCache {
@@ -56,6 +60,7 @@ pub struct TabsAction {
     pub move_files_to_tab_dir: Option<PathBuf>,
     pub open_dragged_in_new_tabs: bool,
     pub reorder: Option<(u64, usize)>,
+    pub pull_out: Option<crate::gui::windows::tab_moves::TabPull>,
     pub scroll_left: bool,
     pub scroll_right: bool,
     pub max_scroll_offset: f32,
@@ -96,6 +101,8 @@ pub struct TabView {
     pub loaded_path: Option<PathBuf>,
     pub staged_files: Option<Vec<FileItem>>,
     pub rx: Option<Receiver<FileItem>>,
+    /* Set while `files` holds search results from below the folder. */
+    pub search: Option<crate::core::search::FolderSearch>,
     pub directory_change_rx: Option<Receiver<()>>,
     pub directory_watcher: Option<RecommendedWatcher>,
     pub directory_change_debounce: crate::core::fs::ChangeDebouncer,
@@ -137,6 +144,7 @@ impl TabView {
             is_loading: false,
             loaded_path: None,
             staged_files: None,
+            search: None,
             rx: None,
             directory_change_rx: None,
             directory_watcher: None,
@@ -190,6 +198,32 @@ impl Default for GalleryThumbnailSize {
     fn default() -> Self {
         Self::Medium
     }
+}
+
+/* One notch of Ctrl + mouse wheel moves one step along Explorer's views, from Content to
+Extra large icons. `None` is the Details view. */
+pub fn view_after_steps(
+    current: Option<GalleryThumbnailSize>,
+    steps: i32,
+) -> Option<GalleryThumbnailSize> {
+    use GalleryThumbnailSize as S;
+    const VIEWS: [Option<S>; 8] = [
+        Some(S::Content),
+        Some(S::Tiles),
+        None,
+        Some(S::List),
+        Some(S::ExtraSmall),
+        Some(S::Small),
+        Some(S::Medium),
+        Some(S::ExtraLarge),
+    ];
+    /* Large is not offered by any menu; an old setting may still hold it. */
+    let current = match current {
+        Some(S::Large) => Some(S::Medium),
+        other => other,
+    };
+    let at = VIEWS.iter().position(|view| *view == current).unwrap_or(2) as i32;
+    VIEWS[(at + steps).clamp(0, VIEWS.len() as i32 - 1) as usize]
 }
 
 impl GalleryThumbnailSize {

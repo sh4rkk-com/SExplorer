@@ -2,10 +2,12 @@ use crate::core::drives::is_raw_physical_drive_path;
 use crate::core::fs::FileItem;
 use crate::core::i18n::I18n;
 use crate::core::icons::IconCache;
+use crate::core::search::NameQuery;
 use crate::core::utils::text::apply_eden_text_overrides;
 use crate::core::utils::widgets::draw_checkbox;
 use crate::gui::theme::ThemePalette;
-use crate::gui::utils::{fuzzy_match, truncate_item_text};
+use crate::gui::utils::truncate_item_text;
+use crate::gui::windows::containers::box_select;
 use crate::gui::windows::containers::enums::{ItemViewerAction, ItemViewerHeaderColumn};
 use crate::gui::windows::containers::grouping::{self, GroupBy};
 use crate::gui::windows::containers::itemviewer_gallery::draw_gallery_view;
@@ -85,13 +87,11 @@ pub fn draw_item_viewer(
         || filter_state.last_show_hidden_files_folders != show_hidden_files_folders;
 
     if filter_changed {
+        let query = NameQuery::new(&filter_state.query);
         filter_state.cached_indices = files
             .iter()
             .enumerate()
-            .filter(|(_, f)| {
-                (show_hidden_files_folders || !f.is_hidden)
-                    && fuzzy_match(&f.name, &filter_state.query)
-            })
+            .filter(|(_, f)| (show_hidden_files_folders || !f.is_hidden) && query.matches(&f.name))
             .map(|(i, _)| i)
             .collect();
 
@@ -156,6 +156,19 @@ pub fn draw_item_viewer(
         explorer_state.selected_paths.clear();
         explorer_state.selection_anchor = None;
         explorer_state.selection_focus = None;
+    }
+
+    if !modal_input_blocked && is_focused && !is_drive_view && !is_recycle_bin_view {
+        if let Some(rename) = due_name_click(ui.ctx(), explorer_state) {
+            action = Some(rename);
+        }
+    }
+    if !modal_input_blocked
+        && !is_drive_view
+        && !is_recycle_bin_view
+        && let Some(change) = wheel_view_change(ui, display_mode, view.gallery_state.thumbnail_size)
+    {
+        action = Some(change);
     }
 
     if !modal_input_blocked && is_focused {
@@ -493,8 +506,13 @@ pub fn draw_item_viewer(
             }
 
             let mut actual_column_widths = Vec::new();
+            /* Where a drag that selects with a box began. */
+            let mut box_began = None;
+            if let Some(offset) = explorer_state.box_select.as_ref().and_then(|b| b.scroll_to) {
+                table = table.vertical_scroll_offset(offset);
+            }
 
-            table
+            let list = table
                 .header(layout.header_height, |mut header| {
                     if let Some(a) = draw_item_viewer_header(
                         i18n,
@@ -587,8 +605,9 @@ pub fn draw_item_viewer(
                             });
                         }
 
+                        let mut name_cell = None;
                         for &column in &column_layout.ordered_columns {
-                            row.col(|ui| {
+                            let (cell, _) = row.col(|ui| {
                                 draw_item_viewer_row_column(
                                     ui,
                                     column,
@@ -611,9 +630,36 @@ pub fn draw_item_viewer(
                                     &mut action,
                                 );
                             });
+                            if column == ItemViewerHeaderColumn::Name {
+                                name_cell = Some(cell);
+                            }
                         }
 
                         let row_resp = row.response();
+                        let name_rect = |ctx: &egui::Context, cell| {
+                            name_text_rect(
+                                ctx,
+                                cell,
+                                file,
+                                &layout,
+                                show_item_viewer_icons,
+                                &font_id,
+                            )
+                        };
+                        /* Like Explorer, an unselected row is dragged by its icon or name;
+                        a drag from the rest of it draws a box. */
+                        let box_press = box_select::drag_began(&row_resp).filter(|press| {
+                            !is_selected
+                                && !layout.is_drive_view
+                                && name_cell.is_some_and(|cell| {
+                                    let mut grip = name_rect(&row_resp.ctx, cell);
+                                    grip.min.x = cell.left();
+                                    !grip.contains(*press)
+                                })
+                        });
+                        if box_press.is_some() {
+                            box_began = box_press;
+                        }
 
                         if row_resp.hovered() && !is_selected {
                             // The row response can be taller than the row, so cap it at
@@ -667,7 +713,7 @@ pub fn draw_item_viewer(
                             }
                         }
 
-                        if row_resp.drag_started() && !is_non_ntfs_drive {
+                        if row_resp.drag_started() && box_press.is_none() && !is_non_ntfs_drive {
                             drag_state.start_pos = row_resp.interact_pointer_pos();
                             drag_state.active = false; // threshold not passed yet
                             drag_state.source_items.clear();
@@ -703,6 +749,17 @@ pub fn draw_item_viewer(
                             {
                                 drag_state.active = true;
                             }
+                        }
+
+                        if row_resp.clicked()
+                            && !drag_state.active
+                            && is_focused
+                            && !layout.is_drive_view
+                            && !is_recycle_bin_view
+                            && let Some(cell) = name_cell
+                        {
+                            let name = name_rect(&row_resp.ctx, cell);
+                            note_name_click(&row_resp.ctx, file, name, explorer_state);
                         }
 
                         if row_resp.clicked() && !drag_state.active {
@@ -804,6 +861,46 @@ pub fn draw_item_viewer(
                 });
 
             // ------------------- END OF TABLE VIEW -------------------
+            if !layout.is_drive_view && !modal_input_blocked {
+                let body = list.inner_rect;
+                let press = box_select::drag_began(&bg_response)
+                    .filter(|press| press.y >= body.top())
+                    .or(box_began);
+                let spacing = ui.spacing().item_spacing;
+                let width = actual_column_widths.iter().sum::<f32>()
+                    + actual_column_widths.len() as f32 * spacing.x;
+                let rows =
+                    grouping::display_rows(&filter_state.groups, filter_state.cached_indices.len());
+                let indices = &filter_state.cached_indices;
+                box_select::update(
+                    ui,
+                    explorer_state,
+                    press,
+                    &box_select::ListArea {
+                        origin: egui::pos2(table_rect.left(), body.top() - list.state.offset.y),
+                        view: egui::Rect::from_x_y_ranges(
+                            table_rect.left()..=table_right,
+                            body.y_range(),
+                        ),
+                        horizontal: false,
+                    },
+                    |area| {
+                        if area.left() > width {
+                            return Vec::new();
+                        }
+                        let heights = rows.iter().map(|row| match row {
+                            grouping::DisplayRow::Header(g) => {
+                                (None, grouping::header_row_height(*g))
+                            }
+                            grouping::DisplayRow::Item(i) => (Some(*i), layout.row_height),
+                        });
+                        box_select::rows_in_box(heights, spacing.y, area.top(), area.bottom())
+                            .into_iter()
+                            .map(|i| (i, files[indices[i]].path.clone()))
+                            .collect()
+                    },
+                );
+            }
             /* The header strip right of the last column opens the same column menu. */
             {
                 let columns_right = table_rect.left()
@@ -839,7 +936,13 @@ pub fn draw_item_viewer(
                         table_rect.top() + layout.header_height + 26.0,
                     ),
                     egui::Align2::CENTER_CENTER,
-                    i18n.tr("folder_is_empty"),
+                    if !filter_state.active {
+                        i18n.tr("folder_is_empty")
+                    } else if is_loading {
+                        "Searching...".into()
+                    } else {
+                        "No items match your search.".into()
+                    },
                     crate::gui::explorer_style::text_font(),
                     crate::gui::explorer_style::colors(list_is_dark).text_detail,
                 );

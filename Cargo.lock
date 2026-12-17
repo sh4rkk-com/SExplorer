@@ -33,6 +33,7 @@ dependencies = [
  "unic-langid",
  "ureq",
  "windows",
+ "windows-collections",
  "windows-core",
  "winres",
 ]

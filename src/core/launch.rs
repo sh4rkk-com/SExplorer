@@ -2,25 +2,15 @@ use crate::core::fs::{MY_HOME_PATH, MY_PC_PATH, MY_RECYCLE_BIN_PATH};
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
 use rust_embed::RustEmbed;
 use std::borrow::Cow;
-use std::ffi::c_void;
-use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Mutex;
-use std::thread;
-use std::time::Duration;
 use unic_langid::LanguageIdentifier;
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow,
-    WM_COPYDATA,
+use windows::Win32::System::Threading::{
+    CreateMutexW, INFINITE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE,
+    WaitForSingleObject,
 };
 use windows::core::PCWSTR;
 
@@ -29,18 +19,6 @@ use windows::core::PCWSTR;
 struct LaunchLocalizations;
 
 const INSTANCE_MUTEX: &str = "Local\\SExplorer.SingleInstance.v1";
-const WINDOW_TITLE: &str = "SExplorer";
-const COPYDATA_ID: usize = 0x4544_454e;
-const COPYDATA_QUIT_ID: usize = 0x4544_454f;
-static FORWARDED: Mutex<Vec<InstanceRequest>> = Mutex::new(Vec::new());
-
-/* What a later launch asks the running SExplorer to do. An empty Open is a
-plain launch (Win+E, the taskbar): show the window at the start folder. */
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InstanceRequest {
-    Open(Vec<PathBuf>),
-    Quit,
-}
 const LANGUAGE_MAP: &[(u16, &str)] = &[
     // English
     (0x0409, "en-US"),
@@ -85,8 +63,6 @@ pub enum LaunchError {
     UnknownOption(String),
     InvalidDirectory(PathBuf),
     MutexCreate(String),
-    WindowNotReady,
-    WindowRejected,
 }
 
 impl LaunchError {
@@ -111,10 +87,6 @@ impl LaunchError {
                 args.set("error", error.as_str());
                 i18n.tr_args("launch-mutex-create", &args)
             }
-
-            Self::WindowNotReady => i18n.tr("launch-window-not-ready"),
-
-            Self::WindowRejected => i18n.tr("launch-window-rejected"),
         }
     }
 }
@@ -158,12 +130,6 @@ impl LaunchI18n {
                 .format_pattern(pattern, args, &mut errors)
                 .to_string(),
         )
-    }
-
-    fn tr(&self, key: &str) -> String {
-        Self::format_bundle(&self.primary, key, None)
-            .or_else(|| Self::format_bundle(&self.fallback, key, None))
-            .unwrap_or_else(|| key.to_string())
     }
 
     fn tr_args(&self, key: &str, args: &FluentArgs) -> String {
@@ -239,102 +205,58 @@ pub fn existing_directories(options: &LaunchOptions) -> Result<Vec<PathBuf>, Lau
     Ok(paths)
 }
 
-/* The first SExplorer owns the instance and stays in memory when its window
-is closed; every later launch hands its folders to it and exits, so opening a
-window costs no process, graphics or font start-up. A `--background` launch
-(at sign-in) that finds one running has nothing to do. */
-pub fn acquire_or_forward(
-    paths: &[PathBuf],
-    background: bool,
-) -> Result<Option<InstanceGuard>, LaunchError> {
+pub enum Instance {
+    /* The first SExplorer: it stays in memory when its window is closed. */
+    Resident(InstanceGuard),
+    /* One more window beside the ones already open. */
+    Extra,
+    /* A window that waited in memory took over. */
+    Done,
+}
+
+/* Every launch gets its own window, as in File Explorer. One that waits in memory is used
+when there is one, so opening a window costs no process, graphics or font start-up. A
+`--background` launch (at sign-in) that finds SExplorer running has nothing to do. */
+pub fn acquire_or_forward(paths: &[PathBuf], background: bool) -> Result<Instance, LaunchError> {
     let name = wide(INSTANCE_MUTEX);
     let handle = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) }
         .map_err(|e| LaunchError::MutexCreate(e.to_string()))?;
+    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        return Ok(Instance::Resident(InstanceGuard { handle }));
+    }
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if background || crate::core::window_family::open_in_waiting_window(paths) {
+        return Ok(Instance::Done);
+    }
+    Ok(Instance::Extra)
+}
 
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let result = if background {
-            Ok(())
-        } else {
-            forward_paths(paths)
-        };
+pub fn resident_is_running() -> bool {
+    open_resident_mutex().is_some_and(|handle| {
         unsafe {
             let _ = CloseHandle(handle);
         }
-        result.map(|_| None)
-    } else {
-        Ok(Some(InstanceGuard { handle }))
-    }
+        true
+    })
 }
 
-pub fn is_quit_request(lparam: LPARAM) -> bool {
-    let data = unsafe { (lparam.0 as *const COPYDATASTRUCT).as_ref() };
-    data.is_some_and(|data| data.dwData == COPYDATA_QUIT_ID)
-}
-
-pub fn receive_copydata(lparam: LPARAM) -> bool {
-    let data = unsafe { (lparam.0 as *const COPYDATASTRUCT).as_ref() };
-    let Some(data) = data else { return false };
-    let request = if data.dwData == COPYDATA_QUIT_ID {
-        InstanceRequest::Quit
-    } else if data.dwData == COPYDATA_ID && data.cbData != 0 && !data.lpData.is_null() {
-        let units = data.cbData as usize / size_of::<u16>();
-        let words = unsafe { std::slice::from_raw_parts(data.lpData as *const u16, units) };
-        InstanceRequest::Open(decode_paths(words))
-    } else {
-        return false;
-    };
-    if let Ok(mut pending) = FORWARDED.lock() {
-        pending.push(request);
-    }
-    true
-}
-
-pub(crate) fn encode_paths(paths: &[PathBuf]) -> Vec<u16> {
-    let mut payload: Vec<u16> = Vec::new();
-    for path in paths {
-        payload.extend(path.as_os_str().encode_wide());
-        payload.push(0);
-    }
-    payload.push(0);
-    payload
-}
-
-pub(crate) fn decode_paths(words: &[u16]) -> Vec<PathBuf> {
-    words
-        .split(|unit| *unit == 0)
-        .take_while(|part| !part.is_empty())
-        .map(String::from_utf16_lossy)
-        .map(PathBuf::from)
-        .filter(|path| is_virtual_path(path) || path.is_dir())
-        .collect()
-}
-
-pub fn take_instance_requests() -> Vec<InstanceRequest> {
-    FORWARDED
-        .lock()
-        .map(|mut pending| std::mem::take(&mut *pending))
-        .unwrap_or_default()
-}
-
-/* Asks a running SExplorer to exit for good (used before replacing the exe). */
-pub fn request_quit() {
-    let title = wide(WINDOW_TITLE);
-    let Ok(hwnd) = (unsafe { FindWindowW(None, PCWSTR(title.as_ptr())) }) else {
+/* Returns once the resident SExplorer has ended, however it ended. */
+pub fn wait_for_resident_to_end() {
+    let Some(handle) = open_resident_mutex() else {
         return;
     };
-    let data = COPYDATASTRUCT {
-        dwData: COPYDATA_QUIT_ID,
-        cbData: 0,
-        lpData: std::ptr::null_mut(),
-    };
     unsafe {
-        let _ = SendMessageW(
-            hwnd,
-            WM_COPYDATA,
-            Some(WPARAM(0)),
-            Some(LPARAM(&data as *const COPYDATASTRUCT as isize)),
-        );
+        WaitForSingleObject(handle, INFINITE);
+        let _ = ReleaseMutex(handle);
+        let _ = CloseHandle(handle);
     }
+}
+
+fn open_resident_mutex() -> Option<HANDLE> {
+    let name = wide(INSTANCE_MUTEX);
+    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) }.ok()
 }
 
 /* A parked SExplorer gives its pages back to Windows; they come back on use. */
@@ -353,7 +275,7 @@ pub fn trim_working_set() {
     }
 }
 
-fn wide(value: &str) -> Vec<u16> {
+pub(crate) fn wide(value: &str) -> Vec<u16> {
     std::ffi::OsStr::new(value)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -398,60 +320,6 @@ fn load_locale(bundle: &mut FluentBundle<FluentResource>, locale: &str) {
     if let Err(errors) = bundle.add_resource(resource) {
         println!("add_resource errors: {:?}", errors);
     }
-}
-
-fn forward_paths(paths: &[PathBuf]) -> Result<(), LaunchError> {
-    let payload = encode_paths(paths);
-
-    let title = wide(WINDOW_TITLE);
-    let mut hwnd = HWND::default();
-    for _ in 0..30 {
-        hwnd = unsafe { FindWindowW(None, PCWSTR(title.as_ptr())) }.unwrap_or_default();
-        if !hwnd.is_invalid() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    if hwnd.is_invalid() {
-        return Err(LaunchError::WindowNotReady);
-    }
-
-    let data = COPYDATASTRUCT {
-        dwData: COPYDATA_ID,
-        cbData: (payload.len() * size_of::<u16>()) as u32,
-        lpData: payload.as_ptr() as *mut c_void,
-    };
-    let mut delivered = false;
-    for _ in 0..20 {
-        let result = unsafe {
-            SendMessageW(
-                hwnd,
-                WM_COPYDATA,
-                Some(WPARAM(0)),
-                Some(LPARAM(&data as *const COPYDATASTRUCT as isize)),
-            )
-        };
-        if result.0 != 0 {
-            delivered = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    if !delivered {
-        return Err(LaunchError::WindowRejected);
-    }
-    /* This process was started by the user, so it may bring the window to
-    the front; the parked one may not. Restoring would un-maximize it. */
-    unsafe {
-        let show = if IsIconic(hwnd).as_bool() {
-            SW_RESTORE
-        } else {
-            SW_SHOW
-        };
-        let _ = ShowWindow(hwnd, show);
-        let _ = SetForegroundWindow(hwnd);
-    }
-    Ok(())
 }
 
 pub fn normalize_path(path: PathBuf) -> PathBuf {

@@ -434,12 +434,43 @@ pub fn save_folder_groups(
     std::fs::write(path, data)
 }
 
-/* Compact view and the Preview pane apply to every folder; Explorer keeps them
+/* The pane at the right. The order is the saved form: older versions stored only whether
+the preview pane was open, as 0 or 1. */
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SidePane {
+    #[default]
+    Closed,
+    Preview,
+    Details,
+    /* Closed, with the button still offering the preview pane. */
+    ClosedPreview,
+}
+
+impl SidePane {
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Preview | Self::Details)
+    }
+
+    /* Which of the two the command bar's button opens and closes. */
+    pub fn button_is_preview(self) -> bool {
+        matches!(self, Self::Preview | Self::ClosedPreview)
+    }
+
+    pub fn toggled(self, pane: SidePane) -> SidePane {
+        match (self == pane, pane) {
+            (false, _) => pane,
+            (true, Self::Preview) => Self::ClosedPreview,
+            (true, _) => Self::Closed,
+        }
+    }
+}
+
+/* Compact view and the side pane apply to every folder; Explorer keeps them
 from one start to the next. */
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ViewOptions {
     pub compact: bool,
-    pub preview_pane: bool,
+    pub side_pane: SidePane,
 }
 
 fn view_options_cache_path() -> Option<PathBuf> {

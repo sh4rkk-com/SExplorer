@@ -214,3 +214,13 @@ fn enter_with_only_dirs_opens_first_in_view_order() {
     }
     assert!(enter_action(&files, &HashSet::new()).is_none());
 }
+
+#[test]
+fn ctrl_wheel_walks_the_views_and_stops_at_both_ends() {
+    use crate::gui::windows::containers::structs::{GalleryThumbnailSize as S, view_after_steps};
+    assert_eq!(view_after_steps(None, 1), Some(S::List));
+    assert_eq!(view_after_steps(None, -1), Some(S::Tiles));
+    assert_eq!(view_after_steps(Some(S::List), -1), None);
+    assert_eq!(view_after_steps(Some(S::Content), -3), Some(S::Content));
+    assert_eq!(view_after_steps(None, 20), Some(S::ExtraLarge));
+}

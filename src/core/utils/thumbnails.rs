@@ -120,6 +120,9 @@ pub struct ThumbnailService {
     tx: Sender<ThumbnailResult>,
     rx: Receiver<ThumbnailResult>,
     queue: Arc<JobQueue>,
+    /* Longest side of a picture, in pixels. */
+    side: u32,
+    workers: usize,
     /* Started by the first request: most tabs never show a picture. */
     workers_started: bool,
     frame: Option<u64>,
@@ -145,10 +148,20 @@ impl ThumbnailService {
             tx,
             rx,
             queue: Arc::new(JobQueue::default()),
+            side: THUMBNAIL_SOURCE_SIZE,
+            workers: (num_cpus::get() / 2).clamp(2, 8),
             workers_started: false,
             frame: None,
             repaint: None,
         }
+    }
+
+    /* For the pane at the right: a few pictures, sharp at any width the pane can have. */
+    pub fn for_pane() -> Self {
+        let mut service = Self::new(6);
+        service.side = 1024;
+        service.workers = 1;
+        service
     }
 
     pub fn pump_completed(&mut self, ctx: &egui::Context) {
@@ -205,13 +218,14 @@ impl ThumbnailService {
         if std::mem::replace(&mut self.workers_started, true) {
             return;
         }
-        for index in 0..(num_cpus::get() / 2).clamp(2, 8) {
+        for index in 0..self.workers {
+            let side = self.side;
             let queue = Arc::clone(&self.queue);
             let tx = self.tx.clone();
             let repaint = self.repaint.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("thumbnail-worker-{index}"))
-                .spawn(move || run_thumbnail_worker(&queue, &tx, repaint.as_ref()));
+                .spawn(move || run_thumbnail_worker(&queue, &tx, repaint.as_ref(), side));
             if let Err(err) = spawned {
                 eprintln!("Could not start a thumbnail worker: {err}");
             }
@@ -287,10 +301,11 @@ fn run_thumbnail_worker(
     queue: &JobQueue,
     tx: &Sender<ThumbnailResult>,
     repaint: Option<&egui::Context>,
+    side: u32,
 ) {
     let _com = ComGuard::init();
     while let Some(job) = queue.next() {
-        let image = shell_item_image(&job.path)
+        let image = shell_item_image(&job.path, side)
             .or_else(|_| extract_thumbnail(&job.path))
             .or_else(|_| decode_image_fallback(&job.path));
         let _ = tx.send(ThumbnailResult {
@@ -330,7 +345,7 @@ has one (images, videos, folders with contents), otherwise its jumbo icon. */
 otherwise its jumbo icon. When the shell only has a small icon it pads it
 onto a square, which is refused so the item keeps its regular shell icon
 instead of a dark tile. */
-fn shell_item_image(path: &Path) -> Result<ThumbnailImage> {
+fn shell_item_image(path: &Path, side: u32) -> Result<ThumbnailImage> {
     use windows::Win32::UI::Shell::{
         IShellItemImageFactory, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
         SIIGBF_THUMBNAILONLY,
@@ -339,14 +354,21 @@ fn shell_item_image(path: &Path) -> Result<ThumbnailImage> {
     let factory: IShellItemImageFactory = unsafe {
         SHCreateItemFromParsingName(&HSTRING::from(path.to_string_lossy().as_ref()), None)?
     };
-    let side = THUMBNAIL_SOURCE_SIZE as i32;
-    let size = SIZE { cx: side, cy: side };
+    let square = |side: u32| SIZE {
+        cx: side as i32,
+        cy: side as i32,
+    };
     if let Ok(hbitmap) =
-        unsafe { factory.GetImage(size, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY) }
+        unsafe { factory.GetImage(square(side), SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY) }
     {
         return shell_bitmap_to_image(hbitmap, false);
     }
-    let hbitmap = unsafe { factory.GetImage(size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) }?;
+    let hbitmap = unsafe {
+        factory.GetImage(
+            square(THUMBNAIL_SOURCE_SIZE),
+            SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+        )
+    }?;
     shell_bitmap_to_image(hbitmap, true).or_else(|_| {
         /* The shell only had a small icon to frame: scale the icon resource up
         instead, which is what Explorer's large views show. */

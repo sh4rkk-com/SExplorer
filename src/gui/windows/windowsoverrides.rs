@@ -4,7 +4,8 @@ use crate::core::indexer::{
     WindowSizeMode, load_app_settings, save_app_settings, save_window_position,
     save_window_was_maximized,
 };
-use crate::core::launch::{is_quit_request, receive_copydata};
+use crate::core::win_e::{KeyVerdict, WinE};
+use crate::core::window_family::{self, Bounds};
 use crate::gui::icon_system::AppIcon;
 use crate::gui::theme::ThemePalette;
 use crate::gui::utils::clickable_windows_icon;
@@ -12,7 +13,8 @@ use crate::gui::windows::shell_context_menu::forward_active_shell_menu_message;
 use eframe::egui;
 use egui::Context;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, Ordering};
 use std::sync::{Mutex, RwLock};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::*;
@@ -25,11 +27,21 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, MOD_NOREPEAT, MOD_WIN, RegisterHotKey, SendInput, UnregisterHotKey,
+    VIRTUAL_KEY, VK_CONTROL, VK_E, VK_INSERT, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RWIN,
+    VK_SHIFT, VK_V,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const MIN_WIDTH: i32 = 600;
 const MIN_HEIGHT: i32 = 400;
 const REAPPLY_DPI_MESSAGE: u32 = WM_APP + 1;
+/* A tab from another window is over this window's tab strip: lparam is the x on screen. */
+const TAB_OVER_MESSAGE: u32 = WM_APP + 2;
+const TAB_LEFT_MESSAGE: u32 = WM_APP + 3;
+const NO_TAB: i32 = i32::MIN;
 const RESIZE_BORDER_FALLBACK: i32 = 8;
 
 // Title-bar caption button metrics in logical pixels (100% scale). Shared by
@@ -155,10 +167,15 @@ lazy_static::lazy_static! {
     static ref EGUI_CTX: RwLock<Option<Context>> = RwLock::new(None);
 }
 
+thread_local! {
+    static WIN_E: RefCell<WinE> = RefCell::new(WinE::default());
+}
+
+static PASTE_PRESSED: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_DIRTY: AtomicBool = AtomicBool::new(true);
 
 /* The resident instance hides its window on close instead of exiting (see
-`launch::acquire_or_forward`). Closing it for real is reserved for a quit
+`core::window_family`). Closing it for real is reserved for a quit
 request. A `--background` start keeps the window hidden until the first
 request to open one arrives: eframe shows every new window after its first
 frame, so that window is cloaked (drawn by nobody) and then hidden. */
@@ -169,11 +186,408 @@ static STARTS_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 pub fn set_resident(resident: bool, start_hidden: bool) {
     RESIDENT.store(resident, Ordering::Release);
-    STARTS_HIDDEN.store(resident && start_hidden, Ordering::Release);
+    STARTS_HIDDEN.store(start_hidden, Ordering::Release);
+}
+
+pub fn is_resident() -> bool {
+    RESIDENT.load(Ordering::Acquire)
 }
 
 pub fn starts_hidden() -> bool {
     STARTS_HIDDEN.load(Ordering::Acquire)
+}
+
+/* Answers Win+E while SExplorer is the default. The keyboard hook works at once, even while
+Windows still has Win+E for itself, but Windows hides keys from it when an app running as
+administrator is in front. The hotkey covers that; it is free once Windows has read the
+setting that `default_app` writes. A press the hook swallowed never reaches the hotkey. */
+pub fn watch_win_e() {
+    const RETRY_MS: u32 = 20_000;
+    std::thread::spawn(|| unsafe {
+        let hooked = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), None, 0).is_ok();
+        let mut hotkey = register_win_e();
+        if !hotkey {
+            SetTimer(None, 0, RETRY_MS, None);
+        } else if !hooked {
+            eprintln!("Win+E: no keyboard hook, using the hotkey alone");
+        }
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            match message.message {
+                WM_HOTKEY if crate::core::default_app::is_on() => open_from_win_e(),
+                WM_TIMER if !hotkey => {
+                    hotkey = register_win_e();
+                    if hotkey {
+                        let _ = KillTimer(None, message.wParam.0);
+                    }
+                }
+                _ => {
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+    });
+}
+
+fn register_win_e() -> bool {
+    crate::core::default_app::is_on()
+        && unsafe { RegisterHotKey(None, 1, MOD_WIN | MOD_NOREPEAT, VK_E.0 as u32) }.is_ok()
+}
+
+/* After SExplorer has ended: nobody answers Win+E until File Explorer starts anew. */
+pub fn win_e_is_unanswered() -> bool {
+    let free = unsafe { RegisterHotKey(None, 1, MOD_WIN | MOD_NOREPEAT, VK_E.0 as u32) }.is_ok();
+    if free {
+        let _ = unsafe { UnregisterHotKey(None, 1) };
+    }
+    free
+}
+
+fn open_from_win_e() {
+    std::thread::spawn(|| window_family::open_window(Vec::new()));
+}
+
+unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let pass = || unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    if code != HC_ACTION as i32 {
+        return pass();
+    }
+    let key = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+    if key.vkCode != VK_E.0 as u32 {
+        return pass();
+    }
+    let verdict = WIN_E.with_borrow_mut(|win_e| match wparam.0 as u32 {
+        WM_KEYDOWN | WM_SYSKEYDOWN => win_e.e_pressed(key.time, || {
+            only_win_is_held() && crate::core::default_app::is_on()
+        }),
+        _ => win_e.e_released(),
+    });
+    match verdict {
+        KeyVerdict::Pass => return pass(),
+        KeyVerdict::Swallow => {}
+        KeyVerdict::Open => {
+            /* Every key press in Windows waits for this function, so only what must come
+            before Win is let go happens here. */
+            mask_win_key();
+            open_from_win_e();
+        }
+    }
+    LRESULT(1)
+}
+
+fn only_win_is_held() -> bool {
+    let held = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0 as i32) } < 0;
+    (held(VK_LWIN) || held(VK_RWIN)) && ![VK_SHIFT, VK_CONTROL, VK_MENU].into_iter().any(held)
+}
+
+/* With the E gone, Windows would see Win pressed alone and open the Start menu. A key that
+means nothing prevents that. */
+fn mask_win_key() {
+    const UNASSIGNED: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+    let press = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: UNASSIGNED,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let keys = [press(KEYBD_EVENT_FLAGS(0)), press(KEYEVENTF_KEYUP)];
+    unsafe { SendInput(&keys, std::mem::size_of::<INPUT>() as i32) };
+}
+
+static TAB_OVER_X: AtomicI32 = AtomicI32::new(NO_TAB);
+static MOVING_ONLY_TAB: AtomicBool = AtomicBool::new(false);
+static ONLY_TAB_OVER: AtomicIsize = AtomicIsize::new(0);
+static DROPPED_ON_STRIP: Mutex<Option<(isize, i32)>> = Mutex::new(None);
+
+/* Where on screen a tab from another window is held over this window's tab strip. */
+pub fn tab_held_over_strip() -> Option<i32> {
+    let x = TAB_OVER_X.load(Ordering::Acquire);
+    (x != NO_TAB).then_some(x)
+}
+
+pub fn forget_tab_over_strip() {
+    TAB_OVER_X.store(NO_TAB, Ordering::Release);
+}
+
+pub fn announce_tab_over_strip(hwnd: HWND, screen_x: Option<i32>) {
+    let (message, x) = match screen_x {
+        Some(x) => (TAB_OVER_MESSAGE, x),
+        None => (TAB_LEFT_MESSAGE, 0),
+    };
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(x as isize));
+    }
+}
+
+/* The SExplorer window whose tab strip is at this point, with nothing lying over it. */
+pub fn tab_strip_at(x: i32, y: i32, ignored: Option<HWND>) -> Option<HWND> {
+    struct Search {
+        point: POINT,
+        ignored: Option<HWND>,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn look(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
+        let search = unsafe { &mut *(param.0 as *mut Search) };
+        if Some(hwnd) == search.ignored || !can_be_hit(hwnd) {
+            return true.into();
+        }
+        let mut rect = RECT::default();
+        let inside =
+            unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() && rect_contains(rect, search.point);
+        if inside {
+            search.found = Some(hwnd);
+        }
+        (!inside).into()
+    }
+    let mut search = Search {
+        point: POINT { x, y },
+        ignored,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(look), LPARAM(&mut search as *mut _ as isize));
+    }
+    let hwnd = search
+        .found
+        .filter(|hwnd| window_family::is_family_window(*hwnd))?;
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
+    let (left, top) = client_origin(hwnd)?;
+    let scale = dpi_scale(unsafe { GetDpiForWindow(hwnd) });
+    let strip = RECT {
+        left,
+        top,
+        right: left + client.right,
+        bottom: top + (crate::gui::explorer_style::TAB_STRIP_HEIGHT * scale).round() as i32,
+    };
+    rect_contains(strip, search.point).then_some(hwnd)
+}
+
+fn rect_contains(rect: RECT, point: POINT) -> bool {
+    point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+}
+
+fn can_be_hit(hwnd: HWND) -> bool {
+    unsafe {
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let click_through =
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT.0 as isize != 0;
+        IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && cloaked == 0
+            && !click_through
+    }
+}
+
+/* The mouse as it is right now, wherever it is: where it points while its main button is
+held, None once that is let go. */
+pub fn mouse_held_at() -> Option<(i32, i32)> {
+    unsafe {
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        if GetAsyncKeyState(button.0 as i32) >= 0 {
+            return None;
+        }
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor).ok()?;
+        Some((cursor.x, cursor.y))
+    }
+}
+
+pub fn client_origin(hwnd: HWND) -> Option<(i32, i32)> {
+    let mut origin = POINT::default();
+    unsafe { ClientToScreen(hwnd, &mut origin) }
+        .as_bool()
+        .then_some((origin.x, origin.y))
+}
+
+/* The outer bounds this window has, or would have if it were not maximized, and how far
+its client area lies inside them. */
+pub fn normal_bounds(hwnd: HWND) -> Option<(Bounds, (i32, i32))> {
+    unsafe {
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        let origin = client_origin(hwnd)?;
+        let mut inset = (origin.0 - rect.left, origin.1 - rect.top);
+        if IsZoomed(hwnd).as_bool() {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            GetWindowPlacement(hwnd, &mut placement).ok()?;
+            rect = placement.rcNormalPosition;
+            inset.1 = 0;
+        }
+        Some((
+            Bounds {
+                x: rect.left,
+                y: rect.top,
+                width: rect.right - rect.left,
+                height: rect.bottom - rect.top,
+            },
+            inset,
+        ))
+    }
+}
+
+/* Shown without being activated: the mouse still belongs to the window the tab came from,
+and activating this one would take it away. */
+pub fn prepare_floating(hwnd: HWND, bounds: Bounds) {
+    unsafe {
+        if IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+pub fn show_cloaked(hwnd: HWND) {
+    set_window_cloaked(hwnd, true);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+pub fn hide_window(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+pub fn stop_floating(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/* Dragging a window's only tab moves the window itself. Let go over the tab strip of
+another window, it goes in there. */
+pub fn set_moving_only_tab(moving: bool) {
+    MOVING_ONLY_TAB.store(moving, Ordering::Release);
+}
+
+pub fn take_drop_on_strip() -> Option<(HWND, i32)> {
+    let dropped = DROPPED_ON_STRIP.lock().ok()?.take()?;
+    Some((HWND(dropped.0 as *mut _), dropped.1))
+}
+
+fn strip_under_cursor(hwnd: HWND) -> Option<(HWND, i32)> {
+    let mut cursor = POINT::default();
+    unsafe { GetCursorPos(&mut cursor) }.ok()?;
+    tab_strip_at(cursor.x, cursor.y, Some(hwnd)).map(|target| (target, cursor.x))
+}
+
+fn only_tab_moved(hwnd: HWND) {
+    let target = strip_under_cursor(hwnd);
+    let now = target.map_or(0, |(target, _)| target.0 as isize);
+    let before = ONLY_TAB_OVER.swap(now, Ordering::AcqRel);
+    if before != 0 && before != now {
+        announce_tab_over_strip(HWND(before as *mut _), None);
+    }
+    if let Some((target, x)) = target {
+        announce_tab_over_strip(target, Some(x));
+    }
+}
+
+fn only_tab_dropped(hwnd: HWND) {
+    let before = ONLY_TAB_OVER.swap(0, Ordering::AcqRel);
+    if before != 0 {
+        announce_tab_over_strip(HWND(before as *mut _), None);
+    }
+    if let Some((target, x)) = strip_under_cursor(hwnd)
+        && let Ok(mut dropped) = DROPPED_ON_STRIP.lock()
+    {
+        *dropped = Some((target.0 as isize, x));
+        request_repaint();
+    }
+}
+
+/* Like File Explorer, a new window never lies exactly over another one. */
+pub fn cascade_window(hwnd: HWND) {
+    const STEP: f32 = 26.0;
+    let Some((bounds, _)) = normal_bounds(hwnd) else {
+        return;
+    };
+    let taken: Vec<(i32, i32)> = window_family::other_windows_in_use()
+        .into_iter()
+        .filter(|other| can_be_hit(*other) && !unsafe { IsZoomed(*other) }.as_bool())
+        .filter_map(normal_bounds)
+        .map(|(other, _)| (other.x, other.y))
+        .collect();
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return;
+    }
+    let step = (STEP * dpi_scale(unsafe { GetDpiForWindow(hwnd) })).round() as i32;
+    let (x, y) = free_spot(bounds, step, &taken, info.rcWork);
+    if (x, y) != (bounds.x, bounds.y) {
+        set_window_position(hwnd, x, y);
+    }
+}
+
+/* Steps down and to the right until no window starts there. At the edge of the screen it
+goes on from the top left corner; a screen full of windows ends the search. */
+fn free_spot(bounds: Bounds, step: i32, taken: &[(i32, i32)], work: RECT) -> (i32, i32) {
+    let close = |a: i32, b: i32| (a - b).abs() < step / 2;
+    let (mut x, mut y) = (bounds.x, bounds.y);
+    for _ in 0..=taken.len() {
+        if !taken
+            .iter()
+            .any(|spot| close(spot.0, x) && close(spot.1, y))
+        {
+            break;
+        }
+        (x, y) = (x + step, y + step);
+        if x + bounds.width > work.right && bounds.width < work.right - work.left {
+            x = work.left;
+        }
+        if y + bounds.height > work.bottom && bounds.height < work.bottom - work.top {
+            y = work.top;
+        }
+    }
+    (x, y)
+}
+
+/* A window that waited hidden takes the size the last closed window left behind. */
+pub fn match_maximized(hwnd: HWND, maximized: bool) {
+    unsafe {
+        if IsZoomed(hwnd).as_bool() != maximized {
+            let _ = ShowWindow(hwnd, if maximized { SW_MAXIMIZE } else { SW_RESTORE });
+        }
+    }
 }
 
 pub fn set_window_cloaked(hwnd: HWND, cloaked: bool) {
@@ -187,6 +601,11 @@ pub fn set_window_cloaked(hwnd: HWND, cloaked: bool) {
             std::mem::size_of::<windows::core::BOOL>() as u32,
         );
     }
+}
+
+pub fn double_click_seconds() -> f64 {
+    let milliseconds = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    f64::from(milliseconds) / 1000.0
 }
 
 pub fn allow_close() {
@@ -569,6 +988,7 @@ pub unsafe fn install_wndproc(hwnd: HWND) -> Result<(), String> {
         }
 
         set_original_wndproc(std::mem::transmute::<isize, WNDPROC>(result));
+        window_family::register_window(hwnd);
 
         if AddClipboardFormatListener(hwnd).is_err() {
             return Err("AddClipboardFormatListener failed".to_string());
@@ -579,12 +999,32 @@ pub unsafe fn install_wndproc(hwnd: HWND) -> Result<(), String> {
     }
 }
 
+/* egui reports a pressed Ctrl+V only as clipboard text, so with files on the clipboard
+nothing arrives until V is let go. The press is picked up here instead. */
+fn is_paste_press(wparam: WPARAM, lparam: LPARAM) -> bool {
+    let repeated = lparam.0 & (1 << 30) != 0;
+    let held = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) } < 0;
+    let key = VIRTUAL_KEY(wparam.0 as u16);
+    let (ctrl, shift) = (held(VK_CONTROL), held(VK_SHIFT));
+    !repeated
+        && !held(VK_MENU)
+        && ((key == VK_V && ctrl && !shift) || (key == VK_INSERT && shift && !ctrl))
+}
+
+pub fn take_paste_press() -> bool {
+    PASTE_PRESSED.swap(false, Ordering::AcqRel)
+}
+
 unsafe extern "system" fn custom_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_KEYDOWN && is_paste_press(wparam, lparam) {
+        PASTE_PRESSED.store(true, Ordering::Release);
+        request_repaint();
+    }
     match msg {
         WM_CLOSE if RESIDENT.load(Ordering::Acquire) && !QUITTING.load(Ordering::Acquire) => {
             /* Gone from the screen at once; parking still draws a reset window
@@ -607,15 +1047,8 @@ unsafe extern "system" fn custom_wndproc(
         },
 
         WM_COPYDATA => {
-            /* A parked window is hidden and draws no frames, so nothing would act on
-            a quit request there. Parking already saved everything: end here. */
-            if is_quit_request(lparam)
-                && RESIDENT.load(Ordering::Acquire)
-                && !unsafe { IsWindowVisible(hwnd) }.as_bool()
-            {
-                std::process::exit(0);
-            }
-            if receive_copydata(lparam) {
+            let on_screen = unsafe { IsWindowVisible(hwnd) }.as_bool();
+            if window_family::receive(hwnd, lparam, on_screen) {
                 request_repaint();
                 LRESULT(1)
             } else {
@@ -639,6 +1072,17 @@ unsafe extern "system" fn custom_wndproc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
         },
+
+        TAB_OVER_MESSAGE | TAB_LEFT_MESSAGE => {
+            let x = if msg == TAB_OVER_MESSAGE {
+                lparam.0 as i32
+            } else {
+                NO_TAB
+            };
+            TAB_OVER_X.store(x, Ordering::Release);
+            request_repaint();
+            LRESULT(0)
+        }
 
         WM_CLIPBOARDUPDATE => {
             mark_clipboard_dirty();
@@ -709,8 +1153,20 @@ unsafe extern "system" fn custom_wndproc(
             }
         }
 
+        WM_MOVING if MOVING_ONLY_TAB.load(Ordering::Acquire) => unsafe {
+            only_tab_moved(hwnd);
+            if let Some(orig) = get_original_wndproc() {
+                CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        },
+
         WM_EXITSIZEMOVE => {
             save_manual_window_size(hwnd);
+            if MOVING_ONLY_TAB.swap(false, Ordering::AcqRel) {
+                only_tab_dropped(hwnd);
+            }
 
             unsafe {
                 if let Some(orig) = get_original_wndproc() {
@@ -1218,3 +1674,7 @@ mod tests {
         assert_eq!(clamp_dialog_size([600.0, 550.0], big), [600.0, 550.0]);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/cascade.rs"]
+mod cascade_tests;

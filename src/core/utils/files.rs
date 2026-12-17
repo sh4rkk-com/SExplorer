@@ -231,6 +231,69 @@ pub fn drop_effect(
     Some(effect)
 }
 
+/* "1600 x 1066" as Windows reads it, once known: asking can mean opening the picture, so a
+thread does it and wakes the window. Only the last picture is remembered. */
+pub fn picture_dimensions(
+    ctx: &eframe::egui::Context,
+    path: &Path,
+    modified: Option<i64>,
+) -> Option<String> {
+    use std::sync::Mutex;
+    type Picture = (PathBuf, Option<i64>);
+    static LAST: Mutex<Option<(Picture, Option<String>)>> = Mutex::new(None);
+
+    let picture = (path.to_path_buf(), modified);
+    let mut last = LAST.lock().ok()?;
+    if let Some((known, dimensions)) = last.as_ref()
+        && *known == picture
+    {
+        return dimensions.clone();
+    }
+    *last = Some((picture.clone(), None));
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let dimensions = read_picture_dimensions(&picture.0);
+        if let Ok(mut last) = LAST.lock()
+            && let Some((known, slot)) = last.as_mut()
+            && *known == picture
+        {
+            *slot = dimensions;
+            ctx.request_repaint();
+        }
+    });
+    None
+}
+
+fn read_picture_dimensions(path: &Path) -> Option<String> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::{
+        COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
+    use windows::Win32::UI::Shell::{IShellItem2, SHCreateItemFromParsingName};
+    use windows::core::{HSTRING, w};
+
+    let read = || unsafe {
+        let mut key = PROPERTYKEY::default();
+        PSGetPropertyKeyFromName(w!("System.Image.Dimensions"), &mut key).ok()?;
+        let item: IShellItem2 =
+            SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+        let value = item.GetString(&key).ok()?;
+        let text = value.to_string().ok();
+        CoTaskMemFree(Some(value.0.cast()));
+        /* Windows wraps the text in invisible direction marks. */
+        Some(text?.replace(['\u{202a}', '\u{202c}'], ""))
+    };
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let dimensions = read();
+        if com {
+            CoUninitialize();
+        }
+        dimensions
+    }
+}
+
 pub fn format_size(size: u64) -> String {
     // SExplorer: the exact text File Explorer shows ("8 bytes", "50.7 KB", "1.19 MB").
     use windows::Win32::UI::Shell::{

@@ -15,6 +15,8 @@ pub const NAV_ROW_HEIGHT: f32 = 48.0;
 pub const COMMAND_BAR_HEIGHT: f32 = 48.0;
 /* Status bar at the bottom ("13 items"). */
 pub const STATUS_BAR_HEIGHT: f32 = 24.0;
+/* Icon-only buttons of the navigation row and command bar, and their hover square. */
+pub const ICON_BUTTON: egui::Vec2 = egui::Vec2::splat(36.0);
 /* Address bar and search box height and corner radius. */
 pub const INPUT_HEIGHT: f32 = 32.0;
 pub const INPUT_RADIUS: u8 = 4;
@@ -107,6 +109,13 @@ pub const GROUP_HEADER_TEXT_SIZE: f32 = 14.5;
 pub const GROUP_HEADER_BAND_HEIGHT: f32 = 24.0;
 /* Left margin between the navigation pane and the file list. */
 pub const LIST_LEFT_MARGIN: f32 = 11.0;
+/* The details and preview panes: narrowest, and as first opened. */
+pub const SIDE_PANE_WIDTH: (f32, f32) = (220.0, 302.0);
+/* The drag-to-select box: Windows' own highlight blue, the same in light and dark. */
+pub const BOX_SELECT_COLORS: (Color32, Color32) = (
+    Color32::from_rgba_premultiplied(0x00, 0x27, 0x46, 0x53),
+    Color32::from_rgb(0x00, 0x78, 0xD7),
+);
 
 static COMPACT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
@@ -176,6 +185,9 @@ pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
 /* Tabs. */
 pub const TAB_HEIGHT: f32 = 32.0;
 pub const TAB_TOP: f32 = 8.0;
+pub const TAB_STRIP_LEFT: f32 = 8.0;
+/* How far a dragged tab leaves the strip before it becomes a window of its own. */
+pub const TAB_PULL_DISTANCE: f32 = 12.0;
 pub const TAB_MAX_WIDTH: f32 = 238.0;
 pub const TAB_MIN_WIDTH: f32 = 60.0;
 pub const TAB_RADIUS: u8 = 8;
@@ -185,6 +197,12 @@ pub const TAB_RADIUS: u8 = 8;
 pub const TEXT_SIZE: f32 = 12.0;
 /* Segoe Fluent Icons glyph size for toolbar buttons. */
 pub const ICON_SIZE: f32 = 16.0;
+
+/* The blue sheets Explorer shows for several selected items: top left, bottom right. */
+pub const SHEET_COLORS: (Color32, Color32) = (
+    Color32::from_rgb(0x54, 0xE8, 0xFF),
+    Color32::from_rgb(0x15, 0x8C, 0xDE),
+);
 
 pub fn text_font() -> FontId {
     FontId::new(TEXT_SIZE, FontFamily::Proportional)
@@ -203,6 +221,41 @@ pub const FLUENT_FAMILY: &str = "fluent_icons";
 
 pub fn fluent_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(FLUENT_FAMILY.into()))
+}
+
+/* Segoe UI Semibold, read from Windows at runtime like the icon font. */
+const SEMIBOLD_FAMILY: &str = "semibold";
+
+/* A new font set is bound from the next frame on; until then the regular face serves. */
+pub fn semibold_family(ctx: &egui::Context) -> FontFamily {
+    let family = FontFamily::Name(SEMIBOLD_FAMILY.into());
+    if ctx.fonts(|fonts| fonts.families().contains(&family)) {
+        family
+    } else {
+        FontFamily::Proportional
+    }
+}
+
+pub fn register_semibold(fonts: &mut egui::FontDefinitions) {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let path = std::path::Path::new(&windir)
+        .join("Fonts")
+        .join("seguisb.ttf");
+    let mut faces = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if let Ok(bytes) = std::fs::read(path) {
+        fonts.font_data.insert(
+            SEMIBOLD_FAMILY.to_string(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        faces.insert(0, SEMIBOLD_FAMILY.to_string());
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name(SEMIBOLD_FAMILY.into()), faces);
 }
 
 /* Segoe Fluent Icons code points used by Explorer's chrome. */
@@ -236,7 +289,10 @@ pub mod glyph {
     pub const RESTORE_ITEMS: char = '\u{E777}';
     pub const MORE: char = '\u{E712}';
     pub const PREVIEW: char = '\u{E90D}';
-    pub const DETAILS_PANE: char = '\u{E946}';
+    /* Not a font glyph: the preview pane's icon with lines of text in the pane. */
+    pub const DETAILS_PANE: char = '\u{F0001}';
+    pub const WRENCH: char = '\u{E90F}';
+    pub const INFO_FILLED: char = '\u{F167}';
     pub const CLOSE: char = '\u{E8BB}';
     pub const MINIMIZE: char = '\u{E921}';
     pub const MAXIMIZE: char = '\u{E922}';
@@ -245,7 +301,6 @@ pub mod glyph {
     pub const PIN_OUTLINE: char = '\u{E840}';
     pub const SORT_UP: char = '\u{E70E}';
     pub const SORT_DOWN: char = '\u{E70D}';
-    pub const VIEW_DETAILS: char = '\u{E8FD}';
     pub const VIEW_TILES: char = '\u{ECA5}';
     pub const FILTER: char = '\u{E71C}';
     pub const CHECK: char = '\u{E73E}';
@@ -263,8 +318,21 @@ pub mod glyph {
 }
 
 // ---- Colors ----
+/* The two view buttons at the right end of the status bar. */
+#[derive(Clone, Copy, Debug)]
+pub struct ViewToggleColors {
+    pub selected_fill: Color32,
+    pub selected_border: Color32,
+    pub hover_border: Color32,
+    /* The tile behind the icon in the dark theme: selected, not selected. */
+    pub tile: Option<[Color32; 2]>,
+    pub line: Color32,
+    pub picture: Color32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ExplorerColors {
+    pub view_toggle: ViewToggleColors,
     /* Title bar / tab strip behind inactive tabs. */
     pub tab_strip: Color32,
     /* Hairline under the tab strip, beside the active tab. */
@@ -323,16 +391,26 @@ pub struct ExplorerColors {
     pub accent: Color32,
     /* Separator inside the command bar. */
     pub command_separator: Color32,
+    /* The two tones of the command bar icons. */
+    pub command_icon: Color32,
+    pub command_icon_accent: Color32,
     /* Navigation pane section divider. */
     pub nav_divider: Color32,
     /* Scrollbar thumb. */
     pub scrollbar: Color32,
-    /* Blue parts of the two-tone command bar icons (Explorer's fixed icon blue). */
+    /* The selected pill on Home. */
     pub icon_accent: Color32,
     /* Navigation pane scrollbar strip, left of the pane divider. */
     pub nav_track: Color32,
     /* The 4 px divider between the navigation pane and the file list, left to right. */
     pub nav_split: [Color32; 4],
+    /* The 3 px divider left of the details and preview panes, left to right. */
+    pub pane_split: [Color32; 3],
+    /* Behind the picture at the top of the details pane. */
+    pub pane_header: Color32,
+    /* The details pane's buttons: fill, then the edge and the bottom line. */
+    pub pane_button: Color32,
+    pub pane_button_border: [Color32; 2],
 }
 
 pub fn colors(dark: bool) -> ExplorerColors {
@@ -357,6 +435,7 @@ pub fn colors(dark: bool) -> ExplorerColors {
         (inactive window) they give the opaque values above. */
         if dark {
             c.nav_row_surface = Color32::from_rgba_unmultiplied(0x3A, 0x3A, 0x3A, 0x73);
+            c.tab_hover = Color32::from_white_alpha(0x18);
             c.input_surface = Color32::from_white_alpha(0x0F);
             c.input_hover_surface = Color32::from_white_alpha(0x15);
         } else {
@@ -372,13 +451,24 @@ fn base_colors(dark: bool) -> ExplorerColors {
     let accent = system_accent_opt().unwrap_or(Color32::from_rgb(0x00, 0x78, 0xD4));
     if dark {
         ExplorerColors {
+            view_toggle: ViewToggleColors {
+                selected_fill: Color32::from_rgb(0x4D, 0x4D, 0x4D),
+                selected_border: Color32::from_rgb(0x63, 0x63, 0x63),
+                hover_border: Color32::from_rgb(0xC3, 0xC3, 0xC3),
+                tile: Some([
+                    Color32::from_rgb(0xC2, 0xC0, 0xC0),
+                    Color32::from_rgb(0xB9, 0xB7, 0xB7),
+                ]),
+                line: Color32::BLACK,
+                picture: Color32::WHITE,
+            },
             tab_strip: Color32::from_rgb(0x20, 0x20, 0x20),
             tab_strip_line: Color32::from_rgb(0x1D, 0x1D, 0x1D),
             nav_row: Color32::from_rgb(0x2C, 0x2C, 0x2C),
             nav_row_surface: Color32::TRANSPARENT,
             input_surface: Color32::TRANSPARENT,
             input_hover_surface: Color32::TRANSPARENT,
-            tab_hover: Color32::from_rgb(0x2A, 0x2A, 0x2A),
+            tab_hover: Color32::from_rgb(0x34, 0x34, 0x34),
             input: Color32::from_rgb(0x38, 0x38, 0x38),
             input_hover: Color32::from_rgb(0x3D, 0x3D, 0x3D),
             input_focus_line: accent_light(accent),
@@ -400,7 +490,9 @@ fn base_colors(dark: bool) -> ExplorerColors {
             icon: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             close_hover: Color32::from_rgb(0xC4, 0x2B, 0x1C),
             accent,
-            command_separator: Color32::from_rgb(0x3A, 0x3A, 0x3A),
+            command_separator: Color32::from_rgb(0x2C, 0x2C, 0x2C),
+            command_icon: Color32::from_rgb(0xE0, 0xDF, 0xDF),
+            command_icon_accent: Color32::from_rgb(0x4C, 0xC2, 0xFF),
             nav_divider: Color32::from_rgb(0x38, 0x38, 0x38),
             scrollbar: Color32::from_rgb(0x95, 0x95, 0x95),
             /* Measured on Explorer, dark theme: icon blue, a 17 px strip at 0x17, then
@@ -413,9 +505,25 @@ fn base_colors(dark: bool) -> ExplorerColors {
                 Color32::from_rgb(0x2B, 0x2B, 0x2B),
                 Color32::from_rgb(0x20, 0x20, 0x20),
             ],
+            pane_split: [
+                Color32::from_rgb(0x20, 0x20, 0x20),
+                Color32::from_rgb(0x2B, 0x2B, 0x2B),
+                Color32::from_rgb(0x20, 0x20, 0x20),
+            ],
+            pane_header: Color32::from_rgb(0x22, 0x22, 0x22),
+            pane_button: Color32::from_rgb(0x27, 0x27, 0x27),
+            pane_button_border: [Color32::from_rgb(0x29, 0x29, 0x29); 2],
         }
     } else {
         ExplorerColors {
+            view_toggle: ViewToggleColors {
+                selected_fill: Color32::from_rgb(0xE5, 0xF3, 0xFB),
+                selected_border: Color32::from_rgb(0x00, 0x78, 0xD4),
+                hover_border: Color32::from_rgb(0x02, 0x09, 0x0D),
+                tile: None,
+                line: Color32::from_rgb(0x55, 0x55, 0x55),
+                picture: Color32::WHITE,
+            },
             tab_strip: Color32::from_rgb(0xEE, 0xEE, 0xEE),
             tab_strip_line: Color32::from_rgb(0xE5, 0xE5, 0xE5),
             nav_row: Color32::from_rgb(0xF9, 0xF9, 0xF9),
@@ -444,7 +552,9 @@ fn base_colors(dark: bool) -> ExplorerColors {
             icon: Color32::from_rgb(0x1A, 0x1A, 0x1A),
             close_hover: Color32::from_rgb(0xC4, 0x2B, 0x1C),
             accent,
-            command_separator: Color32::from_rgb(0xE0, 0xE0, 0xE0),
+            command_separator: Color32::from_rgb(0xF0, 0xF0, 0xF0),
+            command_icon: Color32::from_rgb(0x55, 0x55, 0x55),
+            command_icon_accent: Color32::from_rgb(0x00, 0x78, 0xD4),
             nav_divider: Color32::from_rgb(0xE5, 0xE5, 0xE5),
             scrollbar: Color32::from_rgb(0x8A, 0x8A, 0x8A),
             icon_accent: Color32::from_rgb(0x00, 0x5F, 0xB8),
@@ -454,6 +564,17 @@ fn base_colors(dark: bool) -> ExplorerColors {
                 Color32::from_rgb(0xFF, 0xFF, 0xFF),
                 Color32::from_rgb(0xF7, 0xF7, 0xF7),
                 Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            ],
+            pane_split: [
+                Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                Color32::from_rgb(0xF7, 0xF7, 0xF7),
+                Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            ],
+            pane_header: Color32::from_rgb(0xF9, 0xF9, 0xF9),
+            pane_button: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            pane_button_border: [
+                Color32::from_rgb(0xF0, 0xF0, 0xF0),
+                Color32::from_rgb(0xD6, 0xD6, 0xD6),
             ],
         }
     }
@@ -610,6 +731,19 @@ pub fn paint_glyph(
         painter.ctx().request_repaint();
         return;
     }
+    if glyph == glyph::DETAILS_PANE {
+        paint_glyph(painter, rect, glyph::PREVIEW, size, color);
+        let unit = size / 16.0;
+        let left = rect.center().x + 3.0 * unit;
+        for y in [-2.5, 0.0, 2.5] {
+            painter.hline(
+                left..=left + 3.0 * unit,
+                rect.center().y + y * unit,
+                egui::Stroke::new(unit, color),
+            );
+        }
+        return;
+    }
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -619,7 +753,7 @@ pub fn paint_glyph(
     );
 }
 
-/* An Explorer two-tone icon: the glyph in `base`, with the part inside `accent_part`
+/* An Explorer two-tone icon: the glyph in `base`, with the parts inside `accent_parts`
 (fractions of the glyph's square, 0..1) repainted in `accent`. */
 pub fn paint_glyph_two_tone(
     painter: &egui::Painter,
@@ -628,21 +762,21 @@ pub fn paint_glyph_two_tone(
     size: f32,
     base: Color32,
     accent: Color32,
-    accent_part: egui::Rect,
+    surface: Color32,
+    accent_parts: &[egui::Rect],
 ) {
     paint_glyph(painter, rect, glyph, size, base);
     let square = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(size));
-    let clip = egui::Rect::from_min_max(
-        square.lerp_inside(accent_part.min.to_vec2()),
-        square.lerp_inside(accent_part.max.to_vec2()),
-    );
-    paint_glyph(
-        &painter.with_clip_rect(clip.intersect(painter.clip_rect())),
-        rect,
-        glyph,
-        size,
-        accent,
-    );
+    for part in accent_parts {
+        let clip = egui::Rect::from_min_max(
+            square.lerp_inside(part.min.to_vec2()),
+            square.lerp_inside(part.max.to_vec2()),
+        );
+        let painter = painter.with_clip_rect(clip);
+        /* Painting over the base tone would leave it glowing through the thin strokes. */
+        painter.rect_filled(clip, 0.0, surface);
+        paint_glyph(&painter, rect, glyph, size, accent);
+    }
 }
 
 /* A flat Explorer toolbar button: transparent until hovered, rounded 4px.
@@ -688,6 +822,17 @@ impl ExplorerColors {
 
     pub fn group_header_text(&self) -> Color32 {
         self.text_detail
+    }
+
+    /* The two tones of a command bar icon; a disabled one fades into the bar. */
+    pub fn command_tones(&self, enabled: bool) -> [Color32; 2] {
+        [self.command_icon, self.command_icon_accent].map(|tone| {
+            if enabled {
+                tone
+            } else {
+                self.content.lerp_to_gamma(tone, 0.36)
+            }
+        })
     }
 
     /* Hover fill that reads on whatever surface the button sits on. */

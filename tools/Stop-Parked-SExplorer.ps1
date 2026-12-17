@@ -27,8 +27,8 @@ public static class SxWindows {
 function Get-Running { @(Get-Process SExplorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe }) }
 
 for ($i = 0; $i -lt 20 -and (Get-Running).Count; $i++) { Start-Sleep -Milliseconds 100 }
+foreach ($process in Get-Running) { if ([SxWindows]::HasOpenWindow($process.Id)) { exit 1 } }
 foreach ($process in Get-Running) {
-    if ([SxWindows]::HasOpenWindow($process.Id)) { exit 1 }
     Stop-Process -Id $process.Id -Force
     $null = $process.WaitForExit(5000)
 }
