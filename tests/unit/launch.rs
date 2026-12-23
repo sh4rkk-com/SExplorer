@@ -151,3 +151,22 @@ fn linux_arguments_may_be_uris_relative_or_after_a_double_dash() {
     assert!(search.paths.is_empty());
     assert_eq!(read(&["--select=/a/b"]).select, Some("/a/b".into()));
 }
+
+#[test]
+fn a_typed_file_is_opened_and_a_typed_folder_is_browsed() {
+    let dir = std::env::temp_dir().join(format!("sx_destination_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Background.png");
+    std::fs::write(&file, b"png").unwrap();
+
+    assert_eq!(destination(file.clone()), Destination::Open(file.clone()));
+    assert_eq!(destination(dir.clone()), Destination::Browse(dir.clone()));
+    assert_eq!(
+        destination(PathBuf::from(MY_PC_PATH)),
+        Destination::Browse(PathBuf::from(MY_PC_PATH))
+    );
+    let missing = dir.join("missing.png");
+    assert_eq!(destination(missing.clone()), Destination::Browse(missing));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

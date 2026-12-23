@@ -280,6 +280,20 @@ pub fn normalize_path(path: PathBuf) -> PathBuf {
     path
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Destination {
+    Browse(PathBuf),
+    Open(PathBuf),
+}
+
+pub fn destination(path: PathBuf) -> Destination {
+    if !is_virtual_path(&path) && path.is_file() {
+        Destination::Open(path)
+    } else {
+        Destination::Browse(path)
+    }
+}
+
 pub fn is_virtual_path(path: &Path) -> bool {
     matches!(
         path.to_string_lossy().as_ref(),

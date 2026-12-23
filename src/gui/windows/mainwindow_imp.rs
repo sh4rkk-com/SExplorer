@@ -2096,7 +2096,18 @@ impl MainWindow {
 
                 self.persist_favorites();
             }
-            if let Some(path) = action.nav_to {
+            let nav_to = match action.nav_to.map(crate::core::launch::destination) {
+                Some(crate::core::launch::Destination::Open(file)) => {
+                    handle_pending_actions(
+                        Some(ItemViewerAction::OpenWithDefault(vec![file])),
+                        self,
+                    );
+                    None
+                }
+                Some(crate::core::launch::Destination::Browse(path)) => Some(path),
+                None => None,
+            };
+            if let Some(path) = nav_to {
                 // Store current path in navigation history before navigating
                 if let Some(parent) = self.current_nav().get_parent() {
                     let current = self.current_nav().current.clone();
