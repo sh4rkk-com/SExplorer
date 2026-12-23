@@ -199,12 +199,6 @@ pub fn open_window_at(path: &Path) {
     }
 }
 
-pub fn open_everything() {
-    if let Err(err) = start_process(&["--everything"], &[]) {
-        crate::core::file_dialogs::tell("Could not open Everything", err.to_string());
-    }
-}
-
 struct FloatState {
     window: Option<HWND>,
     bounds: Bounds,

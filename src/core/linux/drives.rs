@@ -86,21 +86,16 @@ pub fn mounts() -> Vec<Mount> {
         .unwrap_or_default()
 }
 
+pub fn is_network(mount: &Mount) -> bool {
+    ["nfs", "nfs4", "cifs", "smb3", "fuse.sshfs"].contains(&mount.kind.as_str())
+}
+
 /* Real storage, as opposed to the kernel's own and packaged file systems. */
 pub fn is_storage(mount: &Mount) -> bool {
-    const NETWORK: [&str; 7] = [
-        "nfs",
-        "nfs4",
-        "cifs",
-        "smb3",
-        "9p",
-        "virtiofs",
-        "fuse.sshfs",
-    ];
     let on_disk = mount.device.starts_with("/dev/")
         && !mount.device.starts_with("/dev/loop")
         && mount.kind != "squashfs";
-    on_disk || mount.kind == "zfs" || NETWORK.contains(&mount.kind.as_str())
+    on_disk || is_network(mount) || ["zfs", "9p", "virtiofs"].contains(&mount.kind.as_str())
 }
 
 /* What Explorer would show as a drive: no boot partitions or system folders. */

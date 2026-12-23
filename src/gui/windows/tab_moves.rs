@@ -106,7 +106,7 @@ impl MainWindow {
         tab
     }
 
-    fn insert_tab(&mut self, index: usize, tab: TabState) {
+    pub(crate) fn insert_tab(&mut self, index: usize, tab: TabState) {
         let index = index.min(self.tabs.len());
         self.pending_tab_scroll_id = Some(tab.id);
         self.tabs.insert(index, tab);
@@ -124,7 +124,7 @@ impl MainWindow {
         self.save_remembered_tabs_if_enabled();
     }
 
-    fn new_tab_id(&mut self) -> u64 {
+    pub(crate) fn new_tab_id(&mut self) -> u64 {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         id

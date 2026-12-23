@@ -9,6 +9,7 @@ use crate::core::indexer::{
 use crate::core::utils::files::resolve_shortcut_target;
 use crate::core::utils::paths::same_path;
 use crate::gui::MainWindow;
+use crate::gui::explorer_style as xs;
 use crate::gui::theme::{ThemeMode, ThemePalette, get_default_palette, set_palette};
 use crate::gui::utils::{
     ClipboardFileRead, FileOpKind, FileOpProgress, SortColumn, SortKey, directory_child_paths,
@@ -31,6 +32,7 @@ use crate::gui::windows::enums::{SettingsAction, ThemeCustomizerAction};
 use crate::gui::windows::native_ops;
 use crate::gui::windows::settings::{HOTKEYS, draw_settings_window, hotkey_pressed};
 use crate::gui::windows::structs::{AppSettings, Navigation, ThemeCustomizer};
+use crate::gui::windows::tab_moves::{hand_off_tab, received_tab};
 use crate::gui::windows::updates::{draw_update_window, start_update_check};
 use crate::gui::windows::windowsoverrides::toggle_window_fullscreen;
 use crate::gui::windows::windowsoverrides::{mark_clipboard_dirty, save_manual_window_size};
@@ -253,6 +255,9 @@ impl Drop for MainWindow {
         self.cleanup_resources();
         #[cfg(not(windows))]
         {
+            if let Some(page) = &self.everything {
+                page.finish();
+            }
             crate::core::file_dialogs::set_has_window(false);
             crate::core::window_family::unregister_window();
             crate::core::utils::clipboard::hand_over_clipboard();
@@ -265,6 +270,14 @@ impl MainWindow {
 
     fn is_submitted_filename_valid(name: &str) -> bool {
         native_ops::is_valid_name(name)
+    }
+
+    /* Shows a place in the view that was used last. */
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn go_to_place(&mut self, path: PathBuf) {
+        if self.current_nav().current != path {
+            open_path_in_explorer(self, path);
+        }
     }
 
     pub fn current_nav(&self) -> &Navigation {
@@ -992,7 +1005,7 @@ impl MainWindow {
     }
 
     pub fn create_new_folder(&mut self) {
-        if self.current_nav().is_root() || self.current_nav().is_recycle_bin() {
+        if crate::core::launch::is_virtual_path(&self.current_nav().current) {
             return;
         }
 
@@ -1053,7 +1066,7 @@ impl MainWindow {
     }
 
     pub fn create_shell_new_item(&mut self, entry: &crate::core::shell_settings::ShellNewEntry) {
-        if self.current_nav().is_root() || self.current_nav().is_recycle_bin() {
+        if crate::core::launch::is_virtual_path(&self.current_nav().current) {
             return;
         }
         let dir = self.current_nav().current.clone();
@@ -1062,7 +1075,7 @@ impl MainWindow {
     }
 
     pub fn create_new_of_type(&mut self, type_name: &str) {
-        if self.current_nav().is_root() || self.current_nav().is_recycle_bin() {
+        if crate::core::launch::is_virtual_path(&self.current_nav().current) {
             return;
         }
         let dir = self.current_nav().current.clone();
@@ -1166,7 +1179,7 @@ impl MainWindow {
     }
 
     pub fn add_favorite(&mut self) {
-        if self.current_nav().is_root() || self.current_nav().is_recycle_bin() {
+        if crate::core::launch::is_virtual_path(&self.current_nav().current) {
             return;
         }
 
@@ -1233,6 +1246,9 @@ impl MainWindow {
     }
 
     pub fn handle_context_action(&mut self, action: ItemViewerContextAction) {
+        if changes_a_network_place(&action) {
+            return;
+        }
         match action {
             ItemViewerContextAction::Cut(paths) => {
                 if set_clipboard_files(self.hwnd, &paths, true) {
@@ -1603,7 +1619,30 @@ impl MainWindow {
         }
     }
 
+    fn reload_shown_views(&mut self) {
+        self.load_view(SplitSide::Primary);
+        if self.active_tab().split_view.is_some() {
+            self.load_view(SplitSide::Secondary);
+        }
+    }
+
     pub fn handle_draw_settings_window(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+            self.settings_window.open = true;
+        }
+        if !self.settings_window.open {
+            return;
+        }
+        let shown_with = |settings: &AppSettings| {
+            (
+                settings.show_hidden_files_folders,
+                settings.folder_scanning_enabled,
+                settings.date_style,
+                settings.time_format_24h,
+            )
+        };
+        let before = &self.settings_window.current_settings;
+        let (list_before, size_before) = (shown_with(before), before.window_size_mode.clone());
         if let Some(action) =
             draw_settings_window(ctx, &mut self.settings_window, &mut self.i18n, palette)
         {
@@ -1627,7 +1666,16 @@ impl MainWindow {
                         }
                     }
 
-                    if let Some(hwnd) = self.hwnd {
+                    if shown_with(&settings) != list_before {
+                        self.reload_shown_views();
+                    }
+
+                    /* Only when it was changed here: the user may have sized the window by
+                    hand since. */
+                    if let Some(hwnd) = self
+                        .hwnd
+                        .filter(|_| settings.window_size_mode != size_before)
+                    {
                         match &self.settings_window.current_settings.window_size_mode {
                             WindowSizeMode::Custom { width, height } => {
                                 crate::gui::windows::windowsoverrides::set_window_size_keep_origin(
@@ -1647,12 +1695,43 @@ impl MainWindow {
                 }
                 SettingsAction::ResetToDefaults => {
                     self.settings_window.current_settings = Default::default();
+                    let language = self.settings_window.current_settings.language.clone();
+                    self.i18n.set_locale(&language);
+                    self.save_app_settings_to_disk();
+                    self.mark_tab_infos_dirty();
+                    self.reload_shown_views();
                     if let Some(hwnd) = self.hwnd {
                         crate::gui::windows::windowsoverrides::set_window_mode(
                             hwnd,
                             &self.settings_window.current_settings.window_size_mode,
                         );
                     }
+                }
+                SettingsAction::SaveViewOptions => {
+                    let options = crate::core::indexer::ViewOptions {
+                        full_path: xs::full_path_shown(),
+                        ..crate::core::indexer::load_view_options().unwrap_or_else(|| {
+                            crate::core::indexer::ViewOptions {
+                                compact: xs::compact_view(),
+                                ..Default::default()
+                            }
+                        })
+                    };
+                    if let Err(err) = crate::core::indexer::save_view_options(options) {
+                        eprintln!("Could not save view options: {err}");
+                    }
+                }
+                SettingsAction::CustomizeTheme => {
+                    self.settings_window.open = false;
+                    self.theme_customizer.open = true;
+                }
+                SettingsAction::CheckForUpdates => {
+                    self.settings_window.open = false;
+                    start_update_check(&mut self.update_window);
+                }
+                SettingsAction::ShowAbout => {
+                    self.settings_window.open = false;
+                    self.about_window.open = true;
                 }
                 SettingsAction::ResetFavourites => {
                     self.sidebar_state.favorites = self.default_favorites();
@@ -1796,6 +1875,12 @@ impl MainWindow {
             {
                 /* Only an explicit refresh re-reads icons, as in Explorer. */
                 self.icon_cache_needs_invalidation = true;
+                #[cfg(not(windows))]
+                if let Some(page) = &self.everything
+                    && crate::core::fs::is_everything(&self.current_nav().current)
+                {
+                    page.rebuild();
+                }
                 self.load_path();
             }
             if let Some(target_dir) = tabbar_action
@@ -1938,13 +2023,34 @@ impl MainWindow {
             }
             if let Some(id) = action.close {
                 if self.tabs.len() > 1 {
-                    if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
-                        self.remove_tab(idx);
-                    }
+                    self.close_tab(id);
                 } else {
                     /* The last tab takes the window with it, like the window's own X. */
                     self.request_window_close();
                 }
+            }
+            for id in action.close_many {
+                self.close_tab(id);
+            }
+            if let Some(id) = action.duplicate
+                && let Some(index) = self.tabs.iter().position(|t| t.id == id)
+            {
+                let copy = hand_off_tab(&self.tabs[index]);
+                let id = self.new_tab_id();
+                self.insert_tab(index + 1, received_tab(id, copy));
+            }
+            if let Some(id) = action.to_new_window
+                && self.tabs.len() > 1
+                && let Some(index) = self.tabs.iter().position(|t| t.id == id)
+            {
+                let tab = self.remove_tab(index);
+                crate::gui::windows::tab_moves::open_in_new_window(tab.primary_view.nav.current);
+            }
+            if action.reopen_closed
+                && let Some(closed) = self.closed_tabs.pop()
+            {
+                let id = self.new_tab_id();
+                self.insert_tab(self.active_tab + 1, received_tab(id, closed));
             }
             if let Some(path) = action.toggle_pin {
                 if self.settings_window.current_settings.remember_open_tabs {
@@ -2026,6 +2132,21 @@ impl MainWindow {
             if action.scroll_right {
                 self.tab_scroll_offset =
                     (self.tab_scroll_offset + 180.0).min(action.max_scroll_offset);
+            }
+        }
+    }
+
+    /* Closes one of several tabs and remembers it; the last one stays. */
+    fn close_tab(&mut self, id: u64) {
+        const REMEMBERED: usize = 25;
+        if self.tabs.len() < 2 {
+            return;
+        }
+        if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
+            let tab = self.remove_tab(index);
+            self.closed_tabs.push(hand_off_tab(&tab));
+            if self.closed_tabs.len() > REMEMBERED {
+                self.closed_tabs.remove(0);
             }
         }
     }
@@ -2139,6 +2260,9 @@ impl MainWindow {
             if let Some(context) = action.context {
                 self.handle_context_action(context);
             }
+            if action.open_settings {
+                self.settings_window.open = true;
+            }
             if let Some(path) = action.open_new_window {
                 crate::gui::windows::tab_moves::open_in_new_window(path);
             }
@@ -2239,7 +2363,6 @@ impl MainWindow {
                 .map(|state| state.validation_error_show)
                 .unwrap_or(false)
             || self.rename_state.is_some()
-            || ctx.egui_wants_keyboard_input()
             || self.sidebar_state.non_ntfs_popup_path.is_some()
             || active_tab
                 .primary_view
@@ -2261,7 +2384,8 @@ impl MainWindow {
         let view = self.active_tab_mut().view_mut(side);
 
         view.breadcrumb_path_editing = true;
-        view.breadcrumb_path_buffer = current_path.to_string_lossy().to_string();
+        view.breadcrumb_path_buffer =
+            crate::gui::windows::containers::explorer_chrome::editable_path(&current_path);
         view.breadcrumb_just_started_editing = false;
         view.breadcrumb_select_all_on_focus = true;
         view.breadcrumb_path_error = false;
@@ -2299,8 +2423,69 @@ impl MainWindow {
         Some(paths)
     }
 
+    fn shortcut_pressed(&self, ctx: &egui::Context, index: usize) -> bool {
+        let binding = self
+            .settings_window
+            .current_settings
+            .hotkey_values
+            .get(index)
+            .map_or(HOTKEYS[index].0, String::as_str);
+        ctx.input(|input| hotkey_pressed(input, binding))
+    }
+
+    /* These work while something is typed too, such as in the search box. */
+    fn handle_tab_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+        let mut action = TabsAction::default();
+        if self.shortcut_pressed(ctx, 5) {
+            self.activate_tab_relative(-1);
+            return true;
+        } else if self.shortcut_pressed(ctx, 4) {
+            self.activate_tab_relative(1);
+            return true;
+        } else if self.shortcut_pressed(ctx, 23) {
+            self.toggle_split_for_active_tab();
+            return true;
+        } else if self.shortcut_pressed(ctx, 3) {
+            action.open_new = true;
+        } else if self.shortcut_pressed(ctx, 2) {
+            action.close = Some(self.active_tab().id);
+        } else if self.shortcut_pressed(ctx, 18) {
+            action.reopen_closed = true;
+        } else if self.shortcut_pressed(ctx, 19) {
+            action.duplicate = Some(self.active_tab().id);
+        } else if let Some(index) = tab_by_number(ctx, self.tabs.len()) {
+            action.activate = Some(self.tabs[index].id);
+        } else {
+            return false;
+        }
+        self.handle_tabs_action(Some(action), None);
+        true
+    }
+
     pub fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         if self.global_shortcuts_disabled(ctx) {
+            return;
+        }
+
+        if self.handle_tab_shortcuts(ctx) || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+
+        if self.shortcut_pressed(ctx, 20) {
+            let folder = self.current_nav().current.clone();
+            crate::gui::windows::tab_moves::open_in_new_window(folder);
+            return;
+        }
+        if self.shortcut_pressed(ctx, 21) {
+            let folder = self.current_nav().current.clone();
+            crate::gui::windows::containers::itemviewer_navbar::open_default_terminal(&folder);
+            return;
+        }
+        if self.shortcut_pressed(ctx, 22) {
+            let settings = &mut self.settings_window.current_settings;
+            settings.show_hidden_files_folders = !settings.show_hidden_files_folders;
+            self.save_app_settings_to_disk();
+            self.reload_shown_views();
             return;
         }
 
@@ -2314,10 +2499,6 @@ impl MainWindow {
                     .unwrap_or(HOTKEYS[index].0)
             };
             (
-                hotkey_pressed(input, binding(5)),
-                hotkey_pressed(input, binding(4)),
-                hotkey_pressed(input, binding(3)),
-                hotkey_pressed(input, binding(2)),
                 hotkey_pressed(input, binding(6)),
                 hotkey_pressed(input, binding(7)),
                 hotkey_pressed(input, binding(0)),
@@ -2328,53 +2509,25 @@ impl MainWindow {
         });
 
         if shortcuts.0 {
-            self.activate_tab_relative(-1);
-            return;
-        }
-
-        if shortcuts.1 {
-            self.activate_tab_relative(1);
-            return;
-        }
-
-        if shortcuts.2 {
-            let action = TabsAction {
-                open_new: true,
-                ..Default::default()
-            };
-            self.handle_tabs_action(Some(action), None);
-            return;
-        }
-
-        if shortcuts.3 {
-            let action = TabsAction {
-                close: Some(self.active_tab().id),
-                ..Default::default()
-            };
-            self.handle_tabs_action(Some(action), None);
-            return;
-        }
-
-        if shortcuts.4 {
             self.create_new_folder();
             return;
         }
 
-        if shortcuts.5 {
+        if shortcuts.1 {
             self.load_path();
             return;
         }
 
-        if shortcuts.6 {
+        if shortcuts.2 {
             self.toggle_fullscreen();
         }
 
-        if shortcuts.7 {
+        if shortcuts.3 {
             self.enter_address_bar_edit_mode();
             return;
         }
 
-        if shortcuts.8 {
+        if shortcuts.4 {
             if self.rename_state.is_none()
                 && !self
                     .active_tab()
@@ -2388,7 +2541,7 @@ impl MainWindow {
             return;
         }
 
-        if shortcuts.9 {
+        if shortcuts.5 {
             if !self
                 .active_tab()
                 .view(self.focused_split)
@@ -2549,10 +2702,12 @@ impl MainWindow {
         }
 
         if !batch.is_empty() {
+            /* The places on the Network page are whole drives of other computers. */
             let folder_scanning_enabled = self
                 .settings_window
                 .current_settings
-                .folder_scanning_enabled;
+                .folder_scanning_enabled
+                && !crate::core::launch::is_virtual_path(&self.active_tab().view(side).nav.current);
             for item in batch.iter() {
                 if item.is_dir && folder_scanning_enabled {
                     // Only set up folder size tracking if scanning is enabled
@@ -2597,6 +2752,36 @@ impl MainWindow {
 
         any_change
     }
+}
+
+/* Ctrl+1 to Ctrl+8 are the first tabs and Ctrl+9 is the last one, as in browsers. */
+pub(crate) fn numbered_tab(number: usize, count: usize) -> Option<usize> {
+    match number {
+        9 => count.checked_sub(1),
+        number => number.checked_sub(1).filter(|index| *index < count),
+    }
+}
+
+fn tab_by_number(ctx: &egui::Context, count: usize) -> Option<usize> {
+    use egui::Key;
+    let keys = [
+        Key::Num1,
+        Key::Num2,
+        Key::Num3,
+        Key::Num4,
+        Key::Num5,
+        Key::Num6,
+        Key::Num7,
+        Key::Num8,
+        Key::Num9,
+    ];
+    let number = ctx.input(|i| {
+        let only_ctrl = i.modifiers.ctrl && !i.modifiers.shift && !i.modifiers.alt;
+        only_ctrl
+            .then(|| keys.iter().position(|key| i.key_pressed(*key)))
+            .flatten()
+    })?;
+    numbered_tab(number + 1, count)
 }
 
 pub(crate) fn active_tab_after_close(active: usize, closed: usize, remaining: usize) -> usize {
@@ -3082,6 +3267,8 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
             ItemViewerAction::Context(action) => {
                 explorer.handle_context_action(action);
             }
+            ItemViewerAction::StartEdit(path)
+                if crate::core::launch::own_place_above(&path).is_some() => {}
             ItemViewerAction::StartEdit(path) => {
                 let name = path
                     .file_name()
@@ -3162,6 +3349,21 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
             }
         }
     }
+}
+
+/* Shares and computers on the Network page stand for all that is in them; a slip of the
+finger there must not delete or move it. */
+pub(crate) fn changes_a_network_place(action: &ItemViewerContextAction) -> bool {
+    let paths = match action {
+        ItemViewerContextAction::Delete { paths, .. } | ItemViewerContextAction::Cut(paths) => {
+            paths.as_slice()
+        }
+        ItemViewerContextAction::RenameRequest(path, _) => std::slice::from_ref(path),
+        _ => return false,
+    };
+    paths
+        .iter()
+        .any(|path| crate::core::launch::own_place_above(path).is_some())
 }
 
 /* The dragged rows can disappear as soon as the drop runs, so every view's drag state

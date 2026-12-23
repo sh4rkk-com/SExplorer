@@ -24,6 +24,8 @@ pub const INPUT_RADIUS: u8 = 4;
 pub const NAV_BUTTON_SIZE: f32 = 40.0;
 /* Navigation pane width in a fresh Windows, used until Explorer has saved its own. */
 pub const NAV_PANE_WIDTH: f32 = 160.0;
+/* The Settings button below the navigation pane. */
+pub const NAV_FOOTER_HEIGHT: f32 = 36.0;
 /* Width of the scrollbar strip the navigation pane gets when its rows do not fit. */
 pub const NAV_SCROLLBAR_WIDTH: f32 = 17.0;
 
@@ -150,6 +152,22 @@ pub fn set_compact_view(on: bool) {
     COMPACT.store(on as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
+static FULL_PATH: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
+    std::sync::LazyLock::new(|| {
+        crate::core::indexer::load_view_options()
+            .is_some_and(|options| options.full_path)
+            .into()
+    });
+
+/* Whether the address bar always spells out the whole path. */
+pub fn full_path_shown() -> bool {
+    FULL_PATH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_full_path_shown(on: bool) {
+    FULL_PATH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /* Explorer keeps its navigation pane width as the first DWORD of PageSpaceControlSizer. */
 pub fn nav_pane_width_from(sizer: &[u8]) -> Option<f32> {
     let width = u32::from_le_bytes(sizer.get(..4)?.try_into().ok()?);
@@ -265,6 +283,7 @@ pub mod glyph {
     pub const CHEVRON_RIGHT_SMALL: char = '\u{E970}';
     pub const CHEVRON_DOWN_SMALL: char = '\u{E96E}';
     pub const SEARCH: char = '\u{E721}';
+    pub const SETTINGS: char = '\u{E713}';
     pub const ADD: char = '\u{E710}';
     pub const NEW: char = '\u{ECC8}'; // circled plus ("New")
     pub const CUT: char = '\u{E8C6}';

@@ -12,4 +12,8 @@ pub enum SettingsAction {
     ResetFavourites,
     ClearDirectoryCache,
     ApplySettings,
+    SaveViewOptions,
+    CustomizeTheme,
+    CheckForUpdates,
+    ShowAbout,
 }

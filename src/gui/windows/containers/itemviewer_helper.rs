@@ -2922,6 +2922,15 @@ pub fn draw_background_context_menu(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn empty_text(dir: &Path, i18n: &I18n) -> String {
+    let is_network = dir.to_str() == Some(crate::core::fs::NETWORK_PATH);
+    i18n.tr(if is_network && cfg!(not(windows)) {
+        "network_is_empty"
+    } else {
+        "folder_is_empty"
+    })
+}
+
 pub fn draw_empty_item_viewer_area(
     ui: &mut egui::Ui,
     i18n: &I18n,
@@ -2941,7 +2950,7 @@ pub fn draw_empty_item_viewer_area(
             if show_loading_spinner {
                 loading_spinner(ui, 28.0);
             } else {
-                ui.label(i18n.tr("folder_is_empty"));
+                ui.label(empty_text(current_dir, i18n));
             }
         });
     });

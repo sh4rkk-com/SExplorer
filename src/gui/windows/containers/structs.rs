@@ -55,6 +55,10 @@ pub struct TabInfo {
 pub struct TabsAction {
     pub activate: Option<u64>,
     pub close: Option<u64>,
+    pub close_many: Vec<u64>,
+    pub duplicate: Option<u64>,
+    pub to_new_window: Option<u64>,
+    pub reopen_closed: bool,
     pub open_new: bool,
     pub toggle_pin: Option<PathBuf>,
     pub move_files_to_tab_dir: Option<PathBuf>,
@@ -938,6 +942,7 @@ pub struct SidebarAction {
     pub context: Option<crate::gui::windows::containers::enums::ItemViewerContextAction>,
     pub open_new_window: Option<PathBuf>,
     pub show_more_options: Option<PathBuf>,
+    pub open_settings: bool,
     pub drop_hover: Option<crate::gui::windows::containers::explorer_chrome::NavDropHover>,
 }
 

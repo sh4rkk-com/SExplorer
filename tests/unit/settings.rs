@@ -60,3 +60,51 @@ fn customized_hotkey_matching_uses_the_saved_binding() {
     ));
     assert!(!hotkey_matches("Alt+T", egui::Key::R, modifiers));
 }
+
+#[test]
+fn ctrl_shortcuts_match_what_egui_reports_for_the_ctrl_key() {
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let ctrl_shift = egui::Modifiers {
+        shift: true,
+        ..ctrl
+    };
+    assert!(hotkey_matches("Ctrl+T", egui::Key::T, ctrl));
+    assert!(hotkey_matches("Ctrl+R (F5)", egui::Key::R, ctrl));
+    assert!(hotkey_matches("Ctrl+Shift+Tab", egui::Key::Tab, ctrl_shift));
+    assert!(!hotkey_matches("Ctrl+Tab", egui::Key::Tab, ctrl_shift));
+    assert!(!hotkey_matches("T", egui::Key::T, ctrl));
+}
+
+#[test]
+fn a_shortcut_with_the_mac_command_key_needs_that_key() {
+    let command = egui::Modifiers {
+        command: true,
+        ..Default::default()
+    };
+    assert!(hotkey_matches("Cmd+T", egui::Key::T, command));
+    assert!(!hotkey_matches("Ctrl+T", egui::Key::T, command));
+}
+
+#[test]
+fn shortcuts_saved_by_an_older_version_keep_the_users_choices() {
+    let defaults = super::default_hotkey_values();
+    let mut saved = defaults[..18].to_vec();
+    saved[3] = "Alt+T".to_string();
+    let completed = super::complete_hotkey_values(saved);
+    assert_eq!(completed.len(), defaults.len());
+    assert_eq!(completed[3], "Alt+T");
+    assert_eq!(completed[18..], defaults[18..]);
+}
+
+#[test]
+fn no_two_default_shortcuts_are_the_same() {
+    let mut defaults = super::default_hotkey_values();
+    defaults.sort();
+    let count = defaults.len();
+    defaults.dedup();
+    assert_eq!(defaults.len(), count);
+}

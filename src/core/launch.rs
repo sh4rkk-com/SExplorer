@@ -298,7 +298,7 @@ pub fn is_virtual_path(path: &Path) -> bool {
     matches!(
         path.to_string_lossy().as_ref(),
         MY_PC_PATH | MY_RECYCLE_BIN_PATH | MY_HOME_PATH
-    )
+    ) || is_own_place(path)
 }
 
 #[cfg(test)]

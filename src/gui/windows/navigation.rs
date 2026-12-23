@@ -1,4 +1,5 @@
 use crate::core::fs::{MY_PC_PATH, MY_RECYCLE_BIN_PATH};
+use crate::core::launch::{is_virtual_path, own_place_above};
 use crate::gui::windows::structs::Navigation;
 use std::path::PathBuf;
 
@@ -43,7 +44,11 @@ impl Navigation {
             return None;
         }
 
-        if self.is_recycle_bin() || self.is_home() {
+        if let Some(above) = own_place_above(&self.current) {
+            return Some(above);
+        }
+
+        if is_virtual_path(&self.current) {
             return None;
         }
 
@@ -79,7 +84,12 @@ impl Navigation {
             return;
         }
 
-        if self.is_recycle_bin() || self.is_home() {
+        if let Some(above) = own_place_above(&self.current) {
+            self.go_to(above);
+            return;
+        }
+
+        if is_virtual_path(&self.current) {
             return;
         }
 

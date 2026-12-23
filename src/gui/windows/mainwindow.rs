@@ -123,6 +123,11 @@ pub struct MainWindow {
     // Misc. Variables
     pub(crate) icon_cache: Option<IconCache>,
     pub(crate) icon_cache_needs_invalidation: bool,
+    /* Newest last, each with its back and forward history. */
+    pub(crate) closed_tabs: Vec<crate::core::window_family::TabHandoff>,
+    /* Made when it is first opened: it holds the names of all files in memory. */
+    #[cfg(not(windows))]
+    pub(crate) everything: Option<crate::gui::windows::everything::EverythingPage>,
 
     // i18n
     pub(crate) i18n: I18n,
@@ -203,11 +208,7 @@ impl Default for MainWindow {
             item_viewer_drive_column_sizes,
             recycle_bin_column_sizes,
             directory_settings,
-            hotkey_values: if hotkey_values.len() == crate::gui::windows::settings::HOTKEYS.len() {
-                hotkey_values
-            } else {
-                crate::gui::windows::settings::default_hotkey_values()
-            },
+            hotkey_values: crate::gui::windows::settings::complete_hotkey_values(hotkey_values),
         };
 
         let system_locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
@@ -298,6 +299,9 @@ impl Default for MainWindow {
             dragdrop: None,
             icon_cache: None,
             icon_cache_needs_invalidation: false,
+            closed_tabs: Vec::new(),
+            #[cfg(not(windows))]
+            everything: None,
 
             file_type_cache: HashMap::new(),
             pane_pictures: ThumbnailService::for_pane(),
@@ -552,6 +556,73 @@ impl MainWindow {
 
 #[cfg(not(windows))]
 impl MainWindow {
+    fn draw_everything(
+        &mut self,
+        ui: &mut egui::Ui,
+        icon_cache: &IconCache,
+        is_focused: bool,
+    ) -> Option<ItemViewerAction> {
+        use crate::gui::windows::everything::{EverythingPage, Wish};
+        let takes_keys = is_focused
+            && !self.settings_window.open
+            && !self.theme_customizer.open
+            && !self.about_window.open
+            && !self.update_window.open;
+        let settings = &self.settings_window.current_settings;
+        let page = self
+            .everything
+            .get_or_insert_with(|| EverythingPage::new(ui.ctx(), String::new()));
+        page.set_dates(settings.date_style, settings.time_format_24h);
+        let colors = xs::colors(self.theme == ThemeMode::Dark);
+        let rect = ui.max_rect();
+        let mut action = None;
+        let mut folders = Vec::new();
+        for wish in page.draw(ui, rect, &colors, icon_cache, self.hwnd, takes_keys) {
+            match wish {
+                Wish::OpenFolder(path) => folders.push(path),
+                Wish::Show(path) => action = Some(ItemViewerAction::OpenFileLocation(vec![path])),
+                Wish::Drag(paths) => {
+                    if let Some(backend) = self.dragdrop.as_ref() {
+                        native::set_moving_only_tab(false);
+                        backend.begin_file_drag(&paths);
+                    }
+                }
+                Wish::Close => {}
+            }
+        }
+        /* One folder opens here; the others of a selection get tabs of their own. */
+        let mut folders = folders.into_iter();
+        if let Some(first) = folders.next() {
+            action = Some(ItemViewerAction::Open(first));
+        }
+        for path in folders {
+            self.open_new_tab_in_background(path);
+        }
+        action
+    }
+
+    /* A network address that was opened has become a folder: go on to it. */
+    fn follow_network_arrivals(&mut self) {
+        for (address, folder) in crate::core::network::take_arrivals() {
+            for index in 0..self.tabs.len() {
+                for side in [SplitSide::Primary, SplitSide::Secondary] {
+                    if side == SplitSide::Secondary && self.tabs[index].split_view.is_none() {
+                        continue;
+                    }
+                    let view = self.tabs[index].view_mut(side);
+                    if view.nav.current != address {
+                        continue;
+                    }
+                    view.nav.current = folder.clone();
+                    self.mark_tab_infos_dirty();
+                    if index == self.active_tab {
+                        self.load_view(side);
+                    }
+                }
+            }
+        }
+    }
+
     /* Opened on the folder an item lies in, with the item selected. */
     pub fn showing(mut self, item: &std::path::Path) -> Self {
         let Some(dir) = item.parent() else {
@@ -626,13 +697,17 @@ impl eframe::App for MainWindow {
         #[cfg(not(windows))]
         {
             self.watch_close(ctx);
+            self.follow_network_arrivals();
             if ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                     egui::Key::F,
                 )
             }) {
-                crate::core::window_family::open_everything();
+                self.go_to_place(PathBuf::from(crate::core::fs::EVERYTHING_PATH));
+                if let Some(page) = &mut self.everything {
+                    page.focus_search();
+                }
             }
         }
         if self.background_start == Some(true) {
@@ -1172,12 +1247,18 @@ impl eframe::App for MainWindow {
                 });
 
                 // ---- Status bar ----
-                status_mode = draw_status_bar(
-                    ui,
-                    status_rect,
-                    self.tabs[self.active_tab].view(focused_side),
-                    &xc,
-                );
+                let view = self.tabs[self.active_tab].view(focused_side);
+                #[cfg(not(windows))]
+                let page = self
+                    .everything
+                    .as_ref()
+                    .filter(|_| crate::core::fs::is_everything(&view.nav.current));
+                #[cfg(not(windows))]
+                if let Some(page) = page {
+                    page.draw_status(ui, status_rect, &xc);
+                    return;
+                }
+                status_mode = draw_status_bar(ui, status_rect, view, &xc);
             });
 
         // Apply command-bar / status-bar requests that are not plain navigation actions.
@@ -1201,6 +1282,7 @@ impl eframe::App for MainWindow {
                 let options = crate::core::indexer::ViewOptions {
                     compact: xs::compact_view(),
                     side_pane,
+                    full_path: xs::full_path_shown(),
                 };
                 if let Err(err) = crate::core::indexer::save_view_options(options) {
                     eprintln!("Could not save view options: {err}");
@@ -1682,6 +1764,10 @@ impl MainWindow {
                 ui, rect, &xc, icon_cache,
             );
             return (None, a);
+        }
+        #[cfg(not(windows))]
+        if crate::core::fs::is_everything(&current) {
+            return (None, self.draw_everything(ui, icon_cache, is_focused));
         }
         // SExplorer: This PC shows Explorer's drive tiles.
         if current.to_string_lossy() == crate::core::fs::MY_PC_PATH {

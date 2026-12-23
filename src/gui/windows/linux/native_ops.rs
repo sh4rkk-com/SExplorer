@@ -35,18 +35,14 @@ pub fn recycle_bin_items(date_style: DateStyle, time_format_24h: bool) -> Vec<Fi
 }
 
 pub fn display_name(path: &Path) -> Option<String> {
-    crate::core::drives::drive_label(path)
+    crate::core::launch::own_place_name(path).or_else(|| crate::core::drives::drive_label(path))
 }
 
-/* Places beyond the file system, such as the network, belong to the desktop. */
+/* Places SExplorer has no page for belong to the desktop. */
 pub fn open_shell_place(target: &str) {
-    use crate::gui::windows::containers::explorer_chrome::{
-        EVERYTHING, SHELL_NETWORK, SHELL_RECYCLE_BIN, SHELL_THIS_PC,
-    };
+    use crate::gui::windows::containers::explorer_chrome::{SHELL_RECYCLE_BIN, SHELL_THIS_PC};
     let place = target.strip_prefix("shell:").unwrap_or(target);
     let url = match place {
-        EVERYTHING => return crate::core::window_family::open_everything(),
-        SHELL_NETWORK | "NetworkPlacesFolder" => "network:///",
         SHELL_RECYCLE_BIN => "trash:///",
         SHELL_THIS_PC => "computer:///",
         place => place,

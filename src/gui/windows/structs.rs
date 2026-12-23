@@ -79,6 +79,10 @@ pub struct SettingsWindow {
     pub show_clear_directory_cache_confirmation: bool,
     pub selected_tab: SettingsTab,
     pub recording_hotkey: Option<usize>,
+    /* Whether SExplorer opens folders for other programs; asked once each time the window
+    opens. */
+    #[cfg(not(windows))]
+    pub is_folder_app: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

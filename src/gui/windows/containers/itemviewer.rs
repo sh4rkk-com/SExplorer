@@ -937,7 +937,7 @@ pub fn draw_item_viewer(
                     ),
                     egui::Align2::CENTER_CENTER,
                     if !filter_state.active {
-                        i18n.tr("folder_is_empty")
+                        empty_text(&current_dir, i18n)
                     } else if is_loading {
                         "Searching...".into()
                     } else {

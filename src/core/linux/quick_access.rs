@@ -112,11 +112,7 @@ fn bookmarks() -> Vec<(PathBuf, Option<String>)> {
 }
 
 fn unpinned_file() -> Option<PathBuf> {
-    Some(
-        dirs::data_local_dir()?
-            .join("SExplorer")
-            .join("unpinned.json"),
-    )
+    Some(crate::core::indexer::app_data_dir()?.join("unpinned.json"))
 }
 
 /* The usual folders the user took out. */

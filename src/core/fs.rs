@@ -27,6 +27,10 @@ pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 pub const MY_PC_PATH: &str = "::MY_PC::";
 /* Explorer's Home page: Quick access and recent files, not a folder. */
 pub const MY_HOME_PATH: &str = "::MY_HOME::";
+pub const NETWORK_PATH: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
+/* The page that searches every drive; Linux only. */
+#[cfg(not(windows))]
+pub const EVERYTHING_PATH: &str = "::EVERYTHING::";
 pub const MY_RECYCLE_BIN_PATH: &str = "::RECYCLE_BIN::";
 
 // Watch a directory for changes to its immediate children. The watcher is
@@ -157,7 +161,24 @@ pub fn scan_dir_async(
             return;
         }
 
-        let found = |item| {
+        #[cfg(not(windows))]
+        if crate::core::launch::is_virtual_path(&path) {
+            if !is_everything(&path) {
+                crate::core::network::list(&path, &tx);
+            }
+            drop(tx);
+            crate::gui::windows::windowsoverrides::request_repaint();
+            return;
+        }
+
+        #[cfg(not(windows))]
+        let begun = std::time::Instant::now();
+        let found = |item: FileItem| {
+            /* A slow drive must not keep the list waiting; the rest is looked up later. */
+            #[cfg(not(windows))]
+            if item.is_dir && begun.elapsed() < Duration::from_millis(150) {
+                crate::core::icons::learn_folder(&item.path);
+            }
             let _ = tx.send(item);
         };
         list_directory(
@@ -169,6 +190,11 @@ pub fn scan_dir_async(
             || false,
         );
     });
+}
+
+#[cfg(not(windows))]
+pub fn is_everything(path: &Path) -> bool {
+    path == Path::new(EVERYTHING_PATH)
 }
 
 #[derive(Clone, Debug, Default)]

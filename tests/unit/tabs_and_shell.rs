@@ -267,3 +267,13 @@ fn relisting_a_folder_keeps_the_selection_that_still_exists() {
     assert!(!view.explorer_state.selected_paths.contains(&b));
     assert!(view.item_viewer_filter_state.dirty);
 }
+
+#[test]
+fn ctrl_and_a_number_reach_the_tab_and_nine_the_last() {
+    use super::numbered_tab;
+    assert_eq!(numbered_tab(1, 3), Some(0));
+    assert_eq!(numbered_tab(3, 3), Some(2));
+    assert_eq!(numbered_tab(4, 3), None);
+    assert_eq!(numbered_tab(9, 3), Some(2));
+    assert_eq!(numbered_tab(9, 12), Some(11));
+}

@@ -181,7 +181,7 @@ struct WindowStateSnapshot {
     was_maximized: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum WindowSizeMode {
     FullScreen,
     Custom { width: f32, height: f32 },
@@ -339,28 +339,34 @@ fn default_next_tag_group_id() -> u64 {
     1
 }
 
+/* Where everything SExplorer remembers is kept. Tests get a folder of their own: a window
+saves its tabs when it is dropped, over those of whoever runs the tests. */
+pub(crate) fn app_data_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        let name = format!("sexplorer-tests-{}", std::process::id());
+        return Some(std::env::temp_dir().join(name));
+    }
+    Some(dirs::data_local_dir()?.join("SExplorer"))
+}
+
 fn favorites_cache_path(drive: char) -> Option<PathBuf> {
-    let base = dirs::data_local_dir()?;
-    Some(
-        base.join("SExplorer")
-            .join("favorites")
-            .join(format!("drive_{}.bin", drive)),
-    )
+    let base = app_data_dir()?;
+    Some(base.join("favorites").join(format!("drive_{}.bin", drive)))
 }
 
 fn settings_cache_path() -> Option<PathBuf> {
-    let base = dirs::data_local_dir()?;
-    Some(base.join("SExplorer").join("settings.bin"))
+    let base = app_data_dir()?;
+    Some(base.join("settings.bin"))
 }
 
 fn window_position_cache_path() -> Option<PathBuf> {
-    let base = dirs::data_local_dir()?;
-    Some(base.join("SExplorer").join("window_position.bin"))
+    let base = app_data_dir()?;
+    Some(base.join("window_position.bin"))
 }
 
 fn window_state_cache_path() -> Option<PathBuf> {
-    let base = dirs::data_local_dir()?;
-    Some(base.join("SExplorer").join("window_state.bin"))
+    let base = app_data_dir()?;
+    Some(base.join("window_state.bin"))
 }
 
 pub fn load_window_position_on_start() -> Option<(i32, i32)> {
@@ -401,15 +407,15 @@ pub fn save_window_was_maximized(was_maximized: bool) {
 }
 
 fn theme_cache_path() -> Option<PathBuf> {
-    let base = dirs::data_local_dir()?;
-    Some(base.join("SExplorer").join("theme.bin"))
+    let base = app_data_dir()?;
+    Some(base.join("theme.bin"))
 }
 
 /* Group by choices live in their own file: settings.bin is postcard, which is
 positional, so a new field in its folder snapshots would make older files unreadable. */
 fn folder_groups_cache_path() -> Option<PathBuf> {
-    let base = dirs::data_local_dir()?;
-    Some(base.join("SExplorer").join("folder_groups.bin"))
+    let base = app_data_dir()?;
+    Some(base.join("folder_groups.bin"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -471,20 +477,39 @@ impl SidePane {
 
 /* Compact view and the side pane apply to every folder; Explorer keeps them
 from one start to the next. */
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewOptions {
     pub compact: bool,
     pub side_pane: SidePane,
+    /* The address bar spells out the path instead of showing breadcrumbs. */
+    pub full_path: bool,
+}
+
+/* What versions before the full path option saved. */
+#[derive(Deserialize)]
+struct ViewOptionsV1 {
+    compact: bool,
+    side_pane: SidePane,
+}
+
+pub(crate) fn view_options_from(data: &[u8]) -> Option<ViewOptions> {
+    postcard::from_bytes(data).ok().or_else(|| {
+        let old: ViewOptionsV1 = postcard::from_bytes(data).ok()?;
+        Some(ViewOptions {
+            compact: old.compact,
+            side_pane: old.side_pane,
+            full_path: false,
+        })
+    })
 }
 
 fn view_options_cache_path() -> Option<PathBuf> {
-    let base = dirs::data_local_dir()?;
-    Some(base.join("SExplorer").join("view_options.bin"))
+    let base = app_data_dir()?;
+    Some(base.join("view_options.bin"))
 }
 
 pub fn load_view_options() -> Option<ViewOptions> {
-    let data = std::fs::read(view_options_cache_path()?).ok()?;
-    postcard::from_bytes(&data).ok()
+    view_options_from(&std::fs::read(view_options_cache_path()?).ok()?)
 }
 
 pub fn save_view_options(options: ViewOptions) -> std::io::Result<()> {
@@ -498,8 +523,8 @@ pub fn save_view_options(options: ViewOptions) -> std::io::Result<()> {
 }
 
 fn tags_cache_path() -> Option<PathBuf> {
-    let base = dirs::data_local_dir()?;
-    Some(base.join("SExplorer").join("tags.bin"))
+    let base = app_data_dir()?;
+    Some(base.join("tags.bin"))
 }
 
 pub fn load_favorites(drive: char) -> Vec<String> {

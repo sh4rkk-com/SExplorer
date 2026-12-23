@@ -33,4 +33,22 @@ fn the_address_bar_tells_commands_from_mistyped_folders() {
     assert!(matches!(recognise("cmd", dir), Some(Typed::Terminal)));
     assert!(recognise("no-such-program-here x", dir).is_none());
     assert!(recognise("/no/such/folder", dir).is_none());
+    assert!(recognise("/no/such/folder -x", dir).is_none());
+}
+
+#[test]
+fn a_line_with_options_opens_a_terminal_even_if_the_program_is_unknown() {
+    let dir = Path::new("/");
+    let line = "no-such-converter -i input.png output.jpg";
+    assert!(matches!(recognise(line, dir), Some(Typed::InTerminal)));
+    assert!(recognise("My Documents - old", dir).is_none());
+}
+
+#[test]
+fn commands_only_the_shell_knows_are_commands() {
+    /* A builtin, so no program of that name is on the PATH. */
+    assert!(matches!(
+        recognise("export", Path::new("/")),
+        Some(Typed::InTerminal)
+    ));
 }

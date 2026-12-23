@@ -8,7 +8,7 @@ const ID: &str = "sexplorer.desktop";
 const FOLDERS: &str = "inode/directory";
 
 fn previous_file() -> Option<PathBuf> {
-    let dir = dirs::data_local_dir()?.join("SExplorer");
+    let dir = crate::core::indexer::app_data_dir()?;
     Some(dir.join("previous-folder-app"))
 }
 

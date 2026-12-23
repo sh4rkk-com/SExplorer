@@ -125,3 +125,20 @@ pub(crate) fn wide(value: &str) -> Vec<u16> {
         .chain(std::iter::once(0))
         .collect()
 }
+
+/* Windows opens places beyond its folders itself; see linux/launch.rs. */
+pub fn is_own_place(_path: &Path) -> bool {
+    false
+}
+
+pub fn own_place_named(_name: &str) -> Option<PathBuf> {
+    None
+}
+
+pub fn own_place_above(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+pub fn own_place_name(_path: &Path) -> Option<String> {
+    None
+}

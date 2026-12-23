@@ -6,7 +6,9 @@ Each part only draws and returns the same action structs the rest of the
 app already handles, so file logic stays in one place. */
 
 use crate::core::drives::DriveInfo;
-use crate::core::fs::{MY_HOME_PATH, MY_PC_PATH, MY_RECYCLE_BIN_PATH};
+#[cfg(not(windows))]
+use crate::core::fs::EVERYTHING_PATH;
+use crate::core::fs::{MY_HOME_PATH, MY_PC_PATH, MY_RECYCLE_BIN_PATH, NETWORK_PATH};
 use crate::core::icons::IconCache;
 use crate::core::indexer::SidePane;
 use crate::core::quick_access::QuickAccessItem;
@@ -37,10 +39,6 @@ use std::sync::{LazyLock, Mutex};
 pub const SHELL_HOME: &str = "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}";
 pub const SHELL_GALLERY: &str = "::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}";
 pub const SHELL_THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
-/* The window that searches all drives; Linux only. */
-#[cfg(not(windows))]
-pub const EVERYTHING: &str = "::EVERYTHING::";
-pub const SHELL_NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
 pub const SHELL_RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 
 // ------------------------------------------------------------------
@@ -825,6 +823,10 @@ pub fn draw_tab_strip(
             }
         }
 
+        egui::Popup::context_menu(resp)
+            .frame(menu_frame(c))
+            .show(|ui| draw_tab_menu(ui, c, tabs, i, &mut action));
+
         if resp.middle_clicked() {
             action.close = Some(tab.id);
         } else if resp.clicked() || resp.drag_started() {
@@ -925,6 +927,73 @@ pub fn draw_tab_strip(
         hwnd,
     );
     action
+}
+
+fn draw_tab_menu(
+    ui: &mut egui::Ui,
+    c: &ExplorerColors,
+    tabs: &[TabInfo],
+    index: usize,
+    action: &mut TabsAction,
+) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.set_min_width(240.0);
+    ui.set_max_width(240.0);
+    let tab = &tabs[index];
+    let ids = |tabs: &[TabInfo]| tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
+    let mut chosen = true;
+    if menu_item(ui, c, Some(glyph::NEW_TAB), "Duplicate tab", false, true) {
+        action.duplicate = Some(tab.id);
+    } else if menu_item(
+        ui,
+        c,
+        Some(glyph::OPEN),
+        "Move tab to new window",
+        false,
+        tabs.len() > 1,
+    ) {
+        action.to_new_window = Some(tab.id);
+    } else if menu_item(
+        ui,
+        c,
+        Some(glyph::COPY_PATH),
+        "Copy as path",
+        false,
+        !crate::core::launch::is_virtual_path(&tab.full_path),
+    ) {
+        ui.ctx()
+            .copy_text(tab.full_path.to_string_lossy().into_owned());
+    } else {
+        chosen = false;
+    }
+    menu_separator(ui, c);
+    if menu_item(ui, c, Some(glyph::CLOSE), "Close tab", false, true) {
+        action.close = Some(tab.id);
+        chosen = true;
+    }
+    if menu_item(ui, c, None, "Close other tabs", false, tabs.len() > 1) {
+        action.close_many = [ids(&tabs[..index]), ids(&tabs[index + 1..])].concat();
+        chosen = true;
+    }
+    let right = ids(&tabs[index + 1..]);
+    if menu_item(
+        ui,
+        c,
+        None,
+        "Close tabs to the right",
+        false,
+        !right.is_empty(),
+    ) {
+        action.close_many = right;
+        chosen = true;
+    }
+    if menu_item(ui, c, None, "Reopen closed tab", false, true) {
+        action.reopen_closed = true;
+        chosen = true;
+    }
+    if chosen {
+        ui.close();
+    }
 }
 
 pub(crate) fn elide(ui: &egui::Ui, text: &str, max_w: f32) -> String {
@@ -1040,10 +1109,26 @@ fn build_crumbs(current: &Path) -> Vec<Crumb> {
             path: PathBuf::from(MY_HOME_PATH),
         }];
     }
+    let above = crate::core::launch::own_place_above(current);
+    if crate::core::launch::is_virtual_path(current) {
+        return above
+            .into_iter()
+            .chain([current.to_path_buf()])
+            .map(|path| Crumb {
+                label: shell_display_name(&path),
+                path,
+            })
+            .collect();
+    }
     /* Explorer roots known folders (Downloads, Documents, the profile...) at the
     folder itself instead of spelling out This PC > Local Disk > Users > ... */
+    let share = current
+        .ancestors()
+        .find(|p| crate::core::launch::own_place_above(p).is_some())
+        .map(Path::to_path_buf);
     let known_root = known_folder_roots()
         .into_iter()
+        .chain(share.clone())
         .filter(|root| current.starts_with(root))
         .max_by_key(|root| root.components().count());
     let mut chain: Vec<PathBuf> = current
@@ -1052,7 +1137,13 @@ fn build_crumbs(current: &Path) -> Vec<Crumb> {
         .map(|p| p.to_path_buf())
         .collect();
     chain.reverse();
-    let mut crumbs = if known_root.is_some() {
+    let network = share.and_then(|root| crate::core::launch::own_place_above(&root));
+    let mut crumbs = if let Some(path) = network {
+        vec![Crumb {
+            label: shell_display_name(&path),
+            path,
+        }]
+    } else if known_root.is_some() {
         Vec::new()
     } else {
         vec![Crumb {
@@ -1133,6 +1224,13 @@ fn known_folder_roots() -> Vec<PathBuf> {
     .collect()
 }
 
+fn is_everything_page(_path: &Path) -> bool {
+    #[cfg(not(windows))]
+    return crate::core::fs::is_everything(_path);
+    #[cfg(windows)]
+    false
+}
+
 /* Persistent per-window state for the navigation row. */
 #[derive(Default, Clone)]
 pub struct NavRowState {
@@ -1154,8 +1252,7 @@ pub fn draw_nav_row(
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, c.nav_row_surface);
 
-    let is_root = view.nav.is_root();
-    let is_recycle = view.nav.is_recycle_bin();
+    let can_go_up = view.nav.get_parent().is_some();
     let cy = rect.top() + 24.0;
     let buttons: [(char, bool, &str); 4] = [
         (
@@ -1168,11 +1265,7 @@ pub fn draw_nav_row(
             view.nav.can_go_forward(),
             "Forward (Alt + Right Arrow)",
         ),
-        (
-            glyph::UP,
-            !is_root && !is_recycle,
-            "Up to parent folder (Alt + Up Arrow)",
-        ),
+        (glyph::UP, can_go_up, "Up to parent folder (Alt + Up Arrow)"),
         (glyph::REFRESH, true, "Refresh (F5)"),
     ];
     for (i, (g, enabled, tip)) in buttons.into_iter().enumerate() {
@@ -1229,7 +1322,7 @@ pub fn draw_nav_row(
             action.nav = Some(ItemViewerNavAction::Back);
         } else if alt_right && view.nav.can_go_forward() {
             action.nav = Some(ItemViewerNavAction::Forward);
-        } else if alt_up && !is_root && !is_recycle {
+        } else if alt_up && can_go_up {
             action.nav = Some(ItemViewerNavAction::Up);
         }
     }
@@ -1250,9 +1343,16 @@ pub fn draw_nav_row(
         pos2(rect.right() - 12.0 - search_w, input_top),
         vec2(search_w, xs::INPUT_HEIGHT),
     );
+    /* The Everything page has a search box of its own. */
+    let has_search_box = !is_everything_page(&view.nav.current);
+    let addr_right = if has_search_box {
+        search_rect.left() - 8.0
+    } else {
+        search_rect.right()
+    };
     let addr_rect = Rect::from_min_max(
         pos2(rect.left() + 202.0, input_top),
-        pos2(search_rect.left() - 8.0, input_top + xs::INPUT_HEIGHT),
+        pos2(addr_right, input_top + xs::INPUT_HEIGHT),
     );
 
     draw_address_bar(
@@ -1265,7 +1365,11 @@ pub fn draw_nav_row(
         state,
         &mut action,
     );
-    draw_search_box(ui, search_rect, view, tab_id, c, state);
+    if has_search_box {
+        draw_search_box(ui, search_rect, view, tab_id, c, state);
+    } else {
+        state.focus_search = false;
+    }
 
     // Mouse back/forward buttons work anywhere in the window.
     if action.nav.is_none() {
@@ -1473,6 +1577,7 @@ fn draw_address_bar(
                 } else {
                     base.clone()
                 };
+                let own_place = crate::core::launch::own_place_named(&input);
                 if expanded.is_absolute() && expanded.exists() {
                     remember_address(&input);
                     if expanded.is_dir() {
@@ -1480,6 +1585,10 @@ fn draw_address_bar(
                     } else {
                         native_ops::open_file(&expanded);
                     }
+                    exit = true;
+                } else if let Some(place) = own_place {
+                    remember_address(&input);
+                    action.nav_to = Some(place);
                     exit = true;
                 } else if input.contains("://") || input.starts_with("shell:") {
                     // URLs and shell: commands go to Windows, like Explorer does.
@@ -1493,6 +1602,14 @@ fn draw_address_bar(
                     ui.memory_mut(|m| m.request_focus(edit_id));
                     view.breadcrumb_path_error = true;
                     view.breadcrumb_path_error_animation_time = ui.input(|i| i.time);
+                    #[cfg(not(windows))]
+                    crate::core::file_dialogs::tell(
+                        "SExplorer",
+                        format!(
+                            "Can't find '{input}'. Check the spelling and try again. It is neither \
+                             a file or folder nor a command that is installed."
+                        ),
+                    );
                 }
             }
         } else if escape || resp.lost_focus() {
@@ -1533,10 +1650,22 @@ fn draw_address_bar(
             true,
             icon_rect,
         );
+    } else if is_everything_page(&view.nav.current) {
+        icon_image(&painter, icon_cache, &view.nav.current, true, icon_rect);
     } else {
         // Explorer draws a monochrome "This PC" or house glyph here.
         let place = if is_home { '\u{E80F}' } else { '\u{E7F4}' };
         paint_glyph(&painter, icon_rect, place, 16.0, c.command_icon);
+    }
+
+    if xs::full_path_shown() {
+        let line = Rect::from_min_max(
+            pos2(icon_rect.right() + 8.0, rect.top() + 4.0),
+            pos2(rect.right() - 8.0, rect.bottom() - 4.0),
+        );
+        let end = draw_full_path(ui, line, &view.nav.current, tab_id, c, action);
+        address_edit_area(ui, rect, end, view, tab_id);
+        return;
     }
 
     // Fit crumbs: drop leading ones until they fit.
@@ -1621,7 +1750,8 @@ fn draw_address_bar(
             action.nav_to = None;
         }
         x += widths[i];
-        if is_home {
+        /* Nothing lies below these, so there is nothing to list. */
+        if is_home || is_everything_page(&cr.path) {
             continue;
         }
         let chev = Rect::from_min_size(
@@ -1641,7 +1771,120 @@ fn draw_address_bar(
         x += CHEVRON_W;
     }
 
-    // Empty area: click to type a path.
+    address_edit_area(ui, rect, x, view, tab_id);
+}
+
+/* The path cut into its folders. Put together again the labels are the path itself. */
+fn path_pieces(path: &Path) -> Vec<Crumb> {
+    /* Everything or Home are no folders: their name is all there is to show. */
+    if crate::core::launch::is_virtual_path(path) {
+        return vec![Crumb {
+            label: editable_path(path),
+            path: path.to_path_buf(),
+        }];
+    }
+    let mut levels: Vec<&Path> = path
+        .ancestors()
+        .filter(|level| !level.as_os_str().is_empty())
+        .collect();
+    levels.reverse();
+    let texts: Vec<String> = levels
+        .iter()
+        .map(|level| {
+            let text = level.to_string_lossy().into_owned();
+            if *level == path || text.ends_with(std::path::is_separator) {
+                text
+            } else {
+                format!("{text}{}", std::path::MAIN_SEPARATOR)
+            }
+        })
+        .collect();
+    levels
+        .iter()
+        .enumerate()
+        .map(|(i, level)| Crumb {
+            label: match i.checked_sub(1).map(|before| &texts[before]) {
+                Some(before) => texts[i].strip_prefix(before).unwrap_or(&texts[i]).into(),
+                None => texts[i].clone(),
+            },
+            path: level.to_path_buf(),
+        })
+        .collect()
+}
+
+/* The path as it is written, each folder in it a link. Returns where it ends. */
+fn draw_full_path(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    path: &Path,
+    tab_id: u64,
+    c: &ExplorerColors,
+    action: &mut ItemViewerNavBarAction,
+) -> f32 {
+    const CUT: &str = "\u{2026}";
+    let width = |ui: &egui::Ui, text: &str| {
+        ui.fonts_mut(|f| {
+            f.layout_no_wrap(text.to_string(), xs::address_font(), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    let pieces = path_pieces(path);
+    let widths: Vec<f32> = pieces.iter().map(|p| width(ui, &p.label)).collect();
+    /* The folder that is open matters most, so a path too long loses its start. */
+    let cut = width(ui, CUT);
+    let mut first = 0;
+    let mut room = rect.width();
+    while first + 1 < pieces.len() && widths[first..].iter().sum::<f32>() > room {
+        first += 1;
+        room = rect.width() - cut;
+    }
+    let painter = ui.painter_at(rect);
+    let mut x = rect.left();
+    if first > 0 {
+        let mark = pos2(x, rect.center().y - 1.0);
+        painter.text(
+            mark,
+            Align2::LEFT_CENTER,
+            CUT,
+            xs::address_font(),
+            c.text_secondary,
+        );
+        x += cut;
+    }
+    for (i, piece) in pieces.iter().enumerate().skip(first) {
+        let r = Rect::from_min_max(
+            pos2(x, rect.top()),
+            pos2((x + widths[i]).min(rect.right()), rect.bottom()),
+        );
+        let resp = ui.interact(
+            r,
+            ui.id().with(("sx_path_piece", tab_id, i)),
+            Sense::click(),
+        );
+        button_fill(ui, &resp, r, c, c.input_surface);
+        painter.text(
+            pos2(x, r.center().y - 1.0),
+            Align2::LEFT_CENTER,
+            &piece.label,
+            xs::address_font(),
+            c.text,
+        );
+        let resp = if first > 0 {
+            tooltip(resp, &path.to_string_lossy())
+        } else {
+            resp
+        };
+        if resp.clicked() {
+            action.nav_to = Some(piece.path.clone());
+        }
+        x = r.right();
+    }
+    x
+}
+
+/* What is left of the address bar after the path: a click there is for typing one. */
+fn address_edit_area(ui: &egui::Ui, rect: Rect, x: f32, view: &mut TabView, tab_id: u64) {
     let empty = Rect::from_min_max(pos2(x, rect.top()), rect.right_bottom());
     if empty.width() > 4.0 {
         let resp = ui.interact(
@@ -1658,7 +1901,7 @@ fn draw_address_bar(
     }
 }
 
-fn editable_path(path: &Path) -> String {
+pub(crate) fn editable_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     if s == MY_PC_PATH {
         "This PC".to_string()
@@ -1666,6 +1909,8 @@ fn editable_path(path: &Path) -> String {
         "Recycle Bin".to_string()
     } else if s == MY_HOME_PATH {
         "Home".to_string()
+    } else if crate::core::launch::is_virtual_path(path) {
+        shell_display_name(path)
     } else {
         s.to_string()
     }
@@ -1964,7 +2209,7 @@ pub fn draw_command_bar(
     selected.sort();
     let has_sel = !selected.is_empty();
     let can_edit = has_sel && !is_recycle && !is_root;
-    let can_paste = clipboard_has_files && !is_recycle && !is_root;
+    let can_paste = clipboard_has_files && !crate::core::launch::is_virtual_path(&view.nav.current);
     let can_share = can_edit
         && view
             .files
@@ -1976,8 +2221,7 @@ pub fn draw_command_bar(
 
     // "New" dropdown
     let new_rect = Rect::from_min_size(pos2(rect.left() + 8.0, cy - 18.0), vec2(81.0, 36.0));
-    let is_home = view.nav.current == Path::new(MY_HOME_PATH);
-    let new_enabled = !is_recycle && !is_root && !is_home;
+    let new_enabled = !crate::core::launch::is_virtual_path(&view.nav.current);
     let new_resp = labeled_button(
         ui,
         new_rect,
@@ -2061,7 +2305,7 @@ pub fn draw_command_bar(
         glyph::SORT,
         "Sort",
         true,
-        !is_home,
+        view.nav.current != Path::new(MY_HOME_PATH) && !is_everything_page(&view.nav.current),
         ("sx_cmd_sort",),
     );
     let group_by = crate::gui::windows::containers::grouping::group_by_for(&view.nav.current);
@@ -2322,7 +2566,7 @@ pub fn draw_command_bar(
             }
             #[cfg(not(windows))]
             if menu_item(ui, c, Some(glyph::SEARCH), "Search Everything", false, true) {
-                crate::core::window_family::open_everything();
+                out.nav.nav_to = Some(PathBuf::from(EVERYTHING_PATH));
                 ui.close();
             }
             // The switch back to Windows: opens this location in the real File Explorer
@@ -2370,7 +2614,7 @@ pub fn draw_command_bar(
                 out.topbar.toggle_theme = true;
                 ui.close();
             }
-            if menu_item(ui, c, Some('\u{E713}'), "Options", false, true) {
+            if menu_item(ui, c, Some(glyph::SETTINGS), "Options", false, true) {
                 out.topbar.open_settings = true;
                 ui.close();
             }
@@ -2420,11 +2664,6 @@ pub fn draw_command_bar(
         } else {
             SidePane::Preview
         });
-    }
-    if ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::N))
-        && new_enabled
-    {
-        out.nav.create_folder = true;
     }
     use crate::gui::windows::containers::structs::GalleryThumbnailSize as S;
     let view_keys = [
@@ -2677,6 +2916,35 @@ fn nav_drop_target(path: &Path, external: Option<&str>) -> bool {
     external.is_none() && !crate::core::launch::is_virtual_path(path) && path.is_dir()
 }
 
+/* Always in sight below the navigation pane, however long its list is. */
+fn draw_settings_button(ui: &mut egui::Ui, rect: Rect, c: &ExplorerColors) -> bool {
+    ui.painter().hline(
+        rect.left() + 11.0..=rect.right() - 9.0,
+        rect.top() + 0.5,
+        Stroke::new(1.0, c.nav_divider),
+    );
+    let button = Rect::from_min_max(rect.min + vec2(4.0, 4.0), rect.max - vec2(4.0, 3.0));
+    let resp = ui.interact(button, ui.id().with("sx_nav_settings"), Sense::click());
+    button_fill(ui, &resp, button, c, c.content);
+    let icon = Rect::from_min_size(
+        pos2(
+            rect.left() + xs::density().nav_icon_x,
+            button.center().y - 8.0,
+        ),
+        Vec2::splat(16.0),
+    );
+    paint_glyph(ui.painter(), icon, glyph::SETTINGS, 15.0, c.icon);
+    let left = icon.right() + 6.0;
+    paint_text(
+        ui.painter(),
+        pos2(left, button.center().y),
+        Align2::LEFT_CENTER,
+        &elide(ui, "Settings", (button.right() - left - 4.0).max(0.0)),
+        c.text,
+    );
+    tooltip(resp, "Settings (Ctrl+,)").clicked()
+}
+
 enum NavEntry<'a> {
     Item {
         label: String,
@@ -2711,6 +2979,12 @@ pub fn draw_nav_pane(
     let full = rect;
     let rect = Rect::from_min_max(full.min, pos2(full.right() - 4.0, full.bottom()));
     ui.painter_at(rect).rect_filled(rect, 0.0, c.content);
+    let footer = Rect::from_min_max(
+        pos2(rect.left(), rect.bottom() - xs::NAV_FOOTER_HEIGHT),
+        rect.max,
+    );
+    action.open_settings = draw_settings_button(ui, footer, c);
+    let rect = Rect::from_min_max(rect.min, footer.right_top());
     for (i, color) in c.nav_split.iter().enumerate() {
         let x = rect.right() + i as f32;
         ui.painter_at(full).rect_filled(
@@ -2764,13 +3038,13 @@ pub fn draw_nav_pane(
     #[cfg(not(windows))]
     entries.push(NavEntry::Item {
         label: "Everything".into(),
-        path: PathBuf::from(EVERYTHING),
-        icon_path: PathBuf::from(EVERYTHING),
+        path: PathBuf::from(EVERYTHING_PATH),
+        icon_path: PathBuf::from(EVERYTHING_PATH),
         pinned: false,
         indent: 0,
         expandable: None,
         toggle: None,
-        external: Some(EVERYTHING),
+        external: None,
     });
     entries.push(NavEntry::Divider);
     for qa in quick_access {
@@ -2835,13 +3109,14 @@ pub fn draw_nav_pane(
     }
     entries.push(NavEntry::Item {
         label: "Network".into(),
-        path: PathBuf::from(SHELL_NETWORK),
-        icon_path: PathBuf::from(SHELL_NETWORK),
+        path: PathBuf::from(NETWORK_PATH),
+        icon_path: PathBuf::from(NETWORK_PATH),
         pinned: false,
         indent: 0,
         expandable: None,
         toggle: None,
-        external: Some(SHELL_NETWORK),
+        /* Windows shows it in its own File Explorer. */
+        external: cfg!(windows).then_some(NETWORK_PATH),
     });
 
     let rows_height = density.nav_top + 8.0 + entries.len() as f32 * density.nav_row;

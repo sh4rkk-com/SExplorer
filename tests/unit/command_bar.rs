@@ -131,3 +131,27 @@ fn short_menus_keep_their_normal_width() {
     }
     assert_eq!(width, 260.0);
 }
+
+#[test]
+fn the_full_path_is_shown_exactly_as_it_is() {
+    let separator = std::path::MAIN_SEPARATOR;
+    let root = if cfg!(windows) { "C:\\" } else { "/" };
+    for path in [
+        root.to_string(),
+        format!("{root}home"),
+        format!("{root}home{separator}my files{separator}2026"),
+    ] {
+        let pieces = path_pieces(Path::new(&path));
+        let shown: String = pieces.iter().map(|piece| piece.label.as_str()).collect();
+        assert_eq!(shown, path);
+        assert_eq!(pieces.last().unwrap().path, PathBuf::from(&path));
+        assert_eq!(pieces[0].path, PathBuf::from(root));
+    }
+}
+
+#[test]
+fn places_that_are_no_folders_show_only_their_name() {
+    let pieces = path_pieces(Path::new(MY_HOME_PATH));
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces[0].label, "Home");
+}

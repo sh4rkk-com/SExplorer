@@ -167,7 +167,8 @@ fn engine_on(dir: &Scratch) -> Engine {
 }
 
 fn sorted_names(engine: &Engine) -> Vec<String> {
-    let index = engine.index.read().unwrap();
+    let shared = engine.index();
+    let index = shared.read().unwrap();
     names(&index, &ask("ext:txt"))
 }
 
@@ -223,7 +224,8 @@ fn changes_made_while_it_was_closed_are_found() {
     let engine = engine_on(&dir);
     {
         /* As if the last look was long ago, whatever the resolution of the clock. */
-        let mut index = engine.index.write().unwrap();
+        let shared = engine.index();
+        let mut index = shared.write().unwrap();
         for id in 0..index.len() as u32 {
             index.set_modified(id, Some(1));
         }
@@ -272,4 +274,46 @@ fn changes_show_up_while_it_runs_also_in_new_folders() {
     std::fs::rename(dir.0.join("sub/c.txt"), dir.0.join("d.txt")).unwrap();
     std::fs::remove_file(dir.0.join("a.txt")).unwrap();
     wait_for(&["b.txt", "d.txt"]);
+}
+
+#[test]
+fn a_list_can_still_be_read_after_the_index_was_replaced() {
+    let dir = Scratch::new("swap");
+    dir.file("a.txt", "1");
+    let engine = engine_on(&dir);
+    let shared = engine.index();
+    let id = shared
+        .read()
+        .unwrap()
+        .find_path(&dir.0.join("a.txt"))
+        .unwrap();
+    engine.replace_index(Index::default());
+    assert_eq!(shared.read().unwrap().path(id), dir.0.join("a.txt"));
+    assert_eq!(engine.index().read().unwrap().len(), 0);
+}
+
+#[test]
+fn typing_is_answered_at_once_and_other_changes_wait() {
+    let dir = Scratch::new("calm");
+    dir.file("a.txt", "1");
+    dir.file("b.txt", "1");
+    let engine = std::sync::Arc::new(engine_on(&dir));
+    let search = std::sync::Arc::clone(&engine);
+    std::thread::spawn(move || search.search_loop());
+    let wait_for = |count: usize| {
+        let began = Instant::now();
+        while engine.results().ids.len() != count && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(engine.results().ids.len(), count);
+        began.elapsed()
+    };
+    engine.search(ask("ext:txt"));
+    wait_for(2);
+    dir.file("c.txt", "1");
+    engine.replace_index(scanned(&dir));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(engine.results().ids.len(), 2);
+    engine.search(ask("c.txt"));
+    assert!(wait_for(1) < super::CALM);
 }

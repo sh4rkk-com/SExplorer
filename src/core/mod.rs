@@ -40,5 +40,8 @@ pub mod file_dialogs;
 #[path = "linux/icon_art.rs"]
 pub mod icon_art;
 #[cfg(not(windows))]
+#[path = "linux/network.rs"]
+pub mod network;
+#[cfg(not(windows))]
 #[path = "linux/trash.rs"]
 pub mod trash;

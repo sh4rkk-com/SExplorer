@@ -523,7 +523,7 @@ pub fn open_terminal(dir: &Path) -> Result<()> {
     start(command)
 }
 
-fn start_in_terminal(args: &[std::ffi::OsString], dir: Option<&Path>) -> Result<()> {
+pub fn start_in_terminal(args: &[std::ffi::OsString], dir: Option<&Path>) -> Result<()> {
     let (program, option) = terminal()?;
     let mut command = Command::new(program);
     command.args(option).args(args);
@@ -564,10 +564,18 @@ pub fn recognise(line: &str, dir: &Path) -> Option<Typed> {
         _ => {}
     }
     let program = if first.contains('/') {
-        Some(dir.join(first)).filter(|path| is_executable(path))
+        dir.join(first)
+    } else if let Some(program) = find_program(first) {
+        program
     } else {
-        find_program(first)
-    }?;
+        /* The desktop starts SExplorer without what the shell's own start-up files add:
+        more folders with programs, aliases and functions. */
+        let meant_for_a_shell = reads_as_command(&words) || shell_knows(first);
+        return meant_for_a_shell.then_some(Typed::InTerminal);
+    };
+    if !is_executable(&program) {
+        return None;
+    }
     let same = |app: &App| {
         split_words(&app.exec)
             .iter()
@@ -581,6 +589,62 @@ pub fn recognise(line: &str, dir: &Path) -> Option<Typed> {
         Some(app) if plain && !app.terminal => Some(Typed::App(app)),
         _ => Some(Typed::InTerminal),
     }
+}
+
+/* An option after the first word: no folder is called that, so whatever is wrong with the
+line is for the shell to say. */
+fn reads_as_command(words: &[String]) -> bool {
+    words.iter().skip(1).any(|word| {
+        let name = word.trim_start_matches('-');
+        name.len() < word.len() && name.starts_with(|c: char| c.is_ascii_alphabetic())
+    })
+}
+
+fn user_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_string())
+}
+
+/* Asks the user's shell, as it is in a terminal, whether it has a command of this name. */
+fn shell_knows(name: &str) -> bool {
+    const LONGEST_WAIT: Duration = Duration::from_secs(2);
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+        || name.starts_with('-')
+    {
+        return false;
+    }
+    let mut command = Command::new(user_shell());
+    command
+        .args(["-i", "-c", &format!("command -v {name}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    /* A session of its own: an interactive shell would take over the terminal that
+    SExplorer was started from. */
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let begun = Instant::now();
+    while begun.elapsed() < LONGEST_WAIT {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 /* Runs a line from the address bar in the folder that is open, as File Explorer does.
@@ -612,13 +676,12 @@ pub fn run_typed(line: &str, dir: &Path) -> Result<bool> {
         }
         Typed::InTerminal => {
             /* The terminal stays open afterwards, so the output can be read. */
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
             let args = [
                 "/bin/sh".into(),
                 "-c".into(),
-                "\"$1\" -c \"$2\"; exec \"$1\"".into(),
+                "\"$1\" -i -c \"$2\"; exec \"$1\"".into(),
                 "sh".into(),
-                shell.into(),
+                user_shell().into(),
                 line.into(),
             ];
             start_in_terminal(&args, Some(dir))?;

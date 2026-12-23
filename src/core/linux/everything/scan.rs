@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 /* Each watched folder costs the kernel about a kilobyte, and other programs need theirs. */
 const MOST_WATCHED: usize = 40_000;
+const COPY_EVERY: Duration = Duration::from_secs(1);
 const RECHECK_AFTER: Duration = Duration::from_secs(15);
 
 pub fn index_file() -> Option<PathBuf> {
@@ -223,7 +224,8 @@ pub fn refresh_folder(
     let now = read_folder(path, tells_programs, mounted);
     let mut new_folders = Vec::new();
     {
-        let Ok(mut index) = engine.index.write() else {
+        let shared = engine.index();
+        let Ok(mut index) = shared.write() else {
             return false;
         };
         if id as usize >= index.len() || index.entry(id).is_gone() {
@@ -285,7 +287,8 @@ pub(super) fn refresh_all(
     type Known = (u32, PathBuf, Option<i64>);
     let mut drives: HashMap<u32, Vec<Known>> = HashMap::new();
     {
-        let Ok(index) = engine.index.read() else {
+        let shared = engine.index();
+        let Ok(index) = shared.read() else {
             return false;
         };
         /* Parents come before their children, so each finds its drive in one step. */
@@ -366,7 +369,7 @@ pub(super) fn apply_watched(
     };
     let mut any = false;
     for (id, path) in watches.changed(wait) {
-        let before = engine.index.read().map_or(0, |index| index.len());
+        let before = engine.index().read().map_or(0, |index| index.len());
         any |= refresh_folder(engine, id, &path, tells_programs(roots, &path), mounted);
         watch_new_folders(engine, before, Some(&mut *watches));
     }
@@ -384,6 +387,7 @@ fn tells_programs(roots: &[Root], path: &Path) -> bool {
 fn full_scan(engine: &Engine, roots: &[Root], mounted: &HashSet<PathBuf>, show_growth: bool) {
     let progress = &engine.progress;
     progress.found.store(0, Ordering::Relaxed);
+    progress.first_scan.store(show_growth, Ordering::Release);
     progress.scanning.store(true, Ordering::Release);
     engine.repaint();
     let mut shown = 0;
@@ -400,22 +404,23 @@ fn full_scan(engine: &Engine, roots: &[Root], mounted: &HashSet<PathBuf>, show_g
                 shown = index.len();
                 let began = Instant::now();
                 engine.replace_index(index.compacted());
-                next_copy = Instant::now() + began.elapsed() * 9;
+                next_copy = Instant::now() + (began.elapsed() * 9).max(COPY_EVERY);
             }
-            engine.repaint();
         },
     );
     progress.scanning.store(false, Ordering::Release);
+    progress.first_scan.store(false, Ordering::Release);
     if engine.stop.load(Ordering::Relaxed) && !index.complete {
         return;
     }
     engine.replace_index(index);
+    engine.repaint();
     save(engine);
 }
 
 pub fn save(engine: &Engine) {
     let Some(path) = index_file() else { return };
-    if let Ok(index) = engine.index.read()
+    if let Ok(index) = engine.index().read()
         && index.complete
         && let Err(err) = index.save(&path)
     {
@@ -540,7 +545,7 @@ impl Watches {
 
 pub(super) fn watch(engine: &Engine) -> Option<Watches> {
     let mut watches = Watches::new()?;
-    let folders = folders_to_watch(&*engine.index.read().ok()?);
+    let folders = folders_to_watch(&*engine.index().read().ok()?);
     for (id, path) in folders {
         if engine.stop.load(Ordering::Relaxed) || !watches.add(id, path) {
             break;
@@ -598,7 +603,8 @@ pub fn keep_current(engine: &Arc<Engine>) {
 }
 
 fn watch_new_folders(engine: &Engine, from: usize, watches: Option<&mut Watches>) {
-    let (Some(watches), Ok(index)) = (watches, engine.index.read()) else {
+    let shared = engine.index();
+    let (Some(watches), Ok(index)) = (watches, shared.read()) else {
         return;
     };
     for id in from..index.len() {
@@ -616,7 +622,7 @@ fn watch_new_folders(engine: &Engine, from: usize, watches: Option<&mut Watches>
 fn sync_roots(engine: &Engine, roots: &[Root], mounted: &HashSet<PathBuf>) -> bool {
     let mut new = Vec::new();
     let mut any = false;
-    if let Ok(mut index) = engine.index.write() {
+    if let Ok(mut index) = engine.index().write() {
         let known: Vec<(u32, PathBuf)> = index
             .roots()
             .into_iter()

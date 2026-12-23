@@ -11,6 +11,7 @@ use crate::core::{
         eden_text_label, eden_toggle_button,
     },
 };
+use crate::gui::explorer_style as xs;
 use crate::gui::icon_system::{AppIcon, draw_icon, paint_icon};
 use crate::gui::theme::{ThemePalette, error_color};
 use crate::gui::utils::SortColumn;
@@ -44,7 +45,24 @@ pub(crate) const HOTKEYS: &[(&str, &str, bool)] = &[
     ("Enter", "hotkey_run_default_program", true),
     ("Shift+Delete", "hotkey_permanent_delete", false),
     ("PageUp / PageDown", "hotkey_page_navigation", false),
+    ("Ctrl+Shift+T", "hotkey_reopen_tab", true),
+    ("Ctrl+Shift+D", "hotkey_duplicate_tab", true),
+    ("Ctrl+N", "hotkey_new_window", true),
+    ("F12", "hotkey_terminal", true),
+    ("Ctrl+H", "hotkey_hidden_files", true),
+    ("Ctrl+Shift+S", "hotkey_split_view", true),
+    ("Ctrl+1 ... Ctrl+9", "hotkey_go_to_tab", false),
+    ("Ctrl+,", "hotkey_settings", false),
 ];
+
+/* Saved lists name shortcuts by position. New ones are added at the end, so that a list
+from an older version keeps what the user chose and only gains the rest. */
+pub(crate) fn complete_hotkey_values(mut saved: Vec<String>) -> Vec<String> {
+    saved.truncate(HOTKEYS.len());
+    let known = saved.len();
+    saved.extend(default_hotkey_values().into_iter().skip(known));
+    saved
+}
 
 pub(crate) fn default_hotkey_values() -> Vec<String> {
     HOTKEYS
@@ -76,7 +94,8 @@ pub(crate) fn hotkey_matches(binding: &str, key: egui::Key, modifiers: egui::Mod
     if modifiers.ctrl != expected.ctrl
         || modifiers.alt != expected.alt
         || modifiers.shift != expected.shift
-        || modifiers.command != expected.command
+        /* Outside of macOS egui reports Ctrl as the command key too. */
+        || (modifiers.command && !modifiers.ctrl) != expected.command
     {
         return false;
     }
@@ -204,9 +223,9 @@ pub(crate) fn hotkey_pressed(input: &egui::InputState, binding: &str) -> bool {
 }
 
 const HOTKEY_GROUPS: &[(&str, &[usize])] = &[
-    ("hotkey_group_application", &[0]),
-    ("hotkey_group_tabs", &[2, 3, 4, 5]),
-    ("hotkey_group_files_folders", &[1, 6, 9, 10, 15, 16]),
+    ("hotkey_group_application", &[0, 20, 25]),
+    ("hotkey_group_tabs", &[2, 3, 4, 5, 18, 19, 23, 24]),
+    ("hotkey_group_files_folders", &[1, 6, 9, 10, 15, 16, 21, 22]),
     ("hotkey_group_navigation", &[7, 8, 11, 12, 13, 14, 17]),
 ];
 
@@ -300,7 +319,8 @@ fn draw_hotkeys_tab(
     settings: &mut SettingsWindow,
     palette: &ThemePalette,
     i18n: &I18n,
-) {
+) -> Option<SettingsAction> {
+    let before = settings.current_settings.hotkey_values.clone();
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.vertical(|ui| {
         ui.horizontal(|ui| {
@@ -435,6 +455,7 @@ fn draw_hotkeys_tab(
             settings.recording_hotkey = None;
         }
     }
+    (settings.current_settings.hotkey_values != before).then_some(SettingsAction::ApplySettings)
 }
 
 impl Default for AppSettings {
@@ -633,6 +654,47 @@ fn draw_view_defaults_tab(
     changed.then_some(SettingsAction::ApplySettings)
 }
 
+/* Changes a setting of the desktop, not one of SExplorer's own. */
+#[cfg(not(windows))]
+fn draw_folder_app_setting(
+    ui: &mut egui::Ui,
+    settings: &mut SettingsWindow,
+    palette: &ThemePalette,
+    i18n: &I18n,
+) -> bool {
+    use crate::core::default_app;
+    let mut changed = false;
+    let mut is_on = *settings
+        .is_folder_app
+        .get_or_insert_with(default_app::is_on);
+    ui.horizontal(|ui| {
+        changed = setting_checkbox(
+            ui,
+            palette,
+            &mut is_on,
+            RichText::new(i18n.tr("settings_folder_app")).color(palette.text_normal),
+            "settings_folder_app",
+        );
+        info_icon(ui, &i18n.tr("tooltip_settings_folder_app"), palette);
+    });
+    ui.add_space(8.0);
+    if changed {
+        if is_on {
+            let turned_on = std::env::current_exe().and_then(|exe| default_app::turn_on(&exe));
+            if let Err(err) = turned_on {
+                crate::core::file_dialogs::tell(
+                    "Could not change the default file manager",
+                    err.to_string(),
+                );
+            }
+        } else {
+            default_app::turn_off();
+        }
+        settings.is_folder_app = Some(default_app::is_on());
+    }
+    changed
+}
+
 fn draw_general_tab(
     ui: &mut egui::Ui,
     settings: &mut SettingsWindow,
@@ -642,6 +704,15 @@ fn draw_general_tab(
     let mut action = None;
 
     ui.horizontal(|ui| {
+        for (label, chosen) in [
+            ("theme", SettingsAction::CustomizeTheme),
+            ("check_for_updates", SettingsAction::CheckForUpdates),
+            ("about", SettingsAction::ShowAbout),
+        ] {
+            if eden_button(ui, palette, &i18n.tr(label)).clicked() {
+                action = Some(chosen);
+            }
+        }
         if eden_button(ui, palette, &i18n.tr("settings_reset")).clicked() {
             settings.show_reset_confirmation = true;
         }
@@ -756,6 +827,7 @@ fn draw_general_tab(
             }
         });
         ui.add_space(8.0);
+        #[cfg(windows)]
         ui.horizontal(|ui| {
             if setting_checkbox(
                 ui,
@@ -768,20 +840,27 @@ fn draw_general_tab(
             }
             info_icon(ui, &i18n.tr("tooltip_settings_contextmenu"), palette);
         });
+        #[cfg(windows)]
         ui.add_space(8.0);
         ui.horizontal(|ui| {
+            let mut full_path = xs::full_path_shown();
             if setting_checkbox(
                 ui,
                 palette,
-                &mut settings.current_settings.extra_actions_bar,
-                RichText::new(i18n.tr("settings_enable_extra_action_buttons_in_item_viewer"))
-                    .color(palette.text_normal),
-                "settings_enable_extra_action_buttons_in_item_viewer",
+                &mut full_path,
+                RichText::new(i18n.tr("settings_full_path")).color(palette.text_normal),
+                "settings_full_path",
             ) {
-                action = Some(SettingsAction::ApplySettings);
+                xs::set_full_path_shown(full_path);
+                action = Some(SettingsAction::SaveViewOptions);
             }
+            info_icon(ui, &i18n.tr("tooltip_settings_full_path"), palette);
         });
         ui.add_space(8.0);
+        #[cfg(not(windows))]
+        if draw_folder_app_setting(ui, settings, palette, i18n) {
+            action = Some(SettingsAction::ApplySettings);
+        }
         // Date Style Section
         setting_row(
             ui,
@@ -1355,9 +1434,11 @@ pub fn draw_settings_window(
                 .show(ui, |ui| {
                     if settings.selected_tab == SettingsTab::Hotkeys {
                         if settings.current_settings.hotkey_values.len() != HOTKEYS.len() {
-                            settings.current_settings.hotkey_values = default_hotkey_values();
+                            let saved =
+                                std::mem::take(&mut settings.current_settings.hotkey_values);
+                            settings.current_settings.hotkey_values = complete_hotkey_values(saved);
                         }
-                        draw_hotkeys_tab(ui, settings, palette, i18n);
+                        action = draw_hotkeys_tab(ui, settings, palette, i18n);
                         return;
                     }
 
@@ -1422,6 +1503,7 @@ pub fn draw_settings_window(
                     if confirmed {
                         settings.current_settings.hotkey_values = default_hotkey_values();
                         settings.recording_hotkey = None;
+                        action = Some(SettingsAction::ApplySettings);
                     }
                 }
             }
@@ -1446,6 +1528,10 @@ pub fn draw_settings_window(
         });
     if should_close || !settings_open {
         settings.open = false;
+        #[cfg(not(windows))]
+        {
+            settings.is_folder_app = None;
+        }
     }
     action
 }
