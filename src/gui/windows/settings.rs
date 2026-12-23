@@ -27,7 +27,7 @@ const SETTINGS_COMBO_WIDTH: f32 = 180.0;
 const SETTINGS_VALUE_WIDTH: f32 = 92.0;
 
 pub(crate) const HOTKEYS: &[(&str, &str, bool)] = &[
-    ("F1", "hotkey_toggle_fullscreen", true),
+    ("F11 (F1)", "hotkey_toggle_fullscreen", true),
     ("Ctrl+Shift+C", "hotkey_copy_selected_path", true),
     ("Ctrl+W", "hotkey_close_current_tab", true),
     ("Ctrl+T", "hotkey_new_tab", true),
@@ -60,6 +60,10 @@ from an older version keeps what the user chose and only gains the rest. */
 pub(crate) fn complete_hotkey_values(mut saved: Vec<String>) -> Vec<String> {
     saved.truncate(HOTKEYS.len());
     let known = saved.len();
+    /* The key every other program uses came later; whoever kept the old one gains it. */
+    if let Some(full_screen) = saved.first_mut().filter(|key| *key == "F1") {
+        *full_screen = HOTKEYS[0].0.to_string();
+    }
     saved.extend(default_hotkey_values().into_iter().skip(known));
     saved
 }

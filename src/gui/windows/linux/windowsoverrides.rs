@@ -527,8 +527,24 @@ pub fn set_maximized(hwnd: HWND, on: bool) {
     });
 }
 
+fn is_full_screen(hwnd: HWND) -> bool {
+    with(|x| Ok(x.has_state(hwnd.x11(), &[x.a._NET_WM_STATE_FULLSCREEN]))).unwrap_or(false)
+}
+
+/* The caption button: out of full screen first, as a maximised window would not show. */
 pub fn toggle_window_fullscreen(hwnd: HWND) {
-    set_maximized(hwnd, !is_maximized(hwnd));
+    if is_full_screen(hwnd) {
+        toggle_full_screen(hwnd);
+    } else {
+        set_maximized(hwnd, !is_maximized(hwnd));
+    }
+}
+
+/* The whole monitor, panels included. */
+pub fn toggle_full_screen(hwnd: HWND) {
+    if let Some(ctx) = context() {
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!is_full_screen(hwnd)));
+    }
 }
 
 pub fn minimize_window(hwnd: HWND) {
@@ -759,6 +775,9 @@ pub fn clamp_window_to_monitor_work_area(hwnd: HWND) {
 }
 
 pub fn save_manual_window_size(hwnd: HWND) {
+    if is_full_screen(hwnd) {
+        return;
+    }
     let Some(rect) = with(|x| x.rect(hwnd.x11())) else {
         return;
     };
@@ -817,6 +836,11 @@ pub fn resize_direction(size: egui::Vec2, at: egui::Pos2) -> Option<ResizeDirect
     })
 }
 
+/* A window that fills the screen cannot be resized by its edges. */
+fn has_edges(window: &egui::ViewportInfo) -> bool {
+    !window.maximized.unwrap_or(false) && !window.fullscreen.unwrap_or(false)
+}
+
 /* Runs before egui sees the input. A press on the edge resizes the window and is kept from
 whatever is drawn there. */
 pub fn filter_input(ctx: &Context, input: &mut egui::RawInput) {
@@ -858,8 +882,7 @@ pub fn filter_input(ctx: &Context, input: &mut egui::RawInput) {
         .screen_rect
         .unwrap_or_else(|| ctx.content_rect())
         .size();
-    let maximized = input.viewport().maximized.unwrap_or(false);
-    if maximized {
+    if !has_edges(input.viewport()) {
         return;
     }
     input.events.retain(|event| {
@@ -884,14 +907,14 @@ pub fn filter_input(ctx: &Context, input: &mut egui::RawInput) {
 
 /* Runs at the end of a frame, so the edge's cursor wins over what lies below. */
 pub fn show_resize_cursor(ctx: &Context) {
-    let (maximized, down, at) = ctx.input(|i| {
+    let (edges, down, at) = ctx.input(|i| {
         (
-            i.viewport().maximized.unwrap_or(false),
+            has_edges(i.viewport()),
             i.pointer.any_down(),
             i.pointer.hover_pos(),
         )
     });
-    if maximized || down {
+    if !edges || down {
         return;
     }
     if let Some(direction) = at.and_then(|at| resize_direction(ctx.content_rect().size(), at)) {

@@ -108,3 +108,13 @@ fn no_two_default_shortcuts_are_the_same() {
     defaults.dedup();
     assert_eq!(defaults.len(), count);
 }
+
+#[test]
+fn a_saved_full_screen_key_gains_the_one_other_programs_use() {
+    let completed = super::complete_hotkey_values(vec!["F1".to_string()]);
+    for key in [egui::Key::F1, egui::Key::F11] {
+        assert!(hotkey_matches(&completed[0], key, egui::Modifiers::NONE));
+    }
+    let own = super::complete_hotkey_values(vec!["Ctrl+M".to_string()]);
+    assert_eq!(own[0], "Ctrl+M");
+}

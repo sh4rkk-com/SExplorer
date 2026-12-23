@@ -31,7 +31,7 @@ pub struct ExplorerState {
     pub non_ntfs_popup_path: Option<PathBuf>,
     pub windows_context_menu_cache: Option<WindowsContextMenuCache>,
     pub navigation_history: HashMap<PathBuf, PathBuf>, // parent_dir -> last_visited_child
-    pub navigation_selection: Option<PathBuf>,         // path to select after navigation loads
+    pub left_selections: HashMap<PathBuf, Vec<PathBuf>>, // folder -> what was selected in it
     pub box_select: Option<crate::gui::windows::containers::box_select::BoxSelect>,
     /* The selected item whose name was clicked again, and when: it is renamed unless a
     double-click follows. */
@@ -159,6 +159,20 @@ impl TabView {
             pending_size_set: HashSet::new(),
             size_threads: Vec::new(),
         }
+    }
+
+    /* The rows on screen, in their order. */
+    pub fn shown_files(&self) -> impl Iterator<Item = &FileItem> {
+        self.item_viewer_filter_state
+            .cached_indices
+            .iter()
+            .filter_map(|index| self.files.get(*index))
+    }
+
+    /* The folder is read to its end and what was found is on screen. */
+    pub fn is_settled(&self) -> bool {
+        let shown = &self.item_viewer_filter_state;
+        !self.is_loading && !shown.dirty && shown.last_files_len == self.files.len()
     }
 
     // Used when opening a split: a fresh view pointed at the same directory

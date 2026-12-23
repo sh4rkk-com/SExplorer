@@ -1422,6 +1422,10 @@ pub fn handle_global_actions(
     if rename_state.is_some() || is_text_edit_active || ui.ctx().text_edit_focused() {
         return None;
     }
+    /* Enter and Escape are the open menu's own. */
+    if Popup::is_any_open(ui.ctx()) {
+        return None;
+    }
 
     if is_cut_mode {
         let cancel_called = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1506,7 +1510,9 @@ pub fn handle_global_actions(
         let (delete, permanent) = ui.input(|input| {
             (
                 input.key_pressed(egui::Key::Delete),
-                input.modifiers.shift && input.events.contains(&egui::Event::Cut),
+                input.modifiers.shift
+                    && (input.key_pressed(egui::Key::Delete)
+                        || input.events.contains(&egui::Event::Cut)),
             )
         });
         if (delete || permanent) && !is_drive_view {
@@ -1526,6 +1532,20 @@ pub fn handle_global_actions(
     ui.input(|i| {
         for event in &i.events {
             match event {
+                /* egui calls Ctrl+Shift+C a copy too; the press itself never arrives. */
+                egui::Event::Copy if i.modifiers.shift => {
+                    if !is_recycle_bin_view
+                        && !is_drive_view
+                        && !explorer_state.selected_paths.is_empty()
+                    {
+                        let mut paths: Vec<PathBuf> =
+                            explorer_state.selected_paths.iter().cloned().collect();
+                        paths.sort();
+                        action = Some(ItemViewerAction::Context(
+                            ItemViewerContextAction::CopyPath(paths),
+                        ));
+                    }
+                }
                 egui::Event::Copy => {
                     if !is_recycle_bin_view
                         && !is_drive_view
@@ -1620,9 +1640,10 @@ pub fn handle_global_actions(
                 return;
             }
 
+            /* With Shift the press only arrives where egui does not make a Cut of it. */
             action = Some(ItemViewerAction::Context(ItemViewerContextAction::Delete {
                 paths,
-                permanent: false,
+                permanent: i.modifiers.shift,
             }));
         }
     });

@@ -415,7 +415,8 @@ pub fn draw_item_viewer(
 
                 if all_found && !selected_indices.is_empty() {
                     selected_indices.sort_unstable();
-                    table = table.scroll_to_row(grouping::display_index(&filter_state.groups, selected_indices[0]), Some(egui::Align::Center));
+                    /* Only as far as needed: a folder come back to keeps its place. */
+                    table = table.scroll_to_row(grouping::display_index(&filter_state.groups, selected_indices[0]), None);
 
                     explorer_state.selected_paths.clear();
                     for path in pending_paths {
@@ -424,25 +425,6 @@ pub fn draw_item_viewer(
                     explorer_state.selection_anchor = Some(selected_indices[0]);
                     explorer_state.selection_focus = Some(*selected_indices.last().unwrap());
                     explorer_state.pending_selection_paths = None;
-                }
-            }
-
-            // If we have a navigation selection, scroll to it and select it
-            if let Some(nav_path) = &explorer_state.navigation_selection {
-                if let Some(idx) = filter_state
-                    .cached_indices
-                    .iter()
-                    .position(|&i| &files[i].path == nav_path)
-                {
-                    table = table.scroll_to_row(grouping::display_index(&filter_state.groups, idx), Some(egui::Align::Center));
-
-                    // Auto-select the navigation item
-                    explorer_state.selected_paths.clear();
-                    explorer_state.selected_paths.insert(nav_path.clone());
-                    explorer_state.selection_anchor = Some(idx);
-                    explorer_state.selection_focus = Some(idx);
-
-                    explorer_state.navigation_selection = None;
                 }
             }
 

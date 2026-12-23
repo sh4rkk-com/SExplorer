@@ -17,6 +17,7 @@ use crate::gui::theme::{
 use crate::gui::utils::{SortColumn, sort_files_by_keys};
 use crate::gui::windows::containers::enums::ItemViewerAction;
 use crate::gui::windows::containers::enums::ItemViewerContextAction;
+use crate::gui::windows::containers::enums::ItemViewerNavAction;
 use crate::gui::windows::containers::explorer::draw_tab_content;
 use crate::gui::windows::containers::explorer_chrome::{
     CommandBarOut, NavPaneDrag, NavPaneState, NavRowState, draw_command_bar, draw_nav_pane,
@@ -34,7 +35,7 @@ use crate::gui::windows::containers::tags::{
 };
 use crate::gui::windows::mainwindow_imp::{
     apply_directory_settings_to_view, font_needs_reload, handle_draw_customizetheme_window,
-    handle_pending_actions,
+    handle_pending_actions, hold_back_keys,
 };
 use crate::gui::windows::structs::{
     AboutWindow, AppSettings, Navigation, SettingsWindow, SidebarState, ThemeCustomizer,
@@ -698,12 +699,14 @@ impl eframe::App for MainWindow {
         {
             self.watch_close(ctx);
             self.follow_network_arrivals();
-            if ctx.input_mut(|i| {
-                i.consume_key(
-                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                    egui::Key::F,
-                )
-            }) {
+            if !self.global_shortcuts_disabled(ctx)
+                && ctx.input_mut(|i| {
+                    i.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::F,
+                    )
+                })
+            {
                 self.go_to_place(PathBuf::from(crate::core::fs::EVERYTHING_PATH));
                 if let Some(page) = &mut self.everything {
                     page.focus_search();
@@ -875,6 +878,11 @@ impl eframe::App for MainWindow {
             icon_cache.invalidate_all();
             self.icon_cache_needs_invalidation = false;
         }
+
+        let key_owner = self.key_owner(ui.ctx());
+        let held_keys = ui
+            .ctx()
+            .input_mut(|i| hold_back_keys(&mut i.events, key_owner));
 
         // Main layout: sidebar + tabs column
         let mut topbar_action = None;
@@ -1261,6 +1269,25 @@ impl eframe::App for MainWindow {
                 status_mode = draw_status_bar(ui, status_rect, view, &xc);
             });
 
+        /* Explorer's other key for Back works on every page, but never while typing. */
+        let goes_back = self.rename_state.is_none()
+            && !ui.ctx().text_edit_focused()
+            && ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace));
+        let focused_action = match focused_side {
+            SplitSide::Primary => tabbar_action.as_mut(),
+            SplitSide::Secondary => secondary_tabbar_action.as_mut(),
+        };
+        if let Some(action) = focused_action
+            && goes_back
+            && action.nav.is_none()
+            && self.current_nav().can_go_back()
+        {
+            action.nav = Some(ItemViewerNavAction::Back);
+        }
+        ui.ctx().input_mut(|i| i.events.extend(held_keys));
+
         // Apply command-bar / status-bar requests that are not plain navigation actions.
         if let Some(mut out) = cmd_out {
             match pane_action {
@@ -1327,11 +1354,11 @@ impl eframe::App for MainWindow {
                 crate::gui::windows::containers::itemviewer_navbar::open_default_terminal(&dir);
             }
             if let Some(item) = out.item {
-                if pending_action.is_none() && focused_side == SplitSide::Primary {
-                    pending_action = Some(item);
-                } else if secondary_pending_action.is_none() {
-                    secondary_pending_action = Some(item);
-                }
+                let action = match focused_side {
+                    SplitSide::Primary => &mut pending_action,
+                    SplitSide::Secondary => &mut secondary_pending_action,
+                };
+                action.get_or_insert(item);
             }
             topbar_action = Some(out.topbar);
         }
@@ -1494,11 +1521,24 @@ impl eframe::App for MainWindow {
             }
         }
 
-        let primary_drag_active = self.tabs[self.active_tab].primary_view.drag_state.active;
-        if !primary_drag_active {
+        let dragged_side = {
+            let tab = &self.tabs[self.active_tab];
+            let split = tab.split_view.as_ref();
+            if tab.primary_view.drag_state.active {
+                Some(SplitSide::Primary)
+            } else {
+                split
+                    .filter(|view| view.drag_state.active)
+                    .map(|_| SplitSide::Secondary)
+            }
+        };
+        if dragged_side.is_none() {
             self.ole_drag_countdown = None;
         }
-        if pending_action.is_none() && primary_drag_active && !native_drag_active {
+        if pending_action.is_none()
+            && let Some(side) = dragged_side
+            && !native_drag_active
+        {
             let pointer_inside = if let Some(hwnd) = self.hwnd {
                 native::cursor_is_inside(hwnd)
             } else {
@@ -1518,17 +1558,12 @@ impl eframe::App for MainWindow {
             if !pointer_inside && self.ole_drag_countdown == Some(0) {
                 self.ole_drag_countdown = None;
                 if let Some(backend) = self.dragdrop.as_ref() {
-                    if backend.begin_file_drag(
-                        &self.tabs[self.active_tab]
-                            .primary_view
-                            .drag_state
-                            .source_items,
-                    ) {
-                        let view = &mut self.tabs[self.active_tab].primary_view;
+                    let view = self.tabs[self.active_tab].view_mut(side);
+                    if backend.begin_file_drag(&view.drag_state.source_items) {
                         view.drag_state.active = false;
                         view.drag_state.start_pos = None;
                         view.drag_state.source_items.clear();
-                        self.load_path();
+                        self.load_view(side);
                     }
                 }
             }
@@ -1677,6 +1712,7 @@ impl eframe::App for MainWindow {
         self.handle_draw_settings_window(ui.ctx(), &palette);
         self.handle_draw_about_window(ui.ctx(), &palette);
         self.handle_draw_update_window(ui.ctx(), &palette);
+        self.forget_lost_waits();
         self.handle_global_shortcuts(ui.ctx());
 
         if tags_changed {

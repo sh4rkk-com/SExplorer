@@ -1365,6 +1365,10 @@ pub fn handle_draw_windows_buttons(
     ui.spacing_mut().item_spacing.x = old_item_spacing_x;
 }
 
+pub fn toggle_full_screen(hwnd: HWND) {
+    toggle_window_fullscreen(hwnd);
+}
+
 pub fn toggle_window_fullscreen(hwnd: HWND) {
     unsafe {
         let mut placement = WINDOWPLACEMENT {
