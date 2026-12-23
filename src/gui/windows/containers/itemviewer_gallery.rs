@@ -293,7 +293,7 @@ fn grid_arrow_target(
             }
             let mods = i.modifiers;
             if i.consume_key(mods, key) && result.is_none() {
-                let target = (focus as isize + delta).clamp(0, count as isize - 1) as usize;
+                let target = focus.saturating_add_signed(delta).min(count - 1);
                 result = Some((target, mods));
             }
         }
@@ -309,7 +309,9 @@ fn select_by_keyboard(
     explorer_state: &mut ExplorerState,
 ) {
     if mods.shift {
-        let anchor = explorer_state.selection_anchor.unwrap_or(target);
+        let anchor = explorer_state
+            .selection_anchor
+            .map_or(target, |anchor| anchor.min(indices.len() - 1));
         let (lo, hi) = if anchor <= target {
             (anchor, target)
         } else {

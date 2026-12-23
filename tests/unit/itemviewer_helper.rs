@@ -236,3 +236,50 @@ fn pasted_text_also_counts_as_the_paste_key() {
     super::add_paste_press(&mut input);
     assert!(input.events.contains(&super::paste_event()));
 }
+
+#[test]
+fn the_rename_box_fits_a_column_of_any_width() {
+    assert_eq!(rename_box_width(100.0, 200.0), 112.0);
+    assert_eq!(rename_box_width(5.0, 200.0), 40.0);
+    assert_eq!(rename_box_width(100.0, 20.0), 20.0);
+    assert_eq!(rename_box_width(100.0, -3.0), 0.0);
+}
+
+fn relist(state: &mut ExplorerState, before: &[FileItem], after: &[FileItem]) {
+    let rows = |files: &[FileItem]| (0..files.len()).collect::<Vec<_>>();
+    remember_rows(state, before, &rows(before));
+    keep_visible_selection(state, after, &rows(after));
+    restore_rows(state, after, &rows(after));
+}
+
+#[test]
+fn the_rows_in_use_follow_their_items_when_the_list_changes() {
+    let before = files(6);
+    let mut state = selected(&["f1", "f4"]);
+    state.selection_anchor = Some(1);
+    state.selection_focus = Some(4);
+    let mut after = before.clone();
+    after.remove(3);
+    after.insert(0, item("a", false));
+    relist(&mut state, &before, &after);
+    assert_eq!(state.selection_anchor, Some(2));
+    assert_eq!(state.selection_focus, Some(4));
+    assert_eq!(state.selected_paths.len(), 2);
+}
+
+#[test]
+fn a_list_that_shrank_leaves_no_row_beyond_its_end() {
+    let before = files(6);
+    let mut state = selected(&["f0", "f5"]);
+    state.selection_anchor = Some(5);
+    state.selection_focus = Some(5);
+    relist(&mut state, &before, &before[..2]);
+    assert_eq!(state.selection_anchor, Some(1));
+    assert_eq!(state.selection_focus, Some(1));
+    assert_eq!(state.selected_paths, selected(&["f0"]).selected_paths);
+
+    relist(&mut state, &before[..2], &[]);
+    assert_eq!(state.selection_anchor, None);
+    assert_eq!(state.selection_focus, None);
+    assert!(state.selected_paths.is_empty());
+}

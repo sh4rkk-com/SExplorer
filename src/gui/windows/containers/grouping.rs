@@ -319,7 +319,8 @@ pub(crate) fn plural_type_name(name: &str) -> String {
         && !lower.ends_with("oy")
         && !lower.ends_with("uy")
     {
-        format!("{}ies", &word[..word.len() - 1])
+        let stem: String = word.chars().take(word.chars().count() - 1).collect();
+        format!("{stem}ies")
     } else {
         format!("{word}s")
     };

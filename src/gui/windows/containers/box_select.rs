@@ -82,6 +82,11 @@ pub fn rows_in_box(
     covered
 }
 
+/* Unlike `Rect::clamp` this takes a view squeezed to nothing, whose edges have crossed. */
+pub fn nearest_inside(view: Rect, pointer: Pos2) -> Pos2 {
+    pointer.min(view.max).max(view.min)
+}
+
 /* Runs one frame of a box selection. `begin` is where the mouse went down when a new one
 starts; `covered` gives the items, in view order, that a box over the content touches. */
 pub fn update(
@@ -122,7 +127,7 @@ pub fn update(
         return;
     };
 
-    let end = to_content(area.view.clamp(pointer));
+    let end = to_content(nearest_inside(area.view, pointer));
     let selection = Rect::from_two_pos(active.start, end);
     let items = covered(selection);
     /* Shift+click and the arrow keys carry on from the item nearest the pointer. */

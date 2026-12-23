@@ -671,7 +671,8 @@ pub fn due_name_click(
         ctx.request_repaint();
         return Some(ItemViewerAction::StartEdit(path));
     }
-    ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait - (time - clicked)));
+    let left = (wait - (time - clicked)).max(0.0);
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
     explorer_state.name_click = Some((path, clicked));
     None
 }
@@ -1078,6 +1079,12 @@ fn get_row_color(
     }
 }
 
+pub(crate) fn rename_box_width(text: f32, room: f32) -> f32 {
+    const PADDING: f32 = 12.0;
+    const NARROWEST: f32 = 40.0;
+    (text + PADDING).max(NARROWEST).min(room.max(0.0))
+}
+
 pub fn handle_editing_file_name(
     ui: &mut egui::Ui,
     i18n: &I18n,
@@ -1101,7 +1108,7 @@ pub fn handle_editing_file_name(
     let text_rect = {
         let font = FontId::new(palette.text_size, FontFamily::Proportional);
         let text_w = measure_text_width(ui, &rename_state.new_name, &font, palette.text_normal);
-        let width = (text_w + 12.0).clamp(40.0, text_rect.width());
+        let width = rename_box_width(text_w, text_rect.width());
         if centered {
             egui::Rect::from_center_size(text_rect.center(), egui::vec2(width, text_rect.height()))
         } else {
@@ -2017,6 +2024,63 @@ pub(crate) fn draw_header_context_menu(
             ui.close();
         }
     }
+}
+
+/* What is hidden, filtered out or gone must not stay selected, or Delete would reach it. */
+pub fn keep_visible_selection(state: &mut ExplorerState, files: &[FileItem], visible: &[usize]) {
+    if state.selected_paths.is_empty() {
+        return;
+    }
+    let mut left = std::mem::take(&mut state.selected_paths);
+    for file in visible.iter().filter_map(|&i| files.get(i)) {
+        if left.is_empty() {
+            break;
+        }
+        if let Some(path) = left.take(&file.path) {
+            state.selected_paths.insert(path);
+        }
+    }
+}
+
+/* The rows Shift and the arrow keys go on from are kept as positions. Before the visible
+items change, these remember what stood there; afterwards they find it again. */
+pub fn remember_rows(state: &mut ExplorerState, files: &[FileItem], visible: &[usize]) {
+    let known = |row: Option<usize>, old: Option<(usize, PathBuf)>| {
+        let row = row?;
+        match old {
+            Some(old) if old.0 == row => Some(old),
+            _ => Some((row, files.get(*visible.get(row)?)?.path.clone())),
+        }
+    };
+    state.anchor_item = known(state.selection_anchor, state.anchor_item.take());
+    state.focus_item = known(state.selection_focus, state.focus_item.take());
+}
+
+/* An item that is gone leaves its place to the one that follows, as in Explorer. */
+pub fn restore_rows(state: &mut ExplorerState, files: &[FileItem], visible: &[usize]) {
+    let anchor = state.anchor_item.take();
+    let focus = state.focus_item.take();
+    let mut found = [None, None];
+    if anchor.is_some() || focus.is_some() {
+        for (row, file) in visible.iter().filter_map(|&i| files.get(i)).enumerate() {
+            for (item, slot) in [&anchor, &focus].into_iter().zip(&mut found) {
+                if slot.is_none() && item.as_ref().is_some_and(|(_, path)| *path == file.path) {
+                    *slot = Some(row);
+                }
+            }
+            if found.iter().all(Option::is_some) {
+                break;
+            }
+        }
+    }
+    let settled = |row: Option<usize>, item: Option<(usize, PathBuf)>, now: Option<usize>| {
+        let row = row?;
+        let same = item.is_some_and(|(old, _)| old == row);
+        let row = now.filter(|_| same).unwrap_or(row);
+        Some(row.min(visible.len().checked_sub(1)?))
+    };
+    state.selection_anchor = settled(state.selection_anchor, anchor, found[0]);
+    state.selection_focus = settled(state.selection_focus, focus, found[1]);
 }
 
 // Row index of `path` within the displayed (filtered) list. Falls back to the

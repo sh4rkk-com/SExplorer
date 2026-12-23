@@ -28,6 +28,9 @@ pub struct ExplorerState {
     pub selected_paths: HashSet<PathBuf>,
     pub selection_anchor: Option<usize>,
     pub selection_focus: Option<usize>,
+    /* What stands at the two rows above, to find them again in a changed list. */
+    pub anchor_item: Option<(usize, PathBuf)>,
+    pub focus_item: Option<(usize, PathBuf)>,
     pub pending_selection_paths: Option<Vec<PathBuf>>, // select after refresh
     pub non_ntfs_popup_path: Option<PathBuf>,
     pub windows_context_menu_cache: Option<WindowsContextMenuCache>,

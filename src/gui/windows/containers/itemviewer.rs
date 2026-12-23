@@ -146,18 +146,11 @@ pub fn draw_item_viewer(
 
     let visible_items_empty =
         filter_state.cached_indices.is_empty() && filter_state.groups.is_empty();
-    if filter_changed
-        && explorer_state.selected_paths.iter().any(|selected| {
-            !filter_state
-                .cached_indices
-                .iter()
-                .any(|&i| &files[i].path == selected)
-        })
-    {
-        explorer_state.selected_paths.clear();
-        explorer_state.selection_anchor = None;
-        explorer_state.selection_focus = None;
+    if filter_changed {
+        keep_visible_selection(explorer_state, files, &filter_state.cached_indices);
+        restore_rows(explorer_state, files, &filter_state.cached_indices);
     }
+    remember_rows(explorer_state, files, &filter_state.cached_indices);
 
     if !modal_input_blocked && is_focused && !is_drive_view && !is_recycle_bin_view {
         if let Some(rename) = due_name_click(ui.ctx(), explorer_state) {

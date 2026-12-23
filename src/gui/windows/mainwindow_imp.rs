@@ -240,17 +240,13 @@ pub(crate) fn merge_directory_settings(
 }
 
 /* Puts a finished re-listing of the same folder in place of the old one. Items
-that are gone leave the selection; positions are recomputed from the new order. */
+that are gone leave the selection; the view finds the rows in use again when it is drawn. */
 pub(crate) fn swap_in_relisted_files(view: &mut TabView, files: Vec<FileItem>) {
     let present: std::collections::HashSet<&Path> =
         files.iter().map(|f| f.path.as_path()).collect();
     view.explorer_state
         .selected_paths
         .retain(|path| present.contains(path.as_path()));
-    if view.explorer_state.selected_paths.is_empty() {
-        view.explorer_state.selection_anchor = None;
-        view.explorer_state.selection_focus = None;
-    }
     drop(present);
     view.files = files;
     view.item_viewer_filter_state.dirty = true;
