@@ -1076,6 +1076,12 @@ pub enum FileOpCompletion {
         before_entries: HashSet<PathBuf>,
         is_cut: bool,
     },
+    /* A rename that waited for an answer first. */
+    #[cfg_attr(windows, allow(dead_code))]
+    Rename {
+        original: PathBuf,
+        current: PathBuf,
+    },
     /* Undo or redo: records the step back the other way once its effect is known. */
     Undo {
         op: crate::core::undo::UndoOp,
@@ -1090,6 +1096,43 @@ pub struct FileOpState {
     pub total: u32,
     pub done: u32,
     pub current_item: String,
+    /* What was really done, where the platform reports it. */
+    pub did: Option<crate::core::undo::UndoOp>,
+}
+
+impl FileOpState {
+    pub fn new(rx: Receiver<FileOpProgress>, completion: FileOpCompletion) -> Self {
+        Self {
+            rx,
+            completion,
+            total: 0,
+            done: 0,
+            current_item: String::new(),
+            did: None,
+        }
+    }
+
+    /* Takes in what the worker has reported: whether it was cancelled and what went wrong,
+    once it is over. A worker that is gone without a word counts as over. */
+    pub fn poll(&mut self) -> Option<(bool, Option<String>)> {
+        use crossbeam_channel::TryRecvError;
+        loop {
+            match self.rx.try_recv() {
+                Ok(FileOpProgress::Started) => {}
+                Ok(FileOpProgress::Progress { total, done }) => {
+                    self.total = total;
+                    self.done = done;
+                }
+                Ok(FileOpProgress::Item { name }) => self.current_item = name,
+                Ok(FileOpProgress::Did(op)) => self.did = Some(op),
+                Ok(FileOpProgress::Finished { cancelled, error }) => {
+                    return Some((cancelled, error));
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => return Some((false, None)),
+            }
+        }
+    }
 }
 
 pub struct TagPickerState {

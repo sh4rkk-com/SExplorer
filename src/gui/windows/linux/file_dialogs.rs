@@ -216,6 +216,15 @@ fn draw_question(ctx: &egui::Context, c: &ExplorerColors, question: &Question) -
                 ("Keep open", Choice::Cancel),
             ],
         ),
+        Question::ChangeExtension { path } => (
+            "Rename".into(),
+            format!(
+                "If you change the extension of \"{}\", the file might become unusable.\n\n\
+                 Are you sure you want to change it?",
+                name_of(path)
+            ),
+            vec![("Yes", Choice::Yes), ("No", Choice::Cancel)],
+        ),
         Question::OpenWith { .. } | Question::ShortcutTarget { .. } => return None,
     };
     let repeats = matches!(

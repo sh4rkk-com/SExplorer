@@ -23,7 +23,7 @@ original: "name - Copy.ext", then "name - Copy (2).ext" and so on. Folders and
 extensionless files keep their whole name before the suffix. */
 pub fn copy_name_in(dir: &Path, source: &Path) -> PathBuf {
     copy_name_with(source, source.is_dir(), |candidate| {
-        dir.join(candidate).exists()
+        std::fs::symlink_metadata(dir.join(candidate)).is_ok()
     })
     .map(|name| dir.join(name))
     .unwrap_or_else(|| dir.join(source.file_name().unwrap_or_default()))
@@ -32,22 +32,49 @@ pub fn copy_name_in(dir: &Path, source: &Path) -> PathBuf {
 pub(crate) fn copy_name_with(
     source: &Path,
     is_dir: bool,
-    taken: impl Fn(&str) -> bool,
-) -> Option<String> {
-    let file_name = source.file_name()?.to_string_lossy().into_owned();
-    let (stem, ext) = match (is_dir, file_name.rfind('.')) {
-        (false, Some(dot)) if dot > 0 => (&file_name[..dot], &file_name[dot..]),
-        _ => (file_name.as_str(), ""),
-    };
+    taken: impl Fn(&OsStr) -> bool,
+) -> Option<OsString> {
+    let file_name = source.file_name()?;
     (1..10_000)
         .map(|n| {
             if n == 1 {
-                format!("{stem} - Copy{ext}")
+                suffixed(file_name, is_dir, " - Copy", LONGEST_NAME)
             } else {
-                format!("{stem} - Copy ({n}){ext}")
+                suffixed(file_name, is_dir, &format!(" - Copy ({n})"), LONGEST_NAME)
             }
         })
         .find(|candidate| !taken(candidate))
+}
+
+/* The most a file system takes where names are counted in bytes. */
+pub(crate) const LONGEST_NAME: usize = if cfg!(windows) { usize::MAX } else { 255 };
+
+/* Puts `suffix` before the extension. A name that would grow too long loses its last
+letters instead. */
+pub(crate) fn suffixed(name: &OsStr, is_dir: bool, suffix: &str, longest: usize) -> OsString {
+    const LONGEST_EXTENSION: usize = 100;
+    let path = Path::new(name);
+    let extension = path
+        .extension()
+        .filter(|extension| !is_dir && extension.len() < LONGEST_EXTENSION);
+    let stem = match extension {
+        Some(_) => path.file_stem().unwrap_or(name),
+        None => name,
+    };
+    let rest = suffix.len() + extension.map_or(0, |extension| extension.len() + 1);
+    let mut out = if stem.len() + rest <= longest {
+        stem.to_os_string()
+    } else {
+        let mut text = stem.to_string_lossy().into_owned();
+        text.truncate(text.floor_char_boundary(longest.saturating_sub(rest)));
+        text.into()
+    };
+    out.push(suffix);
+    if let Some(extension) = extension {
+        out.push(".");
+        out.push(extension);
+    }
+    out
 }
 
 /* Sources that are not already directly inside `dir`. Dropping or moving an item
@@ -151,6 +178,8 @@ pub enum FileOpProgress {
     Item {
         name: String,
     },
+    /* What was really done, for Undo; sent before the end where the platform knows it. */
+    Did(crate::core::undo::UndoOp),
     // The operation finished. `cancelled` reflects a user-initiated abort.
     Finished {
         cancelled: bool,

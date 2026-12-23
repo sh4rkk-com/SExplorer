@@ -12,9 +12,9 @@ use crate::gui::MainWindow;
 use crate::gui::explorer_style as xs;
 use crate::gui::theme::{ThemeMode, ThemePalette, get_default_palette, set_palette};
 use crate::gui::utils::{
-    ClipboardFileRead, FileOpKind, FileOpProgress, SortColumn, SortKey, directory_child_paths,
-    file_op_async, is_clipboard_cut, read_clipboard_files, restore_paths_native,
-    selection_paths_after_paste, set_clipboard_files, show_copy_move_dialog, sort_files_by_keys,
+    ClipboardFileRead, FileOpKind, SortColumn, SortKey, directory_child_paths, file_op_async,
+    is_clipboard_cut, read_clipboard_files, restore_paths_native, selection_paths_after_paste,
+    set_clipboard_files, show_copy_move_dialog, sort_files_by_keys,
 };
 use crate::gui::windows::about::draw_about_window;
 use crate::gui::windows::containers::enums::{
@@ -611,76 +611,62 @@ impl MainWindow {
         }
     }
 
-    // Polls the background file-operation worker, updates the progress window
-    // state, and on completion runs the operation's post-step and reloads.
+    // Polls the background file-operation workers and, once one is over, runs its
+    // post-step and reloads.
     pub fn handle_file_op_progress(&mut self, ctx: &egui::Context) {
-        enum Outcome {
-            Running,
-            Done {
-                cancelled: bool,
-                error: Option<String>,
-            },
+        let mut ended = Vec::new();
+        let mut running = std::mem::take(&mut self.earlier_file_ops);
+        running.extend(self.file_op.take());
+        for mut state in running {
+            match state.poll() {
+                Some(result) => ended.push((state, result)),
+                None => self.start_file_op(state),
+            }
         }
-
-        let outcome = if let Some(state) = self.file_op.as_mut() {
-            let mut finished = None;
-            while let Ok(msg) = state.rx.try_recv() {
-                match msg {
-                    FileOpProgress::Started => {}
-                    FileOpProgress::Progress { total, done } => {
-                        state.total = total;
-                        state.done = done;
-                    }
-                    FileOpProgress::Item { name } => state.current_item = name,
-                    FileOpProgress::Finished { cancelled, error } => {
-                        finished = Some((cancelled, error))
-                    }
+        for (state, (cancelled, error)) in ended {
+            if let Some(e) = error {
+                if cancelled {
+                    eprintln!("File operation cancelled: {}", e);
+                } else {
+                    eprintln!("File operation failed: {}", e);
+                    /* On Windows the shell has already told. */
+                    #[cfg(not(windows))]
+                    native_ops::tell("The operation could not be completed", &e);
                 }
             }
-            match finished {
-                Some((cancelled, error)) => Outcome::Done { cancelled, error },
-                None => Outcome::Running,
-            }
-        } else {
-            return;
-        };
-
-        match outcome {
-            Outcome::Done { cancelled, error } => {
-                let state = self.file_op.take().expect("file_op present");
-                if let Some(e) = error {
-                    if cancelled {
-                        eprintln!("File operation cancelled: {}", e);
-                    } else {
-                        eprintln!("File operation failed: {}", e);
-                        /* On Windows the shell has already told. */
-                        #[cfg(not(windows))]
-                        native_ops::tell("The operation could not be completed", &e.to_string());
-                    }
-                }
-                self.run_file_op_completion(state.completion);
-                ctx.request_repaint();
-            }
-            /* The shell draws progress; the worker's notify wakes the UI. */
-            Outcome::Running => {}
+            self.run_file_op_completion(state.completion, state.did);
+            ctx.request_repaint();
         }
+    }
+
+    /* As in Explorer, an operation does not wait for the one before it. */
+    fn start_file_op(&mut self, state: FileOpState) {
+        self.earlier_file_ops.extend(self.file_op.replace(state));
     }
 
     // Post-processing after a background file operation completes (UI thread).
     // Tag bookkeeping differs per operation; the view is always reloaded.
-    fn run_file_op_completion(&mut self, completion: FileOpCompletion) {
+    fn run_file_op_completion(
+        &mut self,
+        completion: FileOpCompletion,
+        did: Option<crate::core::undo::UndoOp>,
+    ) {
+        use crate::core::undo::UndoOp;
         match completion {
             FileOpCompletion::Delete { paths, recycled } => {
                 if recycled {
-                    let gone = crate::core::undo::recycled_paths(&paths, &|p: &Path| p.exists());
-                    self.undo_history
-                        .record(crate::core::undo::UndoOp::Recycled(gone));
+                    let record = did.unwrap_or_else(|| {
+                        UndoOp::Recycled(crate::core::undo::recycled_paths(&paths, &|p: &Path| {
+                            p.exists()
+                        }))
+                    });
+                    self.undo_history.record(record);
                 }
                 // Prune tags only for paths that are actually gone, so a partial
                 // delete or cancellation doesn't drop tags for surviving files.
                 let mut tags_changed = false;
                 for path in &paths {
-                    if !path.exists() {
+                    if std::fs::symlink_metadata(path).is_err() {
                         tags_changed |= self.tags_state.remove_path_prefix(path);
                     }
                 }
@@ -688,8 +674,14 @@ impl MainWindow {
                     self.persist_tags();
                 }
             }
+            FileOpCompletion::Rename { original, current } => {
+                if did.is_some() {
+                    self.finish_rename(original, current);
+                }
+            }
             FileOpCompletion::Undo { op, redo } => {
-                let reversal = crate::core::undo::reversal_of(&op, |p| p.exists());
+                let reversal =
+                    did.unwrap_or_else(|| crate::core::undo::reversal_of(&op, |p| p.exists()));
                 self.undo_history.finish(reversal, redo);
             }
             FileOpCompletion::Paste {
@@ -698,23 +690,49 @@ impl MainWindow {
                 before_entries,
                 is_cut,
             } => {
-                let record = if is_cut {
-                    crate::core::undo::UndoOp::Moved(crate::core::undo::moved_pairs(
-                        &sources,
-                        &target_dir,
-                        |p| p.exists(),
-                    ))
-                } else {
-                    crate::core::undo::UndoOp::Created(crate::core::undo::created_entries(
-                        &directory_child_paths(&target_dir),
-                        &before_entries,
-                    ))
-                };
-                self.undo_history.record(record);
-                if is_cut && self.move_tagged_paths_to_dir(&sources, &target_dir) {
-                    self.persist_tags();
+                let record = did.unwrap_or_else(|| {
+                    if is_cut {
+                        UndoOp::Moved(crate::core::undo::moved_pairs(&sources, &target_dir, |p| {
+                            p.exists()
+                        }))
+                    } else {
+                        UndoOp::Created(crate::core::undo::created_entries(
+                            &directory_child_paths(&target_dir),
+                            &before_entries,
+                        ))
+                    }
+                });
+                let mut arrived: Vec<PathBuf> = Vec::new();
+                match &record {
+                    UndoOp::Moved(pairs) => {
+                        let mut tags_changed = false;
+                        for (from, to) in pairs {
+                            tags_changed |= self.tags_state.remap_path_prefix(from, to);
+                            arrived.push(to.clone());
+                        }
+                        if tags_changed {
+                            self.persist_tags();
+                        }
+                        /* What was cut is used up once it has been pasted. */
+                        if self.clipboard_is_cut
+                            && pairs
+                                .iter()
+                                .any(|(from, _)| self.clipboard_paths.contains(from))
+                        {
+                            crate::gui::utils::clear_clipboard_files(self.hwnd);
+                            mark_clipboard_dirty();
+                        }
+                    }
+                    UndoOp::Created(paths) => arrived.extend(paths.iter().cloned()),
+                    _ => {}
                 }
-                let pasted = selection_paths_after_paste(&target_dir, &before_entries, &sources);
+                self.undo_history.record(record);
+                arrived.retain(|path| path.parent().is_some_and(|dir| same_path(dir, &target_dir)));
+                let pasted = if arrived.is_empty() {
+                    selection_paths_after_paste(&target_dir, &before_entries, &sources)
+                } else {
+                    arrived
+                };
                 let into_current_folder = same_path(
                     &self.active_tab().view(self.focused_split).nav.current,
                     &target_dir,
@@ -1125,9 +1143,6 @@ impl MainWindow {
     }
 
     fn reverse_last(&mut self, redo: bool) {
-        if self.file_op.is_some() {
-            return;
-        }
         let op = if redo {
             self.undo_history.take_redo()
         } else {
@@ -1141,13 +1156,7 @@ impl MainWindow {
         let notify: Arc<dyn Fn() + Send + Sync> =
             Arc::new(crate::gui::windows::windowsoverrides::request_animation_frame);
         crate::core::undo::undo_async(op.clone(), owner_hwnd, tx, notify);
-        self.file_op = Some(FileOpState {
-            rx,
-            completion: FileOpCompletion::Undo { op, redo },
-            total: 0,
-            done: 0,
-            current_item: String::new(),
-        });
+        self.start_file_op(FileOpState::new(rx, FileOpCompletion::Undo { op, redo }));
     }
 
     fn finish_new_item(&mut self, created: std::io::Result<Option<PathBuf>>, type_name: &str) {
@@ -1232,17 +1241,18 @@ impl MainWindow {
         save_tags(&self.tags_state.to_snapshot());
     }
 
-    fn move_tagged_paths_to_dir(&mut self, sources: &[PathBuf], target_dir: &Path) -> bool {
-        let mut changed = false;
-
-        for source in sources {
-            if let Some(file_name) = source.file_name() {
-                let new_path = target_dir.join(file_name);
-                changed |= self.tags_state.remap_path_prefix(source, &new_path);
-            }
+    fn finish_rename(&mut self, original: PathBuf, current: PathBuf) {
+        // Queue the renamed file for auto-selection after refresh
+        let side = self.focused_split;
+        self.active_tab_mut()
+            .view_mut(side)
+            .explorer_state
+            .pending_selection_paths = Some(vec![current.clone()]);
+        if self.tags_state.remap_path_prefix(&original, &current) {
+            self.persist_tags();
         }
-
-        changed
+        self.undo_history
+            .record(crate::core::undo::UndoOp::Renamed { original, current });
     }
 
     pub fn handle_context_action(&mut self, action: ItemViewerContextAction) {
@@ -1316,6 +1326,15 @@ impl MainWindow {
                 self.tags_state.open_picker(paths);
             }
             ItemViewerContextAction::RenameRequest(path, new_name) => {
+                /* Not touched: neither a space at the end nor letters that could only be
+                shown as question marks are a reason to change the name. */
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy() == new_name)
+                {
+                    self.rename_state = None;
+                    return;
+                }
                 let trimmed = new_name.trim();
 
                 if trimmed.is_empty() {
@@ -1338,25 +1357,23 @@ impl MainWindow {
                     let target = parent.join(trimmed);
 
                     // Avoid no-op rename
+                    #[cfg(not(windows))]
+                    if path != target && native_ops::changes_type(&path, &target) {
+                        self.rename_state = None;
+                        let (tx, rx) = unbounded();
+                        native_ops::rename_when_agreed(path.clone(), target.clone(), tx);
+                        self.start_file_op(FileOpState::new(
+                            rx,
+                            FileOpCompletion::Rename {
+                                original: path,
+                                current: target,
+                            },
+                        ));
+                        return;
+                    }
                     if path != target {
                         match native_ops::rename_item(&path, trimmed) {
-                            Ok(()) => {
-                                self.undo_history
-                                    .record(crate::core::undo::UndoOp::Renamed {
-                                        original: path.clone(),
-                                        current: target.clone(),
-                                    });
-                                // Queue the renamed file for auto-selection after refresh
-                                let side = self.focused_split;
-                                self.active_tab_mut()
-                                    .view_mut(side)
-                                    .explorer_state
-                                    .pending_selection_paths = Some(vec![target.clone()]);
-
-                                if self.tags_state.remap_path_prefix(path.as_path(), &target) {
-                                    self.persist_tags();
-                                }
-                            }
+                            Ok(()) => self.finish_rename(path.clone(), target),
                             // Source vanished or shell refused: skip, the refresh below
                             // drops the stale entry.
                             Err(err) => eprintln!("Rename failed: {err}"),
@@ -1372,11 +1389,6 @@ impl MainWindow {
                 self.rename_state = None;
             }
             ItemViewerContextAction::Delete { paths, permanent } => {
-                // Ignore a second operation while one is already in flight.
-                if self.file_op.is_some() {
-                    return;
-                }
-
                 let allow_undo = !permanent && !self.current_nav().is_recycle_bin();
                 let (tx, rx) = unbounded();
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -1393,16 +1405,13 @@ impl MainWindow {
                     notify,
                 );
 
-                self.file_op = Some(FileOpState {
+                self.start_file_op(FileOpState::new(
                     rx,
-                    completion: FileOpCompletion::Delete {
+                    FileOpCompletion::Delete {
                         paths,
                         recycled: allow_undo,
                     },
-                    total: 0,
-                    done: 0,
-                    current_item: String::new(),
-                });
+                ));
             }
             ItemViewerContextAction::Properties(paths) => {
                 self.open_properties_multi(&paths);
@@ -1484,11 +1493,6 @@ impl MainWindow {
     }
 
     pub fn paste_clipboard_native(&mut self) {
-        // One file operation at a time.
-        if self.file_op.is_some() {
-            return;
-        }
-
         let paths = match read_clipboard_files() {
             ClipboardFileRead::Files(paths) if !paths.is_empty() => paths,
             _ => return,
@@ -1540,7 +1544,7 @@ impl MainWindow {
     }
 
     fn start_transfer(&mut self, paths: Vec<PathBuf>, target_dir: PathBuf, is_cut: bool) {
-        if self.file_op.is_some() || paths.is_empty() {
+        if paths.is_empty() {
             return;
         }
         let before_entries = directory_child_paths(&target_dir);
@@ -1563,18 +1567,15 @@ impl MainWindow {
         };
         file_op_async(kind, paths.clone(), owner_hwnd, tx, cancel, notify);
 
-        self.file_op = Some(FileOpState {
+        self.start_file_op(FileOpState::new(
             rx,
-            completion: FileOpCompletion::Paste {
+            FileOpCompletion::Paste {
                 sources: paths,
                 target_dir,
                 before_entries,
                 is_cut,
             },
-            total: 0,
-            done: 0,
-            current_item: String::new(),
-        });
+        ));
     }
 
     pub fn open_properties_multi(&self, paths: &[PathBuf]) {

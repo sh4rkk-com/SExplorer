@@ -103,6 +103,8 @@ pub struct MainWindow {
     pub(crate) pane_pictures: ThumbnailService,
     pub(crate) tags_state: TagsState,
     pub(crate) file_op: Option<FileOpState>,
+    /* Those that were still running when `file_op` was started. */
+    pub(crate) earlier_file_ops: Vec<FileOpState>,
     pub(crate) undo_history: crate::core::undo::UndoHistory,
     pub(crate) ole_drag_countdown: Option<u8>,
     pub(crate) clipboard_paths: Vec<PathBuf>,
@@ -309,6 +311,7 @@ impl Default for MainWindow {
                 .map(TagsState::from_snapshot)
                 .unwrap_or_default(),
             file_op: None,
+            earlier_file_ops: Vec::new(),
             undo_history: Default::default(),
             ole_drag_countdown: None,
             theme_customizer: Default::default(),
