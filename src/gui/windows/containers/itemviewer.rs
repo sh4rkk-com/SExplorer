@@ -554,7 +554,7 @@ pub fn draw_item_viewer(
                             grouping::DisplayRow::Header(g) => {
                                 let span = &filter_state.groups[g];
                                 for column in 0..column_count {
-                                    row.col(|ui| {
+                                    row_cell(&mut row, |ui| {
                                         if column == 0 {
                                             let cell = ui.max_rect();
                                             let rect = egui::Rect::from_min_max(
@@ -586,7 +586,7 @@ pub fn draw_item_viewer(
                         let is_cut = is_cut_mode && clipboard_set.contains(&file.path);
 
                         if checkbox_column_count == 1 {
-                            row.col(|ui| {
+                            row_cell(&mut row, |ui| {
                                 let mut checked = is_selected;
 
                                 if draw_checkbox(ui, palette, &mut checked, &file.path).clicked() {
@@ -602,7 +602,7 @@ pub fn draw_item_viewer(
 
                         let mut name_cell = None;
                         for &column in &column_layout.ordered_columns {
-                            let (cell, _) = row.col(|ui| {
+                            let cell = row_cell(&mut row, |ui| {
                                 draw_item_viewer_row_column(
                                     ui,
                                     column,
@@ -657,8 +657,6 @@ pub fn draw_item_viewer(
                         }
 
                         if row_resp.hovered() && !is_selected {
-                            // The row response can be taller than the row, so cap it at
-                            // the row height (same as the drop target rect below).
                             let row_rect = egui::Rect::from_min_size(
                                 row_resp.rect.min,
                                 egui::vec2(row_resp.rect.width(), layout.row_height),

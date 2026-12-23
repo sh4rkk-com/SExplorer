@@ -283,3 +283,40 @@ fn a_list_that_shrank_leaves_no_row_beyond_its_end() {
     assert_eq!(state.selection_focus, None);
     assert!(state.selected_paths.is_empty());
 }
+
+#[test]
+fn a_row_answers_only_for_its_own_height() {
+    const ROW: f32 = 28.0;
+    let ctx = egui::Context::default();
+    let mut rows = Vec::new();
+    /* A row knows its size from the frame before. */
+    for _ in 0..2 {
+        rows.clear();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui_extras::TableBuilder::new(ui)
+                .sense(egui::Sense::click())
+                .columns(egui_extras::Column::initial(120.0), 2)
+                .body(|body| {
+                    body.rows(ROW, 3, |mut row| {
+                        row_cell(&mut row, |ui| {
+                            ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+                        });
+                        let cell = row_cell(&mut row, |ui| {
+                            ui.label("text");
+                        });
+                        rows.push((row.response().rect, cell));
+                    });
+                });
+        });
+    }
+    assert_eq!(rows.len(), 3);
+    for (row, cell) in &rows {
+        assert_eq!(row.height(), ROW);
+        assert_eq!(cell.size(), egui::vec2(120.0, ROW));
+    }
+    assert!(
+        rows.windows(2)
+            .all(|two| two[0].0.bottom() <= two[1].0.top())
+    );
+}

@@ -587,6 +587,21 @@ fn name_text_offset(layout: &ItemViewerLayout, show_icon: bool) -> f32 {
 }
 
 /* The part of a Name cell its text fills. The icon lies to its left. */
+/* Adds a cell of exactly its own size. A table cell also counts what its content takes up,
+so a cell that is filled gets twice the height and the row answers for the one below it. */
+pub fn row_cell(
+    row: &mut egui_extras::TableRow<'_, '_>,
+    add_content: impl FnOnce(&mut egui::Ui),
+) -> egui::Rect {
+    let mut cell = egui::Rect::NOTHING;
+    row.col(|ui| {
+        cell = ui.max_rect();
+        let content = egui::UiBuilder::new().max_rect(cell).layout(*ui.layout());
+        add_content(&mut ui.new_child(content));
+    });
+    cell
+}
+
 pub fn name_text_rect(
     ctx: &egui::Context,
     cell: egui::Rect,
