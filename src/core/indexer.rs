@@ -5,13 +5,14 @@ use crate::gui::windows::containers::enums::ItemViewerHeaderColumn;
 use crate::gui::windows::containers::structs::{GalleryThumbnailSize, ItemViewerDisplayMode};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 #[derive(Serialize, Deserialize)]
 struct FavoritesSnapshot {
     favorites: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TagGroupSnapshot {
     pub id: u64,
     pub name: String,
@@ -19,7 +20,7 @@ pub struct TagGroupSnapshot {
     pub items: Vec<PathBuf>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TagsSnapshot {
     #[serde(default = "default_tags_version")]
     pub version: u32,
@@ -29,7 +30,7 @@ pub struct TagsSnapshot {
     pub groups: Vec<TagGroupSnapshot>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct AppSettingsSnapshot {
     folder_scanning_enabled: bool,
     #[serde(default = "default_show_hidden_files_folders")]
@@ -245,10 +246,29 @@ pub(crate) fn write_atomically(path: &std::path::Path, data: &[u8]) -> std::io::
     let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temporary = path.with_extension(format!("{}-{number}.tmp", std::process::id()));
     std::fs::write(&temporary, data)
-        .and_then(|()| std::fs::rename(&temporary, path))
+        .and_then(|()| {
+            /* What only its owner may read stays that way. */
+            #[cfg(unix)]
+            if let Ok(replaced) = std::fs::metadata(path) {
+                std::fs::set_permissions(&temporary, replaced.permissions())?;
+            }
+            std::fs::rename(&temporary, path)
+        })
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&temporary);
         })
+}
+
+fn store<T: Serialize>(path: &std::path::Path, value: &T) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let written = postcard::to_allocvec(value)
+        .map_err(std::io::Error::other)
+        .and_then(|data| write_atomically(path, &data));
+    if let Err(err) = written {
+        eprintln!("{} could not be saved: {err}", path.display());
+    }
 }
 
 fn load_or_migrate_bincode_to_postcard<T>(path: &std::path::Path) -> Option<T>
@@ -379,11 +399,7 @@ pub fn save_window_position(x: i32, y: i32) {
     let Some(path) = window_position_cache_path() else {
         return;
     };
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
-    let snapshot = WindowPositionSnapshot { x, y };
-    if let Ok(data) = postcard::to_allocvec(&snapshot) {
-        let _ = write_atomically(&path, &data);
-    }
+    store(&path, &WindowPositionSnapshot { x, y });
 }
 
 pub fn load_window_was_maximized_on_start() -> bool {
@@ -399,11 +415,7 @@ pub fn save_window_was_maximized(was_maximized: bool) {
     let Some(path) = window_state_cache_path() else {
         return;
     };
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
-    let snapshot = WindowStateSnapshot { was_maximized };
-    if let Ok(data) = postcard::to_allocvec(&snapshot) {
-        let _ = write_atomically(&path, &data);
-    }
+    store(&path, &WindowStateSnapshot { was_maximized });
 }
 
 fn theme_cache_path() -> Option<PathBuf> {
@@ -543,48 +555,115 @@ pub fn save_favorites(drive: char, favorites: &[String]) {
         Some(path) => path,
         None => return,
     };
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
     let snapshot = FavoritesSnapshot {
         favorites: favorites.to_vec(),
     };
-    if let Ok(data) = postcard::to_allocvec(&snapshot) {
-        let _ = write_atomically(&path, &data);
-    }
+    store(&path, &snapshot);
 }
+
+/* The tags as this window last read or wrote them. */
+static KNOWN_TAGS: Mutex<Option<TagsSnapshot>> = Mutex::new(None);
 
 pub fn load_tags() -> Option<TagsSnapshot> {
     let path = tags_cache_path()?;
-    load_or_migrate_bincode_to_postcard::<TagsSnapshot>(&path)
+    let tags = load_or_migrate_bincode_to_postcard::<TagsSnapshot>(&path)?;
+    if let Ok(mut known) = KNOWN_TAGS.lock() {
+        *known = Some(tags.clone());
+    }
+    Some(tags)
 }
 
-pub fn save_tags(snapshot: &TagsSnapshot) {
-    let path = match tags_cache_path() {
-        Some(path) => path,
-        None => return,
+/* Returns what was written: the tags of this window together with what other windows changed
+since it last read them. */
+pub fn save_tags(ours: TagsSnapshot) -> TagsSnapshot {
+    let Some(path) = tags_cache_path() else {
+        return ours;
     };
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
-    if let Ok(data) = postcard::to_allocvec(snapshot) {
-        let _ = write_atomically(&path, &data);
+    let Ok(mut known) = KNOWN_TAGS.lock() else {
+        return ours;
+    };
+    let on_disk = load_or_migrate_bincode_to_postcard::<TagsSnapshot>(&path);
+    let merged = match (known.as_ref(), on_disk) {
+        (Some(known), Some(on_disk)) => merged_tags(known, ours, on_disk),
+        (None, Some(on_disk)) => merged_tags(&TagsSnapshot::default(), ours, on_disk),
+        (_, None) => ours,
+    };
+    store(&path, &merged);
+    *known = Some(merged.clone());
+    merged
+}
+
+impl Default for TagsSnapshot {
+    fn default() -> Self {
+        Self {
+            version: default_tags_version(),
+            next_group_id: default_next_tag_group_id(),
+            groups: Vec::new(),
+        }
+    }
+}
+
+/* Does to the tags on disk what this window did to those it knew. */
+fn merged_tags(known: &TagsSnapshot, ours: TagsSnapshot, on_disk: TagsSnapshot) -> TagsSnapshot {
+    let mut merged = on_disk;
+    merged.next_group_id = merged.next_group_id.max(ours.next_group_id);
+    merged.groups.retain(|group| {
+        let was_known = known.groups.iter().any(|other| other.id == group.id);
+        !was_known || ours.groups.iter().any(|other| other.id == group.id)
+    });
+    for mut group in ours.groups {
+        let before = known.groups.iter().find(|other| other.id == group.id);
+        let there = merged.groups.iter().position(|other| match before {
+            Some(_) => other.id == group.id,
+            None => other.name == group.name,
+        });
+        match (before, there) {
+            (Some(before), Some(at)) => {
+                let target = &mut merged.groups[at];
+                if group.name != before.name {
+                    target.name = group.name;
+                }
+                if group.color != before.color {
+                    target.color = group.color;
+                }
+                /* The order of the items can be ours as well. */
+                if target.items == before.items {
+                    target.items = group.items;
+                    continue;
+                }
+                target
+                    .items
+                    .retain(|item| group.items.contains(item) || !before.items.contains(item));
+                group.items.retain(|item| !before.items.contains(item));
+                add_missing(&mut target.items, group.items);
+            }
+            (None, Some(at)) => add_missing(&mut merged.groups[at].items, group.items),
+            /* Removed in another window, and nothing was added to it here since. */
+            (Some(before), None) if *before == group => {}
+            (_, None) => {
+                if merged.groups.iter().any(|other| other.id == group.id) {
+                    group.id = merged.next_group_id;
+                    merged.next_group_id += 1;
+                }
+                merged.groups.push(group);
+            }
+        }
+    }
+    merged
+}
+
+fn add_missing(items: &mut Vec<PathBuf>, new: Vec<PathBuf>) {
+    for item in new {
+        if !items.contains(&item) {
+            items.push(item);
+        }
     }
 }
 
 pub fn load_windows_size_mode_on_start() -> WindowSizeMode {
-    let path = match settings_cache_path() {
-        Some(path) => path,
-        None => return WindowSizeMode::default(),
-    };
-
-    let snapshot =
-        load_or_migrate_bincode_to_postcard::<AppSettingsSnapshot>(&path).or_else(|| {
-            load_or_migrate_bincode_to_postcard::<LegacyAppSettingsSnapshot>(&path).map(Into::into)
-        });
-
-    let snapshot = match snapshot {
-        Some(s) => s,
-        None => return WindowSizeMode::default(),
-    };
-
-    snapshot.window_size_mode.migrated()
+    load_settings_snapshot()
+        .map(|snapshot| snapshot.window_size_mode.migrated())
+        .unwrap_or_default()
 }
 
 fn load_settings_snapshot() -> Option<AppSettingsSnapshot> {
@@ -627,13 +706,10 @@ pub fn load_app_settings() -> (
     Vec<DirectorySettingsSnapshot>,
     Vec<String>,
 ) {
-    let default_path = PathBuf::from(MY_PC_PATH);
-    let snapshot = load_settings_snapshot();
-
-    let snapshot = match snapshot {
-        Some(s) => s,
-        None => return default_app_settings(default_path),
-    };
+    let snapshot = load_settings_snapshot().unwrap_or_default();
+    if let Ok(mut known) = KNOWN_SETTINGS.lock() {
+        known.get_or_insert_with(|| snapshot.clone());
+    }
 
     (
         snapshot.folder_scanning_enabled,
@@ -642,7 +718,9 @@ pub fn load_app_settings() -> (
         snapshot.windows_context_menu_enabled,
         snapshot.extra_actions_bar,
         snapshot.window_size_mode.migrated(),
-        snapshot.start_path.unwrap_or(default_path),
+        snapshot
+            .start_path
+            .unwrap_or_else(|| PathBuf::from(MY_PC_PATH)),
         snapshot.theme,
         snapshot.pinned_tabs,
         snapshot.remember_open_tabs,
@@ -664,62 +742,95 @@ pub fn load_app_settings() -> (
     )
 }
 
-fn default_app_settings(
-    default_path: PathBuf,
-) -> (
-    bool,
-    bool,
-    bool,
-    bool,
-    bool,
-    WindowSizeMode,
-    PathBuf,
-    Option<String>,
-    Vec<PathBuf>,
-    bool,
-    Vec<PathBuf>,
-    Option<PathBuf>,
-    bool,
-    crate::gui::utils::SortColumn,
-    bool,
-    String,
-    DateStyle,
-    Vec<ItemViewerHeaderColumn>,
-    Vec<ItemViewerHeaderColumn>,
-    Vec<ItemViewerHeaderColumn>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<DirectorySettingsSnapshot>,
-    Vec<String>,
-) {
-    (
-        true,
-        true,
-        true,
-        false,
-        false,
-        WindowSizeMode::default(),
-        default_path,
-        None,
-        Vec::new(),
-        false,
-        Vec::new(),
-        None,
-        false,
-        crate::gui::utils::SortColumn::Name,
-        true,
-        default_language(),
-        DateStyle::default(),
-        default_item_viewer_file_column_order(),
-        default_item_viewer_drive_column_order(),
-        default_recycle_bin_column_order(),
-        default_item_viewer_file_column_size(),
-        default_item_viewer_drive_column_size(),
-        default_recycle_bin_column_size(),
-        Vec::new(),
-        crate::gui::windows::settings::default_hotkey_values(),
-    )
+impl Default for AppSettingsSnapshot {
+    fn default() -> Self {
+        Self {
+            folder_scanning_enabled: true,
+            show_hidden_files_folders: default_show_hidden_files_folders(),
+            show_item_viewer_icons: default_show_item_viewer_icons(),
+            windows_context_menu_enabled: false,
+            extra_actions_bar: false,
+            window_size_mode: WindowSizeMode::default(),
+            start_path: Some(PathBuf::from(MY_PC_PATH)),
+            theme: None,
+            pinned_tabs: Vec::new(),
+            remember_open_tabs: false,
+            unremembered_tabs: Vec::new(),
+            remembered_active_tab: None,
+            time_format_24h: false,
+            date_style: DateStyle::default(),
+            sort_column: default_sort_column(),
+            sort_ascending: true,
+            language: default_language(),
+            item_viewer_file_column_order: default_item_viewer_file_column_order(),
+            item_viewer_drive_column_order: default_item_viewer_drive_column_order(),
+            recycle_bin_column_order: default_recycle_bin_column_order(),
+            item_viewer_file_column_sizes: default_item_viewer_file_column_size(),
+            item_viewer_drive_column_sizes: default_item_viewer_drive_column_size(),
+            recycle_bin_column_sizes: default_recycle_bin_column_size(),
+            directory_settings: Vec::new(),
+            hotkey_values: crate::gui::windows::settings::default_hotkey_values(),
+        }
+    }
+}
+
+/* The settings as this window last read or wrote them. */
+static KNOWN_SETTINGS: Mutex<Option<AppSettingsSnapshot>> = Mutex::new(None);
+
+/* Several windows share the file. What this window did not change since it last read or wrote
+it is taken from the disk, so that no window undoes what was set in another one. */
+fn merged_settings(
+    known: &AppSettingsSnapshot,
+    ours: AppSettingsSnapshot,
+    mut on_disk: AppSettingsSnapshot,
+) -> AppSettingsSnapshot {
+    macro_rules! take_changed {
+        ($($field:ident),* $(,)?) => {
+            $(if ours.$field != known.$field {
+                on_disk.$field = ours.$field;
+            })*
+        };
+    }
+    /* The tabs to come back to are those of the window that was used last. */
+    if ours.remember_open_tabs {
+        on_disk.pinned_tabs = ours.pinned_tabs;
+        on_disk.remembered_active_tab = ours.remembered_active_tab;
+    } else {
+        take_changed!(pinned_tabs, remembered_active_tab);
+    }
+    take_changed!(
+        folder_scanning_enabled,
+        show_hidden_files_folders,
+        show_item_viewer_icons,
+        windows_context_menu_enabled,
+        extra_actions_bar,
+        window_size_mode,
+        start_path,
+        theme,
+        remember_open_tabs,
+        unremembered_tabs,
+        time_format_24h,
+        date_style,
+        sort_column,
+        sort_ascending,
+        language,
+        item_viewer_file_column_order,
+        item_viewer_drive_column_order,
+        recycle_bin_column_order,
+        item_viewer_file_column_sizes,
+        item_viewer_drive_column_sizes,
+        recycle_bin_column_sizes,
+        hotkey_values,
+    );
+    /* The caller has done the same for the views, folder by folder. */
+    on_disk.directory_settings = ours.directory_settings;
+    on_disk
+}
+
+fn store_settings(snapshot: &AppSettingsSnapshot) {
+    if let Some(path) = settings_cache_path() {
+        store(&path, snapshot);
+    }
 }
 
 pub fn save_app_settings(
@@ -749,11 +860,6 @@ pub fn save_app_settings(
     directory_settings: &[DirectorySettingsSnapshot],
     hotkey_values: &[String],
 ) {
-    let path = match settings_cache_path() {
-        Some(path) => path,
-        None => return,
-    };
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
     let snapshot = AppSettingsSnapshot {
         folder_scanning_enabled,
         show_hidden_files_folders,
@@ -781,75 +887,29 @@ pub fn save_app_settings(
         directory_settings: directory_settings.to_vec(),
         hotkey_values: hotkey_values.to_vec(),
     };
-    if let Ok(data) = postcard::to_allocvec(&snapshot) {
-        let _ = write_atomically(&path, &data);
-    }
+    let Ok(mut known) = KNOWN_SETTINGS.lock() else {
+        return;
+    };
+    let merged = match (known.as_ref(), load_settings_snapshot()) {
+        (Some(known), Some(on_disk)) => merged_settings(known, snapshot.clone(), on_disk),
+        _ => snapshot.clone(),
+    };
+    *known = Some(snapshot);
+    store_settings(&merged);
 }
 
 /* The size a window had when it was last closed, among the other settings on disk. */
 pub fn save_window_size(width: f32, height: f32) {
-    let (
-        folder_scanning_enabled,
-        show_hidden_files_folders,
-        show_item_viewer_icons,
-        windows_context_menu_enabled,
-        extra_actions_bar,
-        _,
-        start_path,
-        saved_theme,
-        pinned_tabs,
-        remember_open_tabs,
-        unremembered_tabs,
-        remembered_active_tab,
-        time_format_24h,
-        sort_column,
-        sort_ascending,
-        _language,
-        date_style,
-        item_viewer_file_column_order,
-        item_viewer_drive_column_order,
-        recycle_bin_column_order,
-        item_viewer_file_column_sizes,
-        item_viewer_drive_column_sizes,
-        recycle_bin_column_sizes,
-        directory_settings,
-        hotkey_values,
-    ) = load_app_settings();
-    let window_size_mode = WindowSizeMode::Custom { width, height };
-    save_app_settings(
-        folder_scanning_enabled,
-        show_hidden_files_folders,
-        show_item_viewer_icons,
-        windows_context_menu_enabled,
-        extra_actions_bar,
-        &window_size_mode,
-        &Some(start_path),
-        saved_theme.as_deref(),
-        &pinned_tabs,
-        remember_open_tabs,
-        &unremembered_tabs,
-        remembered_active_tab.as_ref(),
-        time_format_24h,
-        sort_column,
-        sort_ascending,
-        &_language,
-        date_style,
-        &item_viewer_file_column_order,
-        &item_viewer_drive_column_order,
-        &recycle_bin_column_order,
-        &item_viewer_file_column_sizes,
-        &item_viewer_drive_column_sizes,
-        &recycle_bin_column_sizes,
-        &directory_settings,
-        &hotkey_values,
-    );
+    store_settings(&AppSettingsSnapshot {
+        window_size_mode: WindowSizeMode::Custom { width, height },
+        ..load_settings_snapshot().unwrap_or_default()
+    });
 }
 
 pub fn load_theme_settings() -> Option<(ThemePalette, ThemePalette)> {
     let path = theme_cache_path()?;
-    if !path.exists() {
-        return None;
-    }
+    /* A file that is not there, or cannot be read just now, is no reason to replace it. */
+    std::fs::read(&path).ok()?;
 
     match load_or_migrate_bincode_to_postcard::<ThemeSettingsSnapshot>(&path) {
         Some(snapshot) if snapshot.version == THEME_VERSION => {
@@ -868,15 +928,12 @@ pub fn save_theme_settings(light: &ThemePalette, dark: &ThemePalette) {
         Some(path) => path,
         None => return,
     };
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
     let snapshot = ThemeSettingsSnapshot {
         version: THEME_VERSION,
         light: light.clone(),
         dark: dark.clone(),
     };
-    if let Ok(data) = postcard::to_allocvec(&snapshot) {
-        let _ = write_atomically(&path, &data);
-    }
+    store(&path, &snapshot);
 }
 
 // Resets theme settings to defaults by deleting the corrupted theme file

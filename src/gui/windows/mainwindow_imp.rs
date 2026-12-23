@@ -3,8 +3,8 @@ use crate::core::fs::FileItem;
 use crate::core::fs::{MY_RECYCLE_BIN_PATH, parallel_directory_scan, scan_dir_async};
 use crate::core::i18n::I18n;
 use crate::core::indexer::{
-    DirectorySettingsSnapshot, WindowSizeMode, load_directory_settings, save_app_settings,
-    save_favorites, save_tags, save_theme_settings,
+    DirectorySettingsSnapshot, WindowSizeMode, load_directory_settings, load_tags,
+    save_app_settings, save_favorites, save_tags, save_theme_settings,
 };
 use crate::core::utils::files::resolve_shortcut_target;
 use crate::core::utils::paths::same_path;
@@ -482,6 +482,9 @@ impl MainWindow {
         );
         self.saved_directory_settings = on_disk;
         crate::gui::windows::containers::grouping::reload_group_choices();
+        if let Some(tags) = load_tags() {
+            self.tags_state.adopt(tags);
+        }
     }
 
     pub(crate) fn save_app_settings_to_disk(&mut self) {
@@ -1247,8 +1250,9 @@ impl MainWindow {
         save_favorites('C', &items);
     }
 
-    pub fn persist_tags(&self) {
-        save_tags(&self.tags_state.to_snapshot());
+    pub fn persist_tags(&mut self) {
+        let saved = save_tags(self.tags_state.to_snapshot());
+        self.tags_state.adopt(saved);
     }
 
     fn move_tagged_paths_to_dir(&mut self, sources: &[PathBuf], target_dir: &Path) -> bool {
