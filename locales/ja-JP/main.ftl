@@ -280,3 +280,12 @@ hotkey_go_to = フォルダー、タブ、コマンドへ移動
 go_to_hint = フォルダー、タブ、コマンドへ移動
 go_to_nothing = 見つかりませんでした
 go_to_open_tab = 開いているタブ
+
+# Box over a resting pointer
+item_info_type = 種類
+item_info_dimensions = 大きさ
+item_info_size = サイズ
+item_info_modified = 更新日時
+item_info_created = 作成日時
+item_info_folders = フォルダー
+item_info_files = ファイル

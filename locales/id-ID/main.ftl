@@ -280,3 +280,12 @@ hotkey_go_to = Buka folder, tab, atau perintah
 go_to_hint = Buka folder, tab, atau perintah
 go_to_nothing = Tidak ada yang ditemukan
 go_to_open_tab = Tab terbuka
+
+# Box over a resting pointer
+item_info_type = Tipe
+item_info_dimensions = Dimensi
+item_info_size = Ukuran
+item_info_modified = Tanggal diubah
+item_info_created = Tanggal dibuat
+item_info_folders = Folder
+item_info_files = File

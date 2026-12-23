@@ -11,6 +11,7 @@ pub mod i18n;
 #[cfg_attr(not(windows), path = "linux/icons.rs")]
 pub mod icons;
 pub mod indexer;
+pub mod item_info;
 pub mod launch;
 #[cfg(windows)]
 pub mod nvidia_profile;

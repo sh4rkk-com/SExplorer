@@ -636,6 +636,11 @@ pub fn draw_item_viewer(
                         }
 
                         let row_resp = row.response();
+                        if !drag_state.active && !is_drive_view && rename_state.is_none() {
+                            crate::gui::windows::containers::item_tooltip::show_item_tooltip(
+                                &row_resp, file, None, i18n,
+                            );
+                        }
                         let name_rect = |ctx: &egui::Context, cell| {
                             name_text_rect(
                                 ctx,

@@ -437,3 +437,10 @@ fn recycle_original_directory_key() -> &'static PROPERTYKEY {
         key
     })
 }
+
+pub fn is_hidden_path(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0)
+}

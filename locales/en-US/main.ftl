@@ -280,3 +280,12 @@ hotkey_go_to = Go to a folder, tab or command
 go_to_hint = Go to a folder, tab or command
 go_to_nothing = Nothing found
 go_to_open_tab = Open tab
+
+# Box over a resting pointer
+item_info_type = Type
+item_info_dimensions = Dimensions
+item_info_size = Size
+item_info_modified = Date modified
+item_info_created = Date created
+item_info_folders = Folders
+item_info_files = Files

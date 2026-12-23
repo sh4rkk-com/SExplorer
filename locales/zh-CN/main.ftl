@@ -280,3 +280,12 @@ hotkey_go_to = 转到文件夹、标签页或命令
 go_to_hint = 转到文件夹、标签页或命令
 go_to_nothing = 未找到任何内容
 go_to_open_tab = 打开的标签页
+
+# Box over a resting pointer
+item_info_type = 类型
+item_info_dimensions = 分辨率
+item_info_size = 大小
+item_info_modified = 修改日期
+item_info_created = 创建日期
+item_info_folders = 文件夹
+item_info_files = 文件

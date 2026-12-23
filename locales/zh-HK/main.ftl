@@ -280,3 +280,12 @@ hotkey_go_to = 移至資料夾、索引標籤或命令
 go_to_hint = 移至資料夾、索引標籤或命令
 go_to_nothing = 找不到任何項目
 go_to_open_tab = 開啟的索引標籤
+
+# Box over a resting pointer
+item_info_type = 類型
+item_info_dimensions = 尺寸
+item_info_size = 大小
+item_info_modified = 修改日期
+item_info_created = 建立日期
+item_info_folders = 資料夾
+item_info_files = 檔案
