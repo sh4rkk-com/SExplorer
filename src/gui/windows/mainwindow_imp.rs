@@ -1732,7 +1732,7 @@ impl MainWindow {
                 SettingsAction::SaveViewOptions => self.save_full_path_choice(),
                 SettingsAction::CustomizeTheme => {
                     self.settings_window.close();
-                    self.theme_customizer.open = true;
+                    self.theme_customizer.open_on(self.theme);
                 }
                 SettingsAction::CheckForUpdates => {
                     self.settings_window.close();
@@ -1768,7 +1768,9 @@ impl MainWindow {
     }
 
     pub fn handle_draw_about_window(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
-        draw_about_window(&mut self.i18n, ctx, &mut self.about_window, palette);
+        if let Some(url) = draw_about_window(&self.i18n, ctx, &mut self.about_window, palette) {
+            native_ops::open_url(url);
+        }
     }
 
     pub fn handle_draw_update_window(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
@@ -2309,7 +2311,7 @@ impl MainWindow {
             }
 
             if action.customize_theme {
-                self.theme_customizer.open = true;
+                self.theme_customizer.open_on(self.theme);
             }
 
             if action.open_settings {
@@ -3536,51 +3538,6 @@ pub fn handle_draw_customizetheme_window(
 
                 if mode == current_mode {
                     *theme_dirty = true;
-                }
-            }
-            ThemeCustomizerAction::ExportTheme(mode) => {
-                let palette_to_export = match mode {
-                    ThemeMode::Dark => &theme_customizer.dark_palette,
-                    ThemeMode::Light => &theme_customizer.light_palette,
-                };
-
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Theme JSON", &["json"])
-                    .set_file_name(match mode {
-                        ThemeMode::Dark => "eden_theme_dark.json",
-                        ThemeMode::Light => "eden_theme_light.json",
-                    })
-                    .save_file()
-                {
-                    if let Ok(json) = serde_json::to_string_pretty(palette_to_export) {
-                        let _ = std::fs::write(path, json);
-                    }
-                }
-            }
-            ThemeCustomizerAction::ImportTheme(mode) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Theme JSON", &["json"])
-                    .pick_file()
-                {
-                    if let Ok(json) = std::fs::read_to_string(path) {
-                        if let Ok(imported) = serde_json::from_str::<ThemePalette>(&json) {
-                            match mode {
-                                ThemeMode::Dark => theme_customizer.dark_palette = imported.clone(),
-                                ThemeMode::Light => {
-                                    theme_customizer.light_palette = imported.clone()
-                                }
-                            }
-                            set_palette(mode, imported);
-                            save_theme_settings(
-                                &theme_customizer.light_palette,
-                                &theme_customizer.dark_palette,
-                            );
-
-                            if mode == current_mode {
-                                *theme_dirty = true;
-                            }
-                        }
-                    }
                 }
             }
         }

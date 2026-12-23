@@ -2,8 +2,6 @@
 pub enum ThemeCustomizerAction {
     ThemeUpdated(crate::gui::theme::ThemeMode),
     ResetToDefaults(crate::gui::theme::ThemeMode),
-    ExportTheme(crate::gui::theme::ThemeMode),
-    ImportTheme(crate::gui::theme::ThemeMode),
 }
 
 #[derive(Clone, Debug)]

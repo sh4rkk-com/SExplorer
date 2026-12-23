@@ -2,7 +2,7 @@ use crate::core::utils::colors::drive_usage_color;
 use crate::core::utils::text::apply_eden_text_overrides;
 use crate::gui::explorer_style::{self as xs, ExplorerColors};
 use crate::gui::icon_system::{AppIcon, StyledIcon, paint_icon};
-use crate::gui::theme::{ThemePalette, readable_on};
+use crate::gui::theme::{ThemePalette, error_color, readable_on};
 use crate::gui::windows::windowsoverrides::{
     CAPTION_BUTTON_HEIGHT, CAPTION_BUTTON_WIDTH, clamp_dialog_size,
 };
@@ -483,7 +483,7 @@ fn page_style(ui: &mut Ui, palette: &ThemePalette, c: &ExplorerColors) {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
         state.bg_stroke = Stroke::new(1.0, edge);
-        state.fg_stroke.color = palette.text_normal;
+        state.fg_stroke.color = c.text;
         state.corner_radius = CornerRadius::same(palette.medium_radius);
         state.expansion = 0.0;
     }
@@ -530,7 +530,7 @@ pub fn show_page(
                 ui,
                 title,
                 FontId::new(palette.text_size + 4.0, xs::semibold_family(ctx)),
-                palette.text_header_section,
+                c.text,
                 cross.left() - bar.left() - PAGE_MARGIN,
             );
             ui.painter().galley(
@@ -539,7 +539,7 @@ pub fn show_page(
                     bar.center().y - title.size().y / 2.0,
                 ),
                 title,
-                palette.text_header_section,
+                c.text,
             );
             let resp = ui.interact(cross, ui.id().with("close"), Sense::click());
             resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Close"));
@@ -596,7 +596,7 @@ pub fn page_tabs<T: Copy + PartialEq>(
         ui.spacing_mut().item_spacing = vec2(2.0 * TAB_PADDING + 4.0, 4.0);
         for (tab, label) in tabs {
             let color = if *tab == open {
-                palette.text_header_section
+                c.text
             } else {
                 c.text_secondary
             };
@@ -633,26 +633,53 @@ pub fn page_tabs<T: Copy + PartialEq>(
 }
 
 pub fn page_heading(ui: &mut Ui, palette: &ThemePalette, text: &str) {
+    let c = page_colors(ui.ctx());
     let family = xs::semibold_family(ui.ctx());
     ui.add(
         Label::new(
             RichText::new(text)
                 .font(FontId::new(palette.text_size + 1.0, family))
-                .color(palette.text_header_section),
+                .color(c.text),
         )
         .wrap(),
     );
 }
 
 pub fn page_text(ui: &mut Ui, palette: &ThemePalette, text: &str) -> Response {
-    ui.add(
-        Label::new(
-            RichText::new(text)
-                .size(palette.text_size)
-                .color(palette.text_normal),
-        )
-        .wrap(),
-    )
+    let c = page_colors(ui.ctx());
+    ui.add(Label::new(RichText::new(text).size(palette.text_size).color(c.text)).wrap())
+}
+
+/* Smaller print below a text. */
+pub fn page_note(ui: &mut Ui, palette: &ThemePalette, text: &str) {
+    let color = page_colors(ui.ctx()).text_secondary;
+    let size = (palette.text_size - 0.5).max(8.0);
+    ui.add(Label::new(RichText::new(text).size(size).color(color)).wrap());
+}
+
+/* One line; the whole story is in its tooltip. */
+pub fn page_problem(ui: &mut Ui, palette: &ThemePalette, text: &str, details: &str) {
+    let color = error_color(ui.visuals().dark_mode);
+    let text = RichText::new(text).size(palette.text_size).color(color);
+    ui.add(Label::new(text).truncate()).on_hover_text(details);
+}
+
+pub fn page_link(ui: &mut Ui, palette: &ThemePalette, text: &str) -> Response {
+    let color = page_colors(ui.ctx()).input_focus_line;
+    let text = RichText::new(text).size(palette.text_size).color(color);
+    ui.add(Link::new(text))
+}
+
+/* The button shows the colour, and opens a picker for it. */
+pub fn page_color(ui: &mut Ui, color: &mut Color32) -> bool {
+    ui.spacing_mut().interact_size.x = 48.0;
+    let mut chosen = *color;
+    let changed = rgba_color_edit_button(ui, &mut chosen).changed();
+    /* The picker works in other units, which must not alter a colour nobody touched. */
+    if changed {
+        *color = chosen;
+    }
+    changed
 }
 
 pub fn page_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
@@ -682,7 +709,7 @@ fn card_row(
         ui.painter()
             .layout(text.to_owned(), FontId::proportional(size), color, room)
     };
-    let label = layout(label, palette.text_size, palette.text_normal);
+    let label = layout(label, palette.text_size, c.text);
     let detail = (!detail.is_empty())
         .then(|| layout(detail, (palette.text_size - 0.5).max(8.0), c.text_secondary));
     let text_height = label.size().y + detail.as_ref().map_or(0.0, |text| text.size().y + 2.0);
@@ -697,7 +724,7 @@ fn card_row(
         rect.center().y - text_height / 2.0,
     );
     let below = label.size().y + 2.0;
-    ui.painter().galley(at, label, palette.text_normal);
+    ui.painter().galley(at, label, c.text);
     if let Some(detail) = detail {
         at.y += below;
         ui.painter().galley(at, detail, c.text_secondary);
@@ -761,7 +788,7 @@ pub fn page_toggle(ui: &mut Ui, palette: &ThemePalette, text: (&str, &str), on: 
         ui.painter().rect_stroke(
             rect.expand(3.0),
             radius + 3.0,
-            Stroke::new(1.0, palette.text_normal),
+            Stroke::new(1.0, c.text),
             StrokeKind::Outside,
         );
     }

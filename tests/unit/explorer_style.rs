@@ -1,5 +1,9 @@
-use super::{density_for, double_clicked, nav_pane_width_from};
-use eframe::egui;
+use super::{
+    DENSITY_COMPACT, DENSITY_NORMAL, TAB_HEIGHT, base_colors, colors_with, density_for,
+    density_with, double_clicked, nav_pane_width_from, tab_icon_size,
+};
+use crate::gui::theme::{OwnLook, contrast};
+use eframe::egui::{self, Color32};
 
 #[test]
 fn compact_view_tightens_every_list() {
@@ -63,4 +67,65 @@ fn a_double_click_counts_once_also_right_after_a_click_elsewhere() {
     assert_eq!(double_clicks(&[(1.0, top), (1.15, top)]), 1);
     assert_eq!(double_clicks(&[(1.0, bottom), (1.15, top), (1.3, top)]), 1);
     assert_eq!(double_clicks(&[(1.0, top), (1.15, top), (1.3, top)]), 1);
+}
+
+#[test]
+fn a_look_of_the_users_own_replaces_only_what_was_chosen() {
+    for dark in [true, false] {
+        let plain = format!("{:?}", base_colors(dark));
+        let same = colors_with(base_colors(dark), &OwnLook::default());
+        assert_eq!(format!("{same:?}"), plain);
+        let look = OwnLook {
+            border: Some(Color32::RED),
+            ..OwnLook::default()
+        };
+        let c = colors_with(base_colors(dark), &look);
+        assert_eq!(c.divider, Color32::RED);
+        assert_eq!(c.hover, base_colors(dark).hover);
+        assert_eq!(c.accent, base_colors(dark).accent);
+    }
+}
+
+#[test]
+fn text_stays_readable_on_every_row_colour() {
+    for color in [Color32::WHITE, Color32::BLACK, Color32::RED, Color32::GREEN] {
+        for dark in [true, false] {
+            let look = OwnLook {
+                hover: Some(color),
+                selected: Some(color),
+                ..OwnLook::default()
+            };
+            let c = colors_with(base_colors(dark), &look);
+            for fill in [
+                c.hover,
+                c.row_selected,
+                c.row_selected_hover,
+                c.nav_selected,
+            ] {
+                assert!(contrast(fill, c.text) >= 4.4, "{color:?} {fill:?} {dark}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_grow_with_larger_letters_and_icons() {
+    let plain = density_with(DENSITY_NORMAL, &OwnLook::default());
+    assert_eq!(plain.details_row, DENSITY_NORMAL.details_row);
+    assert_eq!(plain.nav_row, DENSITY_NORMAL.nav_row);
+    let look = OwnLook {
+        text_size: Some(24.0),
+        sidebar_icon_size: Some(32.0),
+        more_row_height: 4.0,
+        ..OwnLook::default()
+    };
+    let large = density_with(DENSITY_COMPACT, &look);
+    assert!(large.details_row >= 24.0 * 1.34 + 4.0);
+    assert!(large.nav_row >= 36.0);
+    assert!(
+        tab_icon_size(&OwnLook {
+            tab_icon_size: Some(32.0),
+            ..look
+        }) < TAB_HEIGHT
+    );
 }

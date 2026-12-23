@@ -1,4 +1,5 @@
 use crate::core::i18n::I18n;
+use crate::core::utils::widgets::{page_button, page_note, page_text, show_page};
 use crate::gui::theme::ThemePalette;
 use crate::gui::windows::containers::structs::{UpdateCheckStatus, UpdateInfo, UpdateWindow};
 use eframe::egui;
@@ -9,6 +10,8 @@ use std::time::Duration;
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/sh4rkk-com/SExplorer/releases/latest";
+
+const LONGEST_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Deserialize)]
 struct GithubRelease {
@@ -58,6 +61,7 @@ fn fetch_latest_release() -> Result<GithubRelease, String> {
     ureq::get(LATEST_RELEASE_API)
         .set("Accept", "application/vnd.github+json")
         .set("User-Agent", "SExplorer")
+        .timeout(LONGEST_WAIT)
         .call()
         .map_err(|error| error.to_string())?
         .into_json::<GithubRelease>()
@@ -93,55 +97,50 @@ pub fn draw_update_window(
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 
-    let mut should_close = false;
     let mut download_url = None;
-
-    egui::Window::new(i18n.tr("check_for_updates"))
-        .collapsible(false)
-        .resizable(false)
-        .fixed_size([380.0, 180.0])
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .frame(
-            egui::Frame::popup(&ctx.style_of(ctx.theme()))
-                .corner_radius(egui::CornerRadius::same(8)),
-        )
-        .show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
+    let mut again = false;
+    let mut close = false;
+    let frame = ("update_page", 380.0, None);
+    let closed = show_page(ctx, palette, &i18n.tr("check_for_updates"), frame, |ui| {
+        let mut main = None;
+        match &settings.status {
+            UpdateCheckStatus::Idle | UpdateCheckStatus::Checking => {
+                page_text(ui, palette, &i18n.tr("update_checking"));
+            }
+            UpdateCheckStatus::UpToDate { version } => {
+                let text = format!("{} ({version})", i18n.tr("update_up_to_date"));
+                page_text(ui, palette, &text);
+            }
+            UpdateCheckStatus::UpdateAvailable(info) => {
+                let text = format!("{}: {}", i18n.tr("update_available"), info.version);
+                page_text(ui, palette, &text);
+                main = Some("update_download_now");
+            }
+            UpdateCheckStatus::Failed(error) => {
+                page_text(ui, palette, &i18n.tr("update_check_failed"));
+                page_note(ui, palette, error);
+                main = Some("update_try_again");
+            }
+        }
+        ui.add_space(8.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            close = page_button(ui, palette, &i18n.tr("update_close"), false).clicked();
+            let Some(label) = main else {
+                return;
+            };
+            if page_button(ui, palette, &i18n.tr(label), true).clicked() {
                 match &settings.status {
-                    UpdateCheckStatus::Idle | UpdateCheckStatus::Checking => {
-                        ui.label(i18n.tr("update_checking"));
-                    }
-                    UpdateCheckStatus::UpToDate { version } => {
-                        ui.label(format!("{} ({version})", i18n.tr("update_up_to_date")));
-                    }
                     UpdateCheckStatus::UpdateAvailable(info) => {
-                        ui.label(format!("{}: {}", i18n.tr("update_available"), info.version));
-                        ui.add_space(12.0);
-                        if ui.button(i18n.tr("update_download_now")).clicked() {
-                            download_url = Some(info.release_url.clone());
-                        }
+                        download_url = Some(info.release_url.clone());
                     }
-                    UpdateCheckStatus::Failed(error) => {
-                        ui.label(i18n.tr("update_check_failed"));
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(error)
-                                .small()
-                                .color(palette.text_normal),
-                        );
-                    }
+                    _ => again = true,
                 }
-
-                ui.add_space(16.0);
-                if ui.button(i18n.tr("update_close")).clicked() {
-                    should_close = true;
-                }
-            });
+            }
         });
-
-    if should_close {
-        settings.open = false;
+    });
+    settings.open = !(closed || close);
+    if again {
+        start_update_check(settings);
     }
-
     download_url
 }

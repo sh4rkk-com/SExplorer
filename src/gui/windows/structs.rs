@@ -4,6 +4,7 @@ use crate::gui::theme::{ThemeMode, ThemePalette};
 use crate::gui::utils::SortColumn;
 use crate::gui::windows::containers::enums::ItemViewerHeaderColumn;
 use crate::gui::windows::containers::structs::FavoriteItem;
+use crate::gui::windows::customizetheme::ThemeFile;
 use crate::gui::windows::settings::HotkeyRefusal;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -19,6 +20,24 @@ pub struct ThemeCustomizer {
     pub selected_mode: ThemeMode,
     pub light_palette: ThemePalette,
     pub dark_palette: ThemePalette,
+    /* A theme file being chosen, read or written by another thread. */
+    pub file: Option<std::sync::mpsc::Receiver<ThemeFile>>,
+    pub problem: Option<String>,
+}
+
+impl ThemeCustomizer {
+    pub fn open_on(&mut self, mode: ThemeMode) {
+        self.open = true;
+        self.selected_mode = mode;
+        self.problem = None;
+    }
+
+    pub fn palette_mut(&mut self, mode: ThemeMode) -> &mut ThemePalette {
+        match mode {
+            ThemeMode::Dark => &mut self.dark_palette,
+            ThemeMode::Light => &mut self.light_palette,
+        }
+    }
 }
 
 impl Default for ThemeCustomizer {
@@ -28,6 +47,8 @@ impl Default for ThemeCustomizer {
             selected_mode: ThemeMode::Dark,
             light_palette: crate::gui::theme::get_palette(ThemeMode::Light),
             dark_palette: crate::gui::theme::get_palette(ThemeMode::Dark),
+            file: None,
+            problem: None,
         }
     }
 }

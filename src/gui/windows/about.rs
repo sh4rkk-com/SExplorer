@@ -1,144 +1,59 @@
 use crate::core::i18n::I18n;
+use crate::core::utils::widgets::{
+    page_button, page_card, page_heading, page_link, page_row, page_text, show_page,
+};
 use crate::gui::theme::ThemePalette;
 use crate::gui::windows::structs::AboutWindow;
-use crate::gui::windows::windowsoverrides::clamp_dialog_size;
 use eframe::egui;
-use egui::FontId;
 
+const REPOSITORY: &str = "https://github.com/sh4rkk-com/SExplorer";
+const ORIGIN: &str = "https://github.com/mtucciarone/EdenExplorer";
+const VALUE_WIDTH: f32 = 270.0;
+
+/* Gives back the address of a link that was clicked. */
 pub fn draw_about_window(
     i18n: &I18n,
     ctx: &egui::Context,
     settings: &mut AboutWindow,
     palette: &ThemePalette,
-) {
+) -> Option<&'static str> {
     if !settings.open {
-        return;
+        return None;
     }
-
-    let mut should_close = false;
-
-    // 🌑 Dark background overlay (modal effect); clicking it dismisses the window
-    let modal_bg_clicked = egui::Area::new(egui::Id::new("about_modal_bg"))
-        .order(egui::Order::Middle)
-        .interactable(true)
-        .show(ctx, |ui| {
-            let rect = ctx.content_rect();
-            ui.painter()
-                .rect_filled(rect, 0.0, palette.modal_background_effect_color);
-            ui.interact(
-                rect,
-                ui.id().with("about_modal_bg_click"),
-                egui::Sense::click(),
-            )
-            .clicked()
-        })
-        .inner;
-
-    if modal_bg_clicked || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        should_close = true;
-    }
-
-    egui::Window::new(i18n.tr("about"))
-        .collapsible(false)
-        .resizable(false)
-        .fixed_size(clamp_dialog_size([400.0, 400.0], ctx.content_rect().size()))
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .frame(
-            egui::Frame::popup(&ctx.style_of(ctx.theme()))
-                .corner_radius(egui::CornerRadius::same(palette.large_radius)),
-        )
-        .show(ctx, |ui| {
-            // 🎯 Smaller font override (fix giant UI)
-            let mut style = (**ui.style()).clone();
-
-            style.text_styles = [
-                (egui::TextStyle::Heading, egui::FontId::proportional(14.0)),
-                (
-                    egui::TextStyle::Body,
-                    egui::FontId::proportional(palette.text_size),
-                ),
-                (
-                    egui::TextStyle::Button,
-                    egui::FontId::proportional(palette.text_size),
-                ),
-                (
-                    egui::TextStyle::Small,
-                    egui::FontId::proportional(palette.text_size),
-                ),
-            ]
-            .into();
-
-            ui.set_style(style);
-
-            ui.set_width(ui.available_width());
-
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width());
-
-                let font_id = FontId::new(palette.text_size, egui::FontFamily::Proportional);
-
-                ui.label(
-                    egui::RichText::new(&i18n.tr("about_description"))
-                        .font(font_id.clone())
-                        .size(palette.text_size)
-                        .color(palette.text_normal),
-                );
-
-                ui.add_space(8.0);
-
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{}: Matthew Tucciarone (GitHub: mtucciarone)",
-                        &i18n.tr("about_author")
-                    ))
-                    .font(font_id.clone())
-                    .size(palette.text_size)
-                    .color(palette.text_normal),
-                );
-
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{}: https://github.com/mtucciarone/EdenExplorer",
-                        &i18n.tr("about_repo")
-                    ))
-                    .font(font_id.clone())
-                    .size(palette.text_size)
-                    .color(palette.text_normal),
-                );
-
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{}: {}",
-                        &i18n.tr("about_current_version"),
-                        env!("CARGO_PKG_VERSION")
-                    ))
-                    .font(font_id.clone())
-                    .size(palette.text_size)
-                    .color(palette.text_normal),
-                );
-
-                ui.label(
-                    egui::RichText::new(format!("{}: MIT", &i18n.tr("about_license")))
-                        .font(font_id.clone())
-                        .size(palette.text_size)
-                        .color(palette.text_normal),
-                );
-
-                ui.separator();
-
-                // Footer
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(i18n.tr("close")).clicked() {
-                            should_close = true;
-                        }
-                    });
+    let mut clicked = None;
+    let mut close = false;
+    let frame = ("about_page", 460.0, None);
+    let closed = show_page(ctx, palette, &i18n.tr("about"), frame, |ui| {
+        page_heading(ui, palette, "SExplorer");
+        page_text(ui, palette, &i18n.tr("about_description"));
+        ui.add_space(4.0);
+        page_card(ui, |ui| {
+            let mut row = |label: &str, value: &str, link: Option<&'static str>| {
+                page_row(ui, palette, (&i18n.tr(label), ""), VALUE_WIDTH, |ui| {
+                    let Some(link) = link else {
+                        page_text(ui, palette, value);
+                        return;
+                    };
+                    if page_link(ui, palette, value).on_hover_text(link).clicked() {
+                        clicked = Some(link);
+                    }
                 });
-            });
+            };
+            row("about_current_version", env!("CARGO_PKG_VERSION"), None);
+            row("about_repo", "sh4rkk-com/SExplorer", Some(REPOSITORY));
+            row("about_author", "sh4rkk", None);
+            row(
+                "about_based_on",
+                "EdenExplorer (Matthew Tucciarone)",
+                Some(ORIGIN),
+            );
+            row("about_license", "MIT", None);
         });
-
-    // Update the open state based on should_close
-    if should_close {
-        settings.open = false;
-    }
+        ui.add_space(4.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            close = page_button(ui, palette, &i18n.tr("close"), true).clicked();
+        });
+    });
+    settings.open = !(closed || close);
+    clicked
 }

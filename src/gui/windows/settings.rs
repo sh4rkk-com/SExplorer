@@ -661,7 +661,7 @@ fn draw_general_tab(
             current.language = language;
             action = Some(SettingsAction::ApplySettings);
         }
-        let mut turned = |ui: &mut egui::Ui, label: &str, detail: &str, on: &mut bool| {
+        let turned = |ui: &mut egui::Ui, label: &str, detail: &str, on: &mut bool| {
             let detail = if detail.is_empty() {
                 String::new()
             } else {

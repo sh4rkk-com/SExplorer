@@ -1,5 +1,7 @@
 use crate::core::fs::{DateStyle, MY_PC_PATH};
-use crate::gui::theme::{THEME_VERSION, ThemePalette, get_default_palette};
+use crate::gui::theme::{
+    THEME_VERSION, THEME_VERSION_WITHOUT_OUTLINE, ThemePalette, get_default_palette,
+};
 use crate::gui::utils::SortKey;
 use crate::gui::windows::containers::enums::ItemViewerHeaderColumn;
 use crate::gui::windows::containers::structs::{GalleryThumbnailSize, ItemViewerDisplayMode};
@@ -853,6 +855,11 @@ pub fn load_theme_settings() -> Option<(ThemePalette, ThemePalette)> {
 
     match load_or_migrate_bincode_to_postcard::<ThemeSettingsSnapshot>(&path) {
         Some(snapshot) if snapshot.version == THEME_VERSION => {
+            Some((snapshot.light, snapshot.dark))
+        }
+        Some(mut snapshot) if snapshot.version == THEME_VERSION_WITHOUT_OUTLINE => {
+            snapshot.light.active_tab_outline = false;
+            snapshot.dark.active_tab_outline = false;
             Some((snapshot.light, snapshot.dark))
         }
         _ => {
