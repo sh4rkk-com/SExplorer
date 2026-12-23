@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::core::window_family::{self, FloatingWindow, Request, TabHandoff, ViewHandoff};
+use crate::core::window_handle::HWND;
 use crate::gui::explorer_style as xs;
 use crate::gui::windows::containers::explorer_chrome::{TAB_RECTS, TabRects, tab_insertion};
 use crate::gui::windows::containers::structs::{SplitSide, TabState, TabView};
@@ -20,7 +21,6 @@ use crate::gui::windows::mainwindow_imp::{
 };
 use crate::gui::windows::structs::Navigation;
 use crate::gui::windows::windowsoverrides as native;
-use windows::Win32::Foundation::HWND;
 
 /* A tab being pulled out, and where in the tab the mouse holds it. */
 #[derive(Clone, Copy)]

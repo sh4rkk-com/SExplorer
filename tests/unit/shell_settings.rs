@@ -119,6 +119,7 @@ fn the_window_is_light_or_dark_as_windows_app_mode_says() {
     assert!(app_mode_is_light(None));
 }
 
+#[cfg(windows)]
 #[test]
 fn images_use_the_windows_picture_icon_whatever_app_opens_them() {
     use super::windows_picture_icon;

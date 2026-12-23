@@ -1,6 +1,7 @@
 use crate::core::fs::FileItem;
 use crate::core::i18n::I18n;
 use crate::core::icons::IconCache;
+use crate::core::window_handle::HWND;
 use crate::gui::icon_system::AppIcon;
 use crate::gui::theme::ThemePalette;
 use crate::gui::utils::{clickable_icon, draw_object_drag_ghost, rgba_color_edit_button};
@@ -15,7 +16,6 @@ use egui::FontId;
 use egui::ScrollArea;
 use egui::containers::{Popup, PopupCloseBehavior};
 use std::path::PathBuf;
-use windows::Win32::Foundation::HWND;
 
 pub fn draw_tags(
     ui: &mut egui::Ui,

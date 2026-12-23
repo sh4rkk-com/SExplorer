@@ -1,3 +1,6 @@
+#[path = "../common/mod.rs"]
+mod common;
+
 use super::{DropEffect, copy_name_with, drop_effect, sources_outside};
 use std::path::{Path, PathBuf};
 
@@ -37,19 +40,20 @@ fn copy_names_skip_taken_ones() {
 
 #[test]
 fn drops_onto_own_folder_are_ignored() {
-    let dir = Path::new("C:\\Users\\me\\Downloads");
+    let dir = &common::local_path("C:\\Users\\me\\Downloads");
     let sources = vec![
-        PathBuf::from("C:\\Users\\me\\Downloads\\a.png"),
-        PathBuf::from("c:\\users\\ME\\downloads\\b.png"),
-        PathBuf::from("C:\\Users\\me\\Desktop\\c.png"),
-        PathBuf::from("C:\\Users\\me\\Downloads"),
+        common::local_path("C:\\Users\\me\\Downloads\\a.png"),
+        common::retyped("C:\\Users\\me\\Downloads").join("b.png"),
+        common::local_path("C:\\Users\\me\\Desktop\\c.png"),
+        common::local_path("C:\\Users\\me\\Downloads"),
     ];
     assert_eq!(
         sources_outside(&sources, dir),
-        vec![PathBuf::from("C:\\Users\\me\\Desktop\\c.png")]
+        vec![common::local_path("C:\\Users\\me\\Desktop\\c.png")]
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn drops_move_on_the_same_drive_and_copy_across_drives() {
     let a = vec![PathBuf::from("C:\\data\\a.txt")];
@@ -91,23 +95,17 @@ fn drop_modifier_keys_override_the_drive_rule() {
 
 #[test]
 fn drops_that_do_nothing_are_refused() {
-    let folder = vec![PathBuf::from("C:\\data\\photos")];
-    assert_eq!(
-        drop_effect(&folder, Path::new("C:\\data\\photos"), false, false),
-        None
-    );
-    assert_eq!(
-        drop_effect(&folder, Path::new("c:\\DATA\\photos\\2024"), true, false),
-        None
-    );
-    assert_eq!(
-        drop_effect(&folder, Path::new("C:\\data"), false, false),
-        None
-    );
+    let dir = common::Scratch::new("drops");
+    dir.file("data/photos/2024/a.png", "");
+    dir.file("data/photos2/b.png", "");
+    let at = |name: &str| dir.0.join(name.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let folder = vec![at("data").join("photos")];
+    let effect = |target: &str, ctrl: bool| drop_effect(&folder, &at(target), ctrl, false);
+    assert_eq!(effect("data/photos", false), None);
+    assert_eq!(effect("data/photos/2024", true), None);
+    assert_eq!(effect("data", false), None);
     /* A sibling whose name only starts with the folder's name is a valid target. */
-    assert_eq!(
-        drop_effect(&folder, Path::new("C:\\data\\photos2"), false, false),
-        Some(DropEffect::Move)
-    );
-    assert_eq!(drop_effect(&[], Path::new("C:\\data"), false, false), None);
+    assert_eq!(effect("data/photos2", false), Some(DropEffect::Move));
+    assert_eq!(effect("data/photos2", true), Some(DropEffect::Copy));
+    assert_eq!(drop_effect(&[], &at("data"), false, false), None);
 }

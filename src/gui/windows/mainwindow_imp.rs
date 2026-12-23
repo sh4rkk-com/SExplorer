@@ -1,5 +1,5 @@
 use crate::core::drives::{get_drive_infos, is_raw_physical_drive_path};
-use crate::core::fs::{FileItem, get_shell_item_metadata};
+use crate::core::fs::FileItem;
 use crate::core::fs::{MY_RECYCLE_BIN_PATH, parallel_directory_scan, scan_dir_async};
 use crate::core::i18n::I18n;
 use crate::core::indexer::{
@@ -7,6 +7,7 @@ use crate::core::indexer::{
     save_favorites, save_tags, save_theme_settings,
 };
 use crate::core::utils::files::resolve_shortcut_target;
+use crate::core::utils::paths::same_path;
 use crate::gui::MainWindow;
 use crate::gui::theme::{ThemeMode, ThemePalette, get_default_palette, set_palette};
 use crate::gui::utils::{
@@ -27,6 +28,7 @@ use crate::gui::windows::containers::structs::{
 };
 use crate::gui::windows::customizetheme::draw_theme_customizer;
 use crate::gui::windows::enums::{SettingsAction, ThemeCustomizerAction};
+use crate::gui::windows::native_ops;
 use crate::gui::windows::settings::{HOTKEYS, draw_settings_window, hotkey_pressed};
 use crate::gui::windows::structs::{AppSettings, Navigation, ThemeCustomizer};
 use crate::gui::windows::updates::{draw_update_window, start_update_check};
@@ -35,20 +37,11 @@ use crate::gui::windows::windowsoverrides::{mark_clipboard_dirty, save_manual_wi
 use crossbeam_channel::Receiver;
 use crossbeam_channel::{Sender, unbounded};
 use eframe::egui;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{
-    IShellItem, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
-};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE};
-use windows::{Win32::System::Com::*, Win32::UI::Shell::*, core::*};
 
 pub(crate) fn default_column_state(settings: &AppSettings) -> ItemViewerColumnState {
     ItemViewerColumnState::from_saved_orders(
@@ -119,11 +112,14 @@ pub(crate) fn directory_settings_snapshot_for_view(view: &TabView) -> DirectoryS
     }
 }
 
+/* Between copied paths. */
+const LINE_END: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
 pub(crate) fn apply_directory_settings_to_view(view: &mut TabView, settings: &AppSettings) {
     let snapshot = settings
         .directory_settings
         .iter()
-        .find(|entry| paths_equal_ignore_case(&entry.directory, &view.nav.current))
+        .find(|entry| same_path(&entry.directory, &view.nav.current))
         .cloned()
         .unwrap_or_else(|| default_directory_settings_snapshot(view.nav.current.clone(), settings));
     apply_directory_snapshot(view, snapshot);
@@ -179,7 +175,7 @@ pub(crate) fn persist_directory_settings_snapshot(
     let entries = &mut settings.directory_settings;
     let existing = entries
         .iter()
-        .position(|entry| paths_equal_ignore_case(&entry.directory, &snapshot.directory));
+        .position(|entry| same_path(&entry.directory, &snapshot.directory));
 
     if snapshot == default_snapshot {
         return match existing {
@@ -215,7 +211,7 @@ pub(crate) fn merge_directory_settings(
     let find = |entries: &[DirectorySettingsSnapshot], directory: &Path| {
         entries
             .iter()
-            .find(|entry| paths_equal_ignore_case(&entry.directory, directory))
+            .find(|entry| same_path(&entry.directory, directory))
             .cloned()
     };
     let mut merged: Vec<DirectorySettingsSnapshot> = Vec::new();
@@ -255,68 +251,20 @@ pub(crate) fn swap_in_relisted_files(view: &mut TabView, files: Vec<FileItem>) {
 impl Drop for MainWindow {
     fn drop(&mut self) {
         self.cleanup_resources();
+        #[cfg(not(windows))]
+        {
+            crate::core::file_dialogs::set_has_window(false);
+            crate::core::window_family::unregister_window();
+            crate::core::utils::clipboard::hand_over_clipboard();
+        }
     }
 }
 
 impl MainWindow {
     const COLUMN_SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 
-    // Comprehensive validation for submitted filenames
-    // Used when user submits/commits the filename (Enter, create new file/folder)
     fn is_submitted_filename_valid(name: &str) -> bool {
-        if name.is_empty() {
-            return false;
-        }
-
-        if name.len() > 255 {
-            return false;
-        }
-
-        // Cannot be "." or ".."
-        if name == "." || name == ".." {
-            return false;
-        }
-
-        // Cannot start or end with space
-        if name.starts_with(' ') || name.ends_with(' ') {
-            return false;
-        }
-
-        // Cannot end with dot
-        if name.ends_with('.') {
-            return false;
-        }
-
-        // Invalid characters
-        let invalid_chars = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
-        if name.chars().any(|c| invalid_chars.contains(&c)) {
-            return false;
-        }
-
-        // Control characters (0x00–0x1F)
-        if name.chars().any(|c| c < '\u{20}') {
-            return false;
-        }
-
-        // Reserved names (check base name before extension)
-        let reserved_names = [
-            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-        ];
-
-        let base = name.split('.').next().unwrap_or("");
-        let base_upper = base.to_uppercase();
-
-        if reserved_names.contains(&base_upper.as_str()) {
-            return false;
-        }
-
-        // Optional: max length
-        if name.len() > 255 {
-            return false;
-        }
-
-        true
+        native_ops::is_valid_name(name)
     }
 
     pub fn current_nav(&self) -> &Navigation {
@@ -496,9 +444,7 @@ impl MainWindow {
                     .map(|view| (SplitSide::Secondary, view)),
             );
             for (view_side, view) in views {
-                if (index, view_side) != source
-                    && paths_equal_ignore_case(&view.nav.current, &directory)
-                {
+                if (index, view_side) != source && same_path(&view.nav.current, &directory) {
                     adopt_directory_settings(
                         view,
                         &self.settings_window.current_settings,
@@ -694,6 +640,9 @@ impl MainWindow {
                         eprintln!("File operation cancelled: {}", e);
                     } else {
                         eprintln!("File operation failed: {}", e);
+                        /* On Windows the shell has already told. */
+                        #[cfg(not(windows))]
+                        native_ops::tell("The operation could not be completed", &e.to_string());
                     }
                 }
                 self.run_file_op_completion(state.completion);
@@ -753,7 +702,7 @@ impl MainWindow {
                     self.persist_tags();
                 }
                 let pasted = selection_paths_after_paste(&target_dir, &before_entries, &sources);
-                let into_current_folder = paths_equal_ignore_case(
+                let into_current_folder = same_path(
                     &self.active_tab().view(self.focused_split).nav.current,
                     &target_dir,
                 );
@@ -976,6 +925,8 @@ impl MainWindow {
             crate::gui::windows::windowsoverrides::request_repaint,
         ) {
             Ok(watcher) => Some(watcher),
+            /* Home and the like are no folders. */
+            Err(_) if crate::core::launch::is_virtual_path(&current_path) => None,
             Err(error) => {
                 eprintln!(
                     "Failed to watch directory {}: {error}",
@@ -996,7 +947,7 @@ impl MainWindow {
             view.size_rx = Some(size_done_rx);
 
             // Spawn a thread pool to handle folder size requests in parallel
-            let num_threads = num_cpus::get().max(2); // use all available cores
+            let num_threads = num_cpus::get().clamp(2, 8); // more only wait for the same drive
             view.size_threads =
                 calculate_folder_sizes_parallel(size_req_rx, size_done_tx, shutdown, num_threads);
         }
@@ -1029,139 +980,9 @@ impl MainWindow {
     }
 
     pub fn load_recycle_bin_view(&mut self, side: SplitSide) {
-        use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_HIDDEN};
-        use windows::Win32::UI::Shell::{
-            BHID_EnumItems, FOLDERID_RecycleBinFolder, IEnumShellItems, ILFree, ILGetSize,
-            IShellItem, SHCreateItemFromIDList, SHGetIDListFromObject, SHGetKnownFolderIDList,
-            SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
-        };
-
-        let mut recycle_items = Vec::new();
-
-        unsafe {
-            let recycle_pidl = match SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None) {
-                Ok(pidl) => pidl,
-                Err(err) => {
-                    eprintln!("Failed to resolve Recycle Bin: {:?}", err);
-                    return;
-                }
-            };
-
-            let recycle_item: IShellItem = match SHCreateItemFromIDList(recycle_pidl) {
-                Ok(item) => item,
-                Err(err) => {
-                    eprintln!("Failed to open Recycle Bin shell item: {:?}", err);
-                    CoTaskMemFree(Some(recycle_pidl as _));
-                    return;
-                }
-            };
-
-            let enum_items: IEnumShellItems =
-                match recycle_item.BindToHandler(None, &BHID_EnumItems) {
-                    Ok(items) => items,
-                    Err(err) => {
-                        eprintln!("Failed to enumerate Recycle Bin items: {:?}", err);
-                        CoTaskMemFree(Some(recycle_pidl as _));
-                        return;
-                    }
-                };
-
-            loop {
-                let mut fetched_items: [Option<IShellItem>; 1] = [None];
-                if let Err(err) = enum_items.Next(&mut fetched_items, None) {
-                    eprintln!("Failed to read Recycle Bin item: {:?}", err);
-                    break;
-                }
-
-                if fetched_items[0].is_none() {
-                    break;
-                }
-
-                let Some(item) = fetched_items[0].take() else {
-                    continue;
-                };
-
-                let recycle_bin_pidl = match SHGetIDListFromObject(&item) {
-                    Ok(pidl) => {
-                        let pidl_size = ILGetSize(Some(pidl as _)) as usize;
-                        let mut pidl_bytes = vec![0u8; pidl_size];
-                        std::ptr::copy_nonoverlapping(
-                            pidl as *const u8,
-                            pidl_bytes.as_mut_ptr(),
-                            pidl_size,
-                        );
-                        ILFree(Some(pidl as _));
-                        Some(pidl_bytes)
-                    }
-                    Err(err) => {
-                        eprintln!("Failed to capture Recycle Bin PIDL: {:?}", err);
-                        None
-                    }
-                };
-
-                let display_name = item
-                    .GetDisplayName(SIGDN_NORMALDISPLAY)
-                    .ok()
-                    .and_then(|name| {
-                        let text = pwstr_to_string(name);
-                        CoTaskMemFree(Some(name.0 as _));
-                        if text.is_empty() { None } else { Some(text) }
-                    })
-                    .unwrap_or_else(|| "Unknown".to_string());
-
-                let path = item
-                    .GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)
-                    .or_else(|_| item.GetDisplayName(SIGDN_FILESYSPATH))
-                    .ok()
-                    .map(|name| {
-                        let text = pwstr_to_string(name);
-                        CoTaskMemFree(Some(name.0 as _));
-                        text
-                    });
-
-                let Some(path) = path.map(PathBuf::from) else {
-                    continue;
-                };
-
-                let attrs = item.GetAttributes(SFGAO_FOLDER | SFGAO_HIDDEN).ok();
-                let is_dir = attrs.is_some_and(|flags| flags.contains(SFGAO_FOLDER));
-                let is_hidden = attrs.is_some_and(|flags| flags.contains(SFGAO_HIDDEN));
-
-                let (
-                    file_size,
-                    modified_time,
-                    created_time,
-                    deleted_time,
-                    modified_time_raw,
-                    created_time_raw,
-                    deleted_time_raw,
-                    original_object_name,
-                    original_directory,
-                ) = get_shell_item_metadata(
-                    &item,
-                    self.settings_window.current_settings.date_style,
-                    self.settings_window.current_settings.time_format_24h,
-                );
-
-                recycle_items.push(FileItem::new(
-                    original_object_name.unwrap_or(display_name),
-                    path,
-                    is_dir,
-                    is_hidden,
-                    recycle_bin_pidl,
-                    file_size,
-                    modified_time,
-                    created_time,
-                    deleted_time,
-                    modified_time_raw,
-                    created_time_raw,
-                    deleted_time_raw,
-                    original_directory,
-                ));
-            }
-
-            CoTaskMemFree(Some(recycle_pidl as _));
-        }
+        let settings = &self.settings_window.current_settings;
+        let recycle_items =
+            native_ops::recycle_bin_items(settings.date_style, settings.time_format_24h);
 
         let sort_keys = self.active_tab().view(side).sort_keys.clone();
         let tag_counts = self.tag_counts_for_sort_keys(&sort_keys);
@@ -1437,8 +1258,20 @@ impl MainWindow {
                 let path_strings: Vec<String> =
                     paths.iter().map(|p| p.display().to_string()).collect();
 
-                let text = path_strings.join("\r\n");
+                let text = path_strings.join(LINE_END);
                 let _ = copy_text_to_clipboard(self.hwnd, &text);
+            }
+            ItemViewerContextAction::CopyName(paths) => {
+                let names: Vec<String> = paths
+                    .iter()
+                    .map(|path| {
+                        path.file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect();
+                crate::gui::utils::copy_text_to_clipboard(self.hwnd, &names.join(LINE_END));
             }
             ItemViewerContextAction::Paste => {
                 self.paste_clipboard_native();
@@ -1490,7 +1323,7 @@ impl MainWindow {
 
                     // Avoid no-op rename
                     if path != target {
-                        match rename_item_via_shell(&path, trimmed) {
+                        match native_ops::rename_item(&path, trimmed) {
                             Ok(()) => {
                                 self.undo_history
                                     .record(crate::core::undo::UndoOp::Renamed {
@@ -1729,45 +1562,16 @@ impl MainWindow {
     }
 
     pub fn open_properties_multi(&self, paths: &[PathBuf]) {
-        if paths.is_empty() {
-            return;
-        }
-
-        if paths.len() == 1 {
-            self.open_properties(&paths[0]);
-            return;
-        }
-
-        if let Some(data_object) = create_data_object(paths) {
-            unsafe {
-                let _ = SHMultiFileProperties(&data_object, 0);
-            }
+        if !paths.is_empty() {
+            native_ops::show_properties(paths);
         }
     }
 
     pub fn open_properties(&self, path: &Path) {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let verb: Vec<u16> = OsStr::new("properties")
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-
-        unsafe {
-            let mut info = SHELLEXECUTEINFOW {
-                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-                fMask: SEE_MASK_INVOKEIDLIST,
-                lpVerb: PCWSTR(verb.as_ptr()),
-                lpFile: PCWSTR(wide.as_ptr()),
-                nShow: SW_SHOW.0,
-                ..Default::default()
-            };
-            let _ = ShellExecuteExW(&mut info);
-        }
+        native_ops::show_properties(&[path.to_path_buf()]);
     }
 
     pub(crate) fn cleanup_resources(&mut self) {
-        println!("Cleaning up resources...");
-
         if self.column_settings_save_due.take().is_some()
             || self.settings_window.current_settings.remember_open_tabs
         {
@@ -1813,9 +1617,11 @@ impl MainWindow {
                         for view in
                             std::iter::once(&mut tab.primary_view).chain(tab.split_view.iter_mut())
                         {
-                            if !settings.directory_settings.iter().any(|entry| {
-                                paths_equal_ignore_case(&entry.directory, &view.nav.current)
-                            }) {
+                            if !settings
+                                .directory_settings
+                                .iter()
+                                .any(|entry| same_path(&entry.directory, &view.nav.current))
+                            {
                                 view.column_state = default_column_state(&settings);
                             }
                         }
@@ -1880,17 +1686,7 @@ impl MainWindow {
 
     pub fn handle_draw_update_window(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
         if let Some(url) = draw_update_window(&self.i18n, ctx, &mut self.update_window, palette) {
-            let wide_url: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe {
-                let _ = ShellExecuteW(
-                    None,
-                    PCWSTR::null(),
-                    PCWSTR(wide_url.as_ptr()),
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                );
-            }
+            native_ops::open_url(&url);
         }
     }
 
@@ -2062,9 +1858,7 @@ impl MainWindow {
 
     pub(crate) fn request_window_close(&self) {
         if let Some(hwnd) = self.hwnd {
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
+            crate::gui::windows::windowsoverrides::close_window(hwnd);
         }
     }
 
@@ -2794,17 +2588,6 @@ impl MainWindow {
     }
 }
 
-unsafe fn pwstr_to_string(pw: windows::core::PWSTR) -> String {
-    let mut len = 0usize;
-    let mut ptr = pw.0;
-    while !ptr.is_null() && unsafe { *ptr } != 0 {
-        len += 1;
-        ptr = unsafe { ptr.add(1) };
-    }
-    let slice = unsafe { std::slice::from_raw_parts(pw.0, len) };
-    String::from_utf16_lossy(slice)
-}
-
 pub(crate) fn active_tab_after_close(active: usize, closed: usize, remaining: usize) -> usize {
     if closed < active {
         active - 1
@@ -2818,91 +2601,9 @@ fn tab_index_for_id(mut tab_ids: impl Iterator<Item = u64>, id: u64) -> Option<u
     tab_ids.position(|t| t == id)
 }
 
-// Renames `source` to `new_name` within its parent. Shell failures (for example
-// the file was removed by another process) are returned instead of panicking.
-fn rename_item_via_shell(source: &Path, new_name: &str) -> windows::core::Result<()> {
-    unsafe {
-        let file_op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-
-        file_op.SetOperationFlags(FOF_ALLOWUNDO).ok();
-
-        let source_item: IShellItem = SHCreateItemFromParsingName(
-            &HSTRING::from(source.to_string_lossy().to_string()),
-            None,
-        )?;
-
-        // Rename keeps same parent, so only pass new name
-        file_op
-            .RenameItem(&source_item, &HSTRING::from(new_name), None)
-            .ok();
-
-        file_op.PerformOperations().ok();
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[path = "../../../tests/unit/tabs_and_shell.rs"]
 mod tests;
-fn split_parent(paths: &[PathBuf]) -> Option<(PathBuf, Vec<PathBuf>)> {
-    if paths.is_empty() {
-        return None;
-    }
-
-    let parent = paths[0].parent()?.to_path_buf();
-
-    // Ensure all share same parent (Explorer requirement)
-    if !paths.iter().all(|p| p.parent() == Some(parent.as_path())) {
-        return None;
-    }
-
-    let children: Vec<PathBuf> = paths
-        .iter()
-        .filter_map(|p| p.file_name().map(PathBuf::from))
-        .collect();
-
-    Some((parent, children))
-}
-
-pub fn create_data_object(paths: &[PathBuf]) -> Option<IDataObject> {
-    let (parent, children) = split_parent(paths)?;
-
-    unsafe {
-        // Parent PIDL
-        let parent_w: Vec<u16> = parent.as_os_str().encode_wide().chain(Some(0)).collect();
-        let parent_pidl = ILCreateFromPathW(PCWSTR(parent_w.as_ptr()));
-        if parent_pidl.is_null() {
-            return None;
-        }
-
-        let mut child_pidls: Vec<*const ITEMIDLIST> = Vec::new();
-        let mut full_pidls: Vec<*mut ITEMIDLIST> = Vec::new();
-
-        for child in children {
-            let full = parent.join(child);
-            let wide: Vec<u16> = full.as_os_str().encode_wide().chain(Some(0)).collect();
-
-            let full_pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
-            if !full_pidl.is_null() {
-                // 🔥 Convert to relative PIDL
-                let rel = ILFindLastID(full_pidl);
-                child_pidls.push(rel);
-                full_pidls.push(full_pidl);
-            }
-        }
-
-        let result: Result<IDataObject> =
-            SHCreateDataObject(Some(parent_pidl), Some(&child_pidls), None);
-
-        for full_pidl in full_pidls {
-            CoTaskMemFree(Some(full_pidl as _));
-        }
-        CoTaskMemFree(Some(parent_pidl as _));
-
-        result.ok()
-    }
-}
-
 pub fn calculate_folder_sizes_parallel(
     req_rx: Receiver<PathBuf>,
     done_tx: Sender<(PathBuf, u64, bool)>,
@@ -2963,6 +2664,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                 | ItemViewerAction::TransferItems { .. }
                 | ItemViewerAction::Context(ItemViewerContextAction::Copy(_))
                 | ItemViewerAction::Context(ItemViewerContextAction::CopyPath(_))
+                | ItemViewerAction::Context(ItemViewerContextAction::CopyName(_))
                 | ItemViewerAction::Context(ItemViewerContextAction::Paste)
                 | ItemViewerAction::Context(ItemViewerContextAction::ManageTags(_))
                 | ItemViewerAction::Context(ItemViewerContextAction::RenameRequest(_, _))
@@ -3350,41 +3052,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                         continue;
                     }
 
-                    let wide_path: Vec<u16> = path
-                        .as_os_str()
-                        .encode_wide()
-                        .chain(std::iter::once(0))
-                        .collect();
-                    // Pass the item's containing directory to the launched
-                    // process. This is especially important for scripts:
-                    // `%CD%` should refer to the folder the user opened the
-                    // script from, rather than Eden Explorer's startup
-                    // directory.
-                    let wide_working_dir = path.parent().map(|parent| {
-                        parent
-                            .as_os_str()
-                            .encode_wide()
-                            .chain(std::iter::once(0))
-                            .collect::<Vec<u16>>()
-                    });
-                    let working_dir = wide_working_dir
-                        .as_ref()
-                        .map_or(PCWSTR::null(), |directory| PCWSTR(directory.as_ptr()));
-
-                    unsafe {
-                        let result = ShellExecuteW(
-                            None,
-                            PCWSTR::null(),
-                            PCWSTR(wide_path.as_ptr()),
-                            PCWSTR::null(),
-                            working_dir,
-                            SW_SHOWNORMAL,
-                        );
-
-                        if result.0 <= std::ptr::null_mut() {
-                            eprintln!("Failed to open file: {}", path.display());
-                        }
-                    }
+                    native_ops::open_file(&path);
                 }
             }
             ItemViewerAction::OpenFileLocation(paths) => {
@@ -3494,11 +3162,6 @@ fn clear_drag_states(explorer: &mut MainWindow) {
         view.drag_state.start_pos = None;
         view.drag_state.source_items.clear();
     }
-}
-
-fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().trim_end_matches('\\').to_lowercase()
-        == b.to_string_lossy().trim_end_matches('\\').to_lowercase()
 }
 
 fn open_path_in_explorer(explorer: &mut MainWindow, path: PathBuf) {
@@ -3726,7 +3389,9 @@ mod performance_tests {
 
     fn init_com() {
         // Shell calls need COM on the test thread; the app does this in main.rs.
+        #[cfg(windows)]
         unsafe {
+            use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
     }
@@ -3747,6 +3412,6 @@ mod performance_tests {
     fn rename_missing_source_returns_error_instead_of_panicking() {
         init_com();
         let source = missing_path("rename.txt");
-        assert!(rename_item_via_shell(&source, "renamed.txt").is_err());
+        assert!(native_ops::rename_item(&source, "renamed.txt").is_err());
     }
 }

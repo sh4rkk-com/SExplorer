@@ -18,36 +18,46 @@ lazy_static! {
 // Expands Windows environment variables in a path (e.g., %appdata% -> C:\Users\...\AppData\Roaming)
 pub fn expand_environment_variables(path: &str) -> String {
     let mut result = String::new();
-    let mut chars = path.chars().peekable();
+    let mut rest = path;
 
-    while let Some(ch) = chars.next() {
-        if ch == '%' {
-            let mut var_name = String::new();
-
-            while let Some(&next_ch) = chars.peek() {
-                if next_ch == '%' {
-                    chars.next();
-                    break;
-                }
-                var_name.push(chars.next().unwrap());
-            }
-
-            if !var_name.is_empty() {
-                if let Ok(value) = env::var(&var_name) {
-                    result.push_str(&value);
-                } else {
-                    result.push('%');
-                    result.push_str(&var_name);
-                    result.push('%');
-                }
-            } else {
-                result.push('%');
-            }
-        } else {
-            result.push(ch);
-        }
+    if cfg!(not(windows))
+        && let Some(below) = path.strip_prefix('~')
+        && (below.is_empty() || below.starts_with('/'))
+        && let Some(home) = dirs::home_dir()
+    {
+        result.push_str(&home.to_string_lossy());
+        rest = below;
     }
 
+    while let Some(at) = rest.find(['%', '$']) {
+        result.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let (name, end) = if rest[at..].starts_with('%') {
+            /* A lone % is part of the name. */
+            match after.find('%') {
+                Some(end) => (&after[..end], end + 1),
+                None => ("", 0),
+            }
+        } else if cfg!(windows) {
+            ("", 0)
+        } else {
+            let end = after
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(after.len());
+            (&after[..end], end)
+        };
+        match (!name.is_empty()).then(|| env::var(name).ok()).flatten() {
+            Some(value) => {
+                result.push_str(&value);
+                rest = &after[end..];
+            }
+            None => {
+                result.push_str(&rest[at..=at]);
+                rest = after;
+            }
+        }
+    }
+    result.push_str(rest);
     result
 }
 

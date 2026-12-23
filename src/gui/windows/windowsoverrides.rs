@@ -1,8 +1,7 @@
 use crate::core::drives::mark_drive_cache_dirty;
 use crate::core::i18n::I18n;
 use crate::core::indexer::{
-    WindowSizeMode, load_app_settings, save_app_settings, save_window_position,
-    save_window_was_maximized,
+    WindowSizeMode, save_window_position, save_window_size, save_window_was_maximized,
 };
 use crate::core::win_e::{KeyVerdict, WinE};
 use crate::core::window_family::{self, Bounds};
@@ -686,68 +685,9 @@ pub fn save_manual_window_size(hwnd: HWND) {
             return;
         }
 
-        let (
-            folder_scanning_enabled,
-            show_hidden_files_folders,
-            show_item_viewer_icons,
-            windows_context_menu_enabled,
-            extra_actions_bar,
-            window_size_mode,
-            start_path,
-            saved_theme,
-            pinned_tabs,
-            remember_open_tabs,
-            unremembered_tabs,
-            remembered_active_tab,
-            time_format_24h,
-            sort_column,
-            sort_ascending,
-            _language,
-            date_style,
-            item_viewer_file_column_order,
-            item_viewer_drive_column_order,
-            recycle_bin_column_order,
-            item_viewer_file_column_sizes,
-            item_viewer_drive_column_sizes,
-            recycle_bin_column_sizes,
-            directory_settings,
-            hotkey_values,
-        ) = load_app_settings();
-        // Keep the configured mode while maximized so the last normal size is
-        // not replaced by the maximized client dimensions.
-        let window_size_mode = if is_maximized {
-            window_size_mode
-        } else {
-            WindowSizeMode::Custom { width, height }
-        };
-
-        save_app_settings(
-            folder_scanning_enabled,
-            show_hidden_files_folders,
-            show_item_viewer_icons,
-            windows_context_menu_enabled,
-            extra_actions_bar,
-            &window_size_mode,
-            &Some(start_path),
-            saved_theme.as_deref(),
-            &pinned_tabs,
-            remember_open_tabs,
-            &unremembered_tabs,
-            remembered_active_tab.as_ref(),
-            time_format_24h,
-            sort_column,
-            sort_ascending,
-            &_language,
-            date_style,
-            &item_viewer_file_column_order,
-            &item_viewer_drive_column_order,
-            &recycle_bin_column_order,
-            &item_viewer_file_column_sizes,
-            &item_viewer_drive_column_sizes,
-            &recycle_bin_column_sizes,
-            &directory_settings,
-            &hotkey_values,
-        );
+        if !is_maximized {
+            save_window_size(width, height);
+        }
     }
 }
 
@@ -976,6 +916,34 @@ pub fn apply_window_override(hwnd: HWND, palette: &ThemePalette) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
     }
+}
+
+pub fn attach(hwnd: HWND) {
+    if let Err(err) = unsafe { install_wndproc(hwnd) } {
+        eprintln!("Failed to install wndproc: {err}");
+    }
+}
+
+pub fn is_maximized(hwnd: HWND) -> bool {
+    unsafe { IsZoomed(hwnd) }.as_bool()
+}
+
+pub fn minimize_window(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
+}
+
+pub fn close_window(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn cursor_is_inside(hwnd: HWND) -> bool {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client) }.is_ok()
+        && cursor_client_pos(hwnd).is_some_and(|(x, y)| rect_contains(client, POINT { x, y }))
 }
 
 pub unsafe fn install_wndproc(hwnd: HWND) -> Result<(), String> {

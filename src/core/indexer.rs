@@ -135,7 +135,7 @@ impl From<LegacyAppSettingsSnapshot> for AppSettingsSnapshot {
     fn from(legacy: LegacyAppSettingsSnapshot) -> Self {
         Self {
             folder_scanning_enabled: legacy.folder_scanning_enabled,
-            show_hidden_files_folders: true,
+            show_hidden_files_folders: default_show_hidden_files_folders(),
             show_item_viewer_icons: true,
             windows_context_menu_enabled: legacy.windows_context_menu_enabled,
             extra_actions_bar: false,
@@ -238,33 +238,36 @@ impl WindowSizeMode {
     }
 }
 
+/* Several windows share these files and any of them can end at any moment, so a file is
+replaced in one step and never seen half written. */
+pub(crate) fn write_atomically(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{}-{number}.tmp", std::process::id()));
+    std::fs::write(&temporary, data)
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+        })
+}
+
 fn load_or_migrate_bincode_to_postcard<T>(path: &std::path::Path) -> Option<T>
 where
     T: serde::de::DeserializeOwned + serde::Serialize,
 {
     let data = std::fs::read(path).ok()?;
 
-    // 1️⃣ Try OLD format first (bincode)
-    if let Ok(v) = bincode::deserialize::<T>(&data) {
-        // migrate → postcard
-        if let Ok(new_bytes) = postcard::to_allocvec(&v) {
-            let tmp_path = path.with_extension("tmp");
-
-            if std::fs::write(&tmp_path, new_bytes).is_ok() {
-                let _ = std::fs::rename(tmp_path, path);
-            }
-        }
-
-        return Some(v);
+    /* The current format first: old bincode data could otherwise be made out of it. It has
+    to use up the whole file, which old data read this way practically never does. */
+    if let Ok((value, [])) = postcard::take_from_bytes::<T>(&data) {
+        return Some(value);
     }
 
-    // 2️⃣ Try NEW format (postcard)
-    if let Ok(v) = postcard::from_bytes::<T>(&data) {
-        return Some(v);
+    let value = bincode::deserialize::<T>(&data).ok()?;
+    if let Ok(bytes) = postcard::to_allocvec(&value) {
+        let _ = write_atomically(path, &bytes);
     }
-
-    // 3️⃣ Corrupt
-    None
+    Some(value)
 }
 
 fn default_sort_column() -> crate::gui::utils::SortColumn {
@@ -319,8 +322,9 @@ fn default_date_style() -> DateStyle {
     DateStyle::UsShort
 }
 
+/* A Linux home folder is full of hidden settings that nobody wants to see by default. */
 fn default_show_hidden_files_folders() -> bool {
-    true
+    cfg!(windows)
 }
 
 fn default_show_item_viewer_icons() -> bool {
@@ -372,7 +376,7 @@ pub fn save_window_position(x: i32, y: i32) {
     let _ = std::fs::create_dir_all(path.parent().unwrap());
     let snapshot = WindowPositionSnapshot { x, y };
     if let Ok(data) = postcard::to_allocvec(&snapshot) {
-        let _ = std::fs::write(path, data);
+        let _ = write_atomically(&path, &data);
     }
 }
 
@@ -392,7 +396,7 @@ pub fn save_window_was_maximized(was_maximized: bool) {
     let _ = std::fs::create_dir_all(path.parent().unwrap());
     let snapshot = WindowStateSnapshot { was_maximized };
     if let Ok(data) = postcard::to_allocvec(&snapshot) {
-        let _ = std::fs::write(path, data);
+        let _ = write_atomically(&path, &data);
     }
 }
 
@@ -431,7 +435,7 @@ pub fn save_folder_groups(
     }
     let data =
         postcard::to_allocvec(&FolderGroupsSnapshot { choices }).map_err(std::io::Error::other)?;
-    std::fs::write(path, data)
+    write_atomically(&path, &data)
 }
 
 /* The pane at the right. The order is the saved form: older versions stored only whether
@@ -490,7 +494,7 @@ pub fn save_view_options(options: ViewOptions) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let data = postcard::to_allocvec(&options).map_err(std::io::Error::other)?;
-    std::fs::write(path, data)
+    write_atomically(&path, &data)
 }
 
 fn tags_cache_path() -> Option<PathBuf> {
@@ -519,7 +523,7 @@ pub fn save_favorites(drive: char, favorites: &[String]) {
         favorites: favorites.to_vec(),
     };
     if let Ok(data) = postcard::to_allocvec(&snapshot) {
-        let _ = std::fs::write(path, data);
+        let _ = write_atomically(&path, &data);
     }
 }
 
@@ -535,7 +539,7 @@ pub fn save_tags(snapshot: &TagsSnapshot) {
     };
     let _ = std::fs::create_dir_all(path.parent().unwrap());
     if let Ok(data) = postcard::to_allocvec(snapshot) {
-        let _ = std::fs::write(path, data);
+        let _ = write_atomically(&path, &data);
     }
 }
 
@@ -753,12 +757,74 @@ pub fn save_app_settings(
         hotkey_values: hotkey_values.to_vec(),
     };
     if let Ok(data) = postcard::to_allocvec(&snapshot) {
-        let _ = std::fs::write(path, data);
+        let _ = write_atomically(&path, &data);
     }
+}
+
+/* The size a window had when it was last closed, among the other settings on disk. */
+pub fn save_window_size(width: f32, height: f32) {
+    let (
+        folder_scanning_enabled,
+        show_hidden_files_folders,
+        show_item_viewer_icons,
+        windows_context_menu_enabled,
+        extra_actions_bar,
+        _,
+        start_path,
+        saved_theme,
+        pinned_tabs,
+        remember_open_tabs,
+        unremembered_tabs,
+        remembered_active_tab,
+        time_format_24h,
+        sort_column,
+        sort_ascending,
+        _language,
+        date_style,
+        item_viewer_file_column_order,
+        item_viewer_drive_column_order,
+        recycle_bin_column_order,
+        item_viewer_file_column_sizes,
+        item_viewer_drive_column_sizes,
+        recycle_bin_column_sizes,
+        directory_settings,
+        hotkey_values,
+    ) = load_app_settings();
+    let window_size_mode = WindowSizeMode::Custom { width, height };
+    save_app_settings(
+        folder_scanning_enabled,
+        show_hidden_files_folders,
+        show_item_viewer_icons,
+        windows_context_menu_enabled,
+        extra_actions_bar,
+        &window_size_mode,
+        &Some(start_path),
+        saved_theme.as_deref(),
+        &pinned_tabs,
+        remember_open_tabs,
+        &unremembered_tabs,
+        remembered_active_tab.as_ref(),
+        time_format_24h,
+        sort_column,
+        sort_ascending,
+        &_language,
+        date_style,
+        &item_viewer_file_column_order,
+        &item_viewer_drive_column_order,
+        &recycle_bin_column_order,
+        &item_viewer_file_column_sizes,
+        &item_viewer_drive_column_sizes,
+        &recycle_bin_column_sizes,
+        &directory_settings,
+        &hotkey_values,
+    );
 }
 
 pub fn load_theme_settings() -> Option<(ThemePalette, ThemePalette)> {
     let path = theme_cache_path()?;
+    if !path.exists() {
+        return None;
+    }
 
     match load_or_migrate_bincode_to_postcard::<ThemeSettingsSnapshot>(&path) {
         Some(snapshot) if snapshot.version == THEME_VERSION => {
@@ -784,7 +850,7 @@ pub fn save_theme_settings(light: &ThemePalette, dark: &ThemePalette) {
         dark: dark.clone(),
     };
     if let Ok(data) = postcard::to_allocvec(&snapshot) {
-        let _ = std::fs::write(path, data);
+        let _ = write_atomically(&path, &data);
     }
 }
 
