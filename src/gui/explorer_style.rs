@@ -789,6 +789,18 @@ pub fn paint_glyph_two_tone(
     }
 }
 
+pub fn fitted_text(
+    ui: &egui::Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    room: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
+    ui.painter().layout_job(job)
+}
+
 /* A flat Explorer toolbar button: transparent until hovered, rounded 4px.
 Returns the response; the caller paints the content. */
 /* A double-click that comes soon after a click on something else is a triple click to egui,

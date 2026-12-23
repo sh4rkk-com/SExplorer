@@ -137,6 +137,15 @@ pub fn error_color(dark_mode: bool) -> Color32 {
     }
 }
 
+pub fn readable_on(surface: Color32) -> Color32 {
+    let [r, g, b, _] = surface.to_array().map(f32::from);
+    if 0.299 * r + 0.587 * g + 0.114 * b > 150.0 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
 pub fn active_tab_text_color(palette: &ThemePalette, dark_mode: bool) -> Color32 {
     if dark_mode {
         palette.tab_text_selected

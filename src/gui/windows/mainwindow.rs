@@ -669,6 +669,10 @@ impl eframe::App for MainWindow {
                 .events
                 .push(crate::gui::windows::containers::itemviewer_helper::paste_event());
         }
+        if self.takes_shortcuts(_ctx) {
+            let own = &self.settings_window.current_settings.hotkey_values;
+            crate::gui::windows::settings::follow_hotkeys(raw_input, own);
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

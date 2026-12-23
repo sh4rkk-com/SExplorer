@@ -4,6 +4,7 @@ use crate::gui::theme::{ThemeMode, ThemePalette};
 use crate::gui::utils::SortColumn;
 use crate::gui::windows::containers::enums::ItemViewerHeaderColumn;
 use crate::gui::windows::containers::structs::FavoriteItem;
+use crate::gui::windows::settings::HotkeyRefusal;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -79,13 +80,28 @@ pub struct SettingsWindow {
     pub show_clear_directory_cache_confirmation: bool,
     pub selected_tab: SettingsTab,
     pub recording_hotkey: Option<usize>,
+    /* The row, the keys and the reason of a shortcut that could not be taken. */
+    pub refused_hotkey: Option<(usize, String, HotkeyRefusal)>,
+    pub folder_choice: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     /* Whether SExplorer opens folders for other programs; asked once each time the window
     opens. */
     #[cfg(not(windows))]
     pub is_folder_app: Option<bool>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+impl SettingsWindow {
+    pub fn close(&mut self) {
+        let current_settings = std::mem::take(&mut self.current_settings);
+        /* What was only half done does not wait for the next time. */
+        *self = Self {
+            current_settings,
+            selected_tab: self.selected_tab,
+            ..Self::default()
+        };
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SettingsTab {
     #[default]
     General,

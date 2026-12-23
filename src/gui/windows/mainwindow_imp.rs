@@ -1626,6 +1626,37 @@ impl MainWindow {
         }
     }
 
+    /* Folders with a view of their own keep it. */
+    fn use_default_columns(&mut self) {
+        let settings = &self.settings_window.current_settings;
+        for tab in &mut self.tabs {
+            for view in std::iter::once(&mut tab.primary_view).chain(tab.split_view.iter_mut()) {
+                let own = settings
+                    .directory_settings
+                    .iter()
+                    .any(|entry| same_path(&entry.directory, &view.nav.current));
+                if !own {
+                    view.column_state = default_column_state(settings);
+                }
+            }
+        }
+    }
+
+    fn save_full_path_choice(&self) {
+        let options = crate::core::indexer::ViewOptions {
+            full_path: xs::full_path_shown(),
+            ..crate::core::indexer::load_view_options().unwrap_or_else(|| {
+                crate::core::indexer::ViewOptions {
+                    compact: xs::compact_view(),
+                    ..Default::default()
+                }
+            })
+        };
+        if let Err(err) = crate::core::indexer::save_view_options(options) {
+            eprintln!("Could not save view options: {err}");
+        }
+    }
+
     pub fn handle_draw_settings_window(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
             self.settings_window.open = true;
@@ -1651,20 +1682,8 @@ impl MainWindow {
                     self.save_app_settings_to_disk();
                     self.mark_tab_infos_dirty();
 
+                    self.use_default_columns();
                     let settings = self.settings_window.current_settings.clone();
-                    for tab in &mut self.tabs {
-                        for view in
-                            std::iter::once(&mut tab.primary_view).chain(tab.split_view.iter_mut())
-                        {
-                            if !settings
-                                .directory_settings
-                                .iter()
-                                .any(|entry| same_path(&entry.directory, &view.nav.current))
-                            {
-                                view.column_state = default_column_state(&settings);
-                            }
-                        }
-                    }
 
                     if shown_with(&settings) != list_before {
                         self.reload_shown_views();
@@ -1698,7 +1717,10 @@ impl MainWindow {
                     let language = self.settings_window.current_settings.language.clone();
                     self.i18n.set_locale(&language);
                     self.save_app_settings_to_disk();
+                    xs::set_full_path_shown(false);
+                    self.save_full_path_choice();
                     self.mark_tab_infos_dirty();
+                    self.use_default_columns();
                     self.reload_shown_views();
                     if let Some(hwnd) = self.hwnd {
                         crate::gui::windows::windowsoverrides::set_window_mode(
@@ -1707,30 +1729,17 @@ impl MainWindow {
                         );
                     }
                 }
-                SettingsAction::SaveViewOptions => {
-                    let options = crate::core::indexer::ViewOptions {
-                        full_path: xs::full_path_shown(),
-                        ..crate::core::indexer::load_view_options().unwrap_or_else(|| {
-                            crate::core::indexer::ViewOptions {
-                                compact: xs::compact_view(),
-                                ..Default::default()
-                            }
-                        })
-                    };
-                    if let Err(err) = crate::core::indexer::save_view_options(options) {
-                        eprintln!("Could not save view options: {err}");
-                    }
-                }
+                SettingsAction::SaveViewOptions => self.save_full_path_choice(),
                 SettingsAction::CustomizeTheme => {
-                    self.settings_window.open = false;
+                    self.settings_window.close();
                     self.theme_customizer.open = true;
                 }
                 SettingsAction::CheckForUpdates => {
-                    self.settings_window.open = false;
+                    self.settings_window.close();
                     start_update_check(&mut self.update_window);
                 }
                 SettingsAction::ShowAbout => {
-                    self.settings_window.open = false;
+                    self.settings_window.close();
                     self.about_window.open = true;
                 }
                 SettingsAction::ResetFavourites => {
@@ -1759,7 +1768,6 @@ impl MainWindow {
     }
 
     pub fn handle_draw_about_window(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
-        // TODO: Implement about window
         draw_about_window(&mut self.i18n, ctx, &mut self.about_window, palette);
     }
 
@@ -2378,6 +2386,17 @@ impl MainWindow {
             || !self.display_file_explorer
     }
 
+    /* No text is being typed, and no menu or question lies over the window. */
+    pub(crate) fn takes_shortcuts(&self, ctx: &egui::Context) -> bool {
+        #[cfg(not(windows))]
+        if crate::core::file_dialogs::current().is_some() {
+            return false;
+        }
+        !(self.global_shortcuts_disabled(ctx)
+            || ctx.egui_wants_keyboard_input()
+            || egui::Popup::is_any_open(ctx))
+    }
+
     fn enter_address_bar_edit_mode(&mut self) {
         let current_path = self.current_nav().current.clone();
         let side = self.focused_split;
@@ -2518,7 +2537,8 @@ impl MainWindow {
             return;
         }
 
-        if shortcuts.2 {
+        /* F11 is what Explorer itself uses. */
+        if shortcuts.2 || ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             self.toggle_fullscreen();
         }
 

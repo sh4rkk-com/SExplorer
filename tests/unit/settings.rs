@@ -1,36 +1,73 @@
-use super::{escape_closes_settings, hotkey_matches, truncate_path_tail};
+use super::{
+    HOTKEYS, HotkeyRefusal, choose_hotkey, default_hotkey_values, follow_hotkeys, hotkey_matches,
+    record_hotkey,
+};
 use crate::gui::windows::structs::SettingsWindow;
+use egui::{Event, Key, Modifiers};
 
-#[test]
-fn truncate_path_tail_keeps_short_strings() {
-    assert_eq!(truncate_path_tail("C:/data", 40), "C:/data");
-    let exact = "a".repeat(40);
-    assert_eq!(truncate_path_tail(&exact, 40), exact);
+const CTRL: Modifiers = Modifiers {
+    ctrl: true,
+    command: true,
+    ..Modifiers::NONE
+};
+const NEW_TAB: usize = 3;
+const BACK: usize = 12;
+const COPY_PATH: usize = 1;
+const REFRESH: usize = 7;
+
+fn press(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
 }
 
-#[test]
-fn truncate_path_tail_keeps_last_chars_of_long_ascii() {
-    let s = format!("C:/{}/end", "x".repeat(60));
-    let out = truncate_path_tail(&s, 40);
-    assert_eq!(out, format!("...{}", &s[s.len() - 40..]));
-    assert!(out.ends_with("/end"));
+fn recording(index: usize) -> SettingsWindow {
+    SettingsWindow {
+        recording_hotkey: Some(index),
+        ..SettingsWindow::default()
+    }
 }
 
-#[test]
-fn truncate_path_tail_does_not_split_multibyte_chars() {
-    let s = format!("C:/{}", "日本語のフォルダ".repeat(6));
-    let chars: Vec<char> = s.chars().collect();
-    let tail: String = chars[chars.len() - 40..].iter().collect();
-    assert_eq!(truncate_path_tail(&s, 40), format!("...{tail}"));
+/* Presses `events` with the settings open; gives back what the rest of the window sees. */
+fn record(settings: &mut SettingsWindow, modifiers: Modifiers, events: Vec<Event>) -> Vec<Event> {
+    let mut left = Vec::new();
+    let input = egui::RawInput {
+        modifiers,
+        events,
+        ..Default::default()
+    };
+    let _ = egui::Context::default().run_ui(input, |ui| {
+        record_hotkey(ui.ctx(), settings);
+        left = ui.input(|i| i.events.clone());
+    });
+    left
 }
 
-#[test]
-fn escape_closes_settings_only_without_an_open_confirmation_or_recording() {
-    assert!(escape_closes_settings(true, false, false));
-    assert!(!escape_closes_settings(true, true, false));
-    assert!(!escape_closes_settings(true, false, true));
-    assert!(!escape_closes_settings(false, false, false));
-    assert!(!escape_closes_settings(false, true, false));
+fn followed(values: &[String], modifiers: Modifiers, events: Vec<Event>) -> egui::RawInput {
+    let mut input = egui::RawInput {
+        modifiers,
+        events,
+        ..Default::default()
+    };
+    follow_hotkeys(&mut input, values);
+    input
+}
+
+fn pressed_keys(input: &egui::RawInput) -> Vec<(Key, Modifiers)> {
+    let presses = input.events.iter().filter_map(|event| match event {
+        Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => Some((*key, *modifiers)),
+        _ => None,
+    });
+    presses.collect()
 }
 
 #[test]
@@ -107,4 +144,162 @@ fn no_two_default_shortcuts_are_the_same() {
     let count = defaults.len();
     defaults.dedup();
     assert_eq!(defaults.len(), count);
+}
+
+#[test]
+fn every_shortcut_that_can_be_changed_names_real_keys() {
+    for (text, name, can_change) in HOTKEYS {
+        let found = !super::combinations(text).is_empty();
+        assert!(found || !can_change, "{name}: {text}");
+    }
+    assert!(hotkey_matches(
+        "Alt+Left Arrow (Backspace)",
+        Key::ArrowLeft,
+        Modifiers::ALT
+    ));
+    /* As written by older versions. */
+    assert!(hotkey_matches(
+        "Alt+Arrow Left",
+        Key::ArrowLeft,
+        Modifiers::ALT
+    ));
+    assert!(!hotkey_matches("Home / End", Key::Home, Modifiers::NONE));
+}
+
+#[test]
+fn escape_ends_the_recording_and_nothing_else() {
+    let mut settings = recording(NEW_TAB);
+    let left = record(
+        &mut settings,
+        Modifiers::NONE,
+        vec![press(Key::Escape, Modifiers::NONE)],
+    );
+    assert_eq!(settings.recording_hotkey, None);
+    assert!(left.is_empty());
+    assert_eq!(
+        settings.current_settings.hotkey_values,
+        default_hotkey_values()
+    );
+}
+
+#[test]
+fn keys_that_are_recorded_are_saved_the_way_they_are_matched() {
+    for (key, held) in [
+        (Key::K, CTRL),
+        (Key::Num0, CTRL),
+        (Key::ArrowDown, Modifiers::ALT),
+        (Key::F6, Modifiers::NONE),
+        (Key::Period, CTRL | Modifiers::SHIFT),
+    ] {
+        let mut settings = recording(NEW_TAB);
+        let ctrl = press(Key::ControlLeft, held);
+        record(&mut settings, held, vec![ctrl]);
+        assert_eq!(settings.recording_hotkey, Some(NEW_TAB));
+        record(&mut settings, held, vec![press(key, held)]);
+        let saved = &settings.current_settings.hotkey_values[NEW_TAB];
+        assert!(hotkey_matches(saved, key, held), "{key:?} became {saved}");
+        assert_eq!(settings.recording_hotkey, None);
+    }
+}
+
+#[test]
+fn a_shortcut_that_is_in_use_is_refused() {
+    let defaults = default_hotkey_values();
+    for (keys, by) in [
+        ("Ctrl+W", Some(2)),
+        ("F5", Some(REFRESH)),
+        ("Alt+Left Arrow", Some(BACK)),
+        ("Ctrl+C", None),
+        ("Ctrl+7", None),
+    ] {
+        let mut settings = recording(NEW_TAB);
+        assert!(!choose_hotkey(&mut settings, NEW_TAB, keys.to_string()));
+        let refusal = settings.refused_hotkey.map(|(_, _, refusal)| refusal);
+        assert_eq!(refusal, Some(HotkeyRefusal::Taken(by)), "{keys}");
+        assert_eq!(settings.current_settings.hotkey_values, defaults);
+    }
+    let mut settings = recording(NEW_TAB);
+    assert!(!choose_hotkey(&mut settings, NEW_TAB, "K".to_string()));
+    let refusal = settings.refused_hotkey.map(|(_, _, refusal)| refusal);
+    assert_eq!(refusal, Some(HotkeyRefusal::NeedsModifier));
+}
+
+#[test]
+fn a_shortcut_goes_back_to_its_default_only_while_that_is_free() {
+    let mut settings = SettingsWindow::default();
+    let own = |keys: &str| keys.to_string();
+    assert!(choose_hotkey(&mut settings, NEW_TAB, own("Ctrl+K")));
+    assert!(choose_hotkey(&mut settings, 19, own("Ctrl+T")));
+    assert!(!choose_hotkey(&mut settings, NEW_TAB, own("Ctrl+T")));
+    assert_eq!(settings.current_settings.hotkey_values[NEW_TAB], "Ctrl+K");
+    assert!(choose_hotkey(&mut settings, 19, own("Ctrl+Shift+D")));
+    assert!(choose_hotkey(&mut settings, NEW_TAB, own("Ctrl+T")));
+    assert_eq!(
+        settings.current_settings.hotkey_values,
+        default_hotkey_values()
+    );
+    /* One key of a default pair stands for the pair. */
+    assert!(choose_hotkey(&mut settings, REFRESH, own("F9")));
+    assert!(choose_hotkey(&mut settings, REFRESH, own("F5")));
+    assert_eq!(
+        settings.current_settings.hotkey_values[REFRESH],
+        "Ctrl+R (F5)"
+    );
+}
+
+#[test]
+fn a_changed_shortcut_reaches_what_only_knows_the_default() {
+    let mut values = default_hotkey_values();
+    values[BACK] = "Ctrl+K".to_string();
+    let text = Event::Text("k".to_string());
+    let input = followed(&values, CTRL, vec![press(Key::K, CTRL), text]);
+    assert_eq!(pressed_keys(&input), [(Key::ArrowLeft, Modifiers::ALT)]);
+    assert_eq!(input.modifiers, Modifiers::ALT);
+    assert!(!input.events.iter().any(|e| matches!(e, Event::Text(_))));
+    /* The keys it had before do nothing now. */
+    for (key, held) in [
+        (Key::ArrowLeft, Modifiers::ALT),
+        (Key::Backspace, Modifiers::NONE),
+    ] {
+        assert!(
+            followed(&values, held, vec![press(key, held)])
+                .events
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn keys_nobody_changed_pass_untouched() {
+    let values = default_hotkey_values();
+    let events = vec![
+        press(Key::ArrowLeft, Modifiers::ALT),
+        press(Key::F5, Modifiers::NONE),
+        Event::Text("x".to_string()),
+        Event::Copy,
+    ];
+    let input = followed(&values, Modifiers::NONE, events.clone());
+    assert_eq!(input.events, events);
+}
+
+#[test]
+fn ctrl_shift_c_is_the_copy_path_shortcut_and_not_a_copy() {
+    let held = CTRL | Modifiers::SHIFT;
+    let mut values = default_hotkey_values();
+    let input = followed(&values, held, vec![Event::Copy]);
+    assert_eq!(pressed_keys(&input), [(Key::C, held)]);
+    values[COPY_PATH] = "F8".to_string();
+    assert!(followed(&values, held, vec![Event::Copy]).events.is_empty());
+}
+
+#[test]
+fn closing_the_settings_drops_what_was_half_done() {
+    let mut settings = recording(NEW_TAB);
+    settings.open = true;
+    settings.show_reset_confirmation = true;
+    settings.current_settings.hotkey_values[NEW_TAB] = "Ctrl+K".to_string();
+    settings.close();
+    assert!(!settings.open && !settings.show_reset_confirmation);
+    assert_eq!(settings.recording_hotkey, None);
+    assert_eq!(settings.current_settings.hotkey_values[NEW_TAB], "Ctrl+K");
 }
