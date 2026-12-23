@@ -20,6 +20,7 @@ fn case_does_not_matter_and_accents_stay_with_their_letter() {
     assert_eq!(sorted(&["zeta", "élan", "echo"]), ["echo", "élan", "zeta"]);
 }
 
+#[cfg(windows)]
 #[test]
 fn the_order_is_the_one_windows_uses() {
     use windows::Win32::UI::Shell::StrCmpLogicalW;

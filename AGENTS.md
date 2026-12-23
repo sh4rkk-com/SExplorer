@@ -20,6 +20,10 @@ creating a parallel one.
   fullscreen overrides, repaint callbacks, and other Win32 window integration.
   Do not add native window APIs or duplicate window-management helpers in other
   modules.
+- Platform code comes in halves of the same shape: `foo.rs` holds what both systems share,
+  `windows/foo.rs` and `linux/foo.rs` beside it hold the rest under the same names. Shared
+  code calls those and does not use Win32 or X11 itself. `src/core/linux/everything/` is
+  the drive-wide search.
 - `tests/` is the dedicated location for repository tests. Keep test cases out
   of production implementation files.
 

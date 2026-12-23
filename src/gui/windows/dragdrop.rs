@@ -1,6 +1,6 @@
 use crate::core::utils::files::{DropEffect, drop_effect};
 use crate::gui::dragdrop::{DragDropBackend, DropTargets, NativeDropCommand};
-use crate::gui::windows::mainwindow_imp::create_data_object;
+use crate::gui::windows::native_ops::create_data_object;
 use crate::gui::windows::windowsoverrides::request_repaint;
 use eframe::egui;
 use std::cell::RefCell;
@@ -150,39 +150,7 @@ fn hit_test_target_at(pt: windows::Win32::Foundation::POINTL) -> Option<PathBuf>
         }
     }
     let pos = egui::pos2(client_pt.x as f32 / scale, client_pt.y as f32 / scale);
-    let targets = shared.targets();
-
-    let ordered = [
-        &targets.breadcrumb_target,
-        &targets.tab_target,
-        &targets.item_target,
-    ];
-
-    for region in ordered {
-        if let (Some(target), Some(rect)) = (&region.target, region.rect) {
-            if rect.contains(pos) {
-                return Some(target.clone());
-            }
-        }
-    }
-
-    for region in &targets.nav_targets {
-        if let (Some(target), Some(rect)) = (&region.target, region.rect) {
-            if rect.contains(pos) {
-                return Some(target.clone());
-            }
-        }
-    }
-
-    for region in &targets.item_background_targets {
-        if let (Some(target), Some(rect)) = (&region.target, region.rect) {
-            if rect.contains(pos) {
-                return Some(target.clone());
-            }
-        }
-    }
-
-    None
+    shared.targets().at(pos)
 }
 
 impl WindowDropTarget {
@@ -522,13 +490,13 @@ fn drag_image_for(path: &std::path::Path) -> Option<SHDRAGIMAGE> {
     }
 }
 
-pub struct WindowsDragDropBackend {
+pub struct NativeDragDropBackend {
     hwnd: Option<HWND>,
     shared: Arc<DropShared>,
     drop_target: Option<IDropTarget>,
 }
 
-impl WindowsDragDropBackend {
+impl NativeDragDropBackend {
     pub fn new(hwnd: Option<HWND>) -> Self {
         let shared = Arc::new(DropShared::new());
         if let Ok(mut active) = ACTIVE_SHARED.write() {
@@ -571,13 +539,13 @@ impl WindowsDragDropBackend {
     }
 }
 
-impl Drop for WindowsDragDropBackend {
+impl Drop for NativeDragDropBackend {
     fn drop(&mut self) {
         self.uninstall();
     }
 }
 
-impl DragDropBackend for WindowsDragDropBackend {
+impl DragDropBackend for NativeDragDropBackend {
     fn begin_file_drag(&self, paths: &[PathBuf]) -> bool {
         if paths.is_empty() {
             return false;

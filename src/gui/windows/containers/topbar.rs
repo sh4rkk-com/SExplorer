@@ -1,11 +1,11 @@
 use crate::core::i18n::I18n;
+use crate::core::window_handle::HWND;
 use crate::gui::icon_system::{AppIcon, paint_icon};
 use crate::gui::utils::{clickable_active_icon, clickable_icon};
 use crate::gui::windows::containers::structs::TopbarAction;
 use crate::gui::windows::windowsoverrides::toggle_window_fullscreen;
 use eframe::egui;
 use egui::Pos2;
-use windows::Win32::Foundation::HWND;
 
 pub fn draw_topbar(
     ui: &mut egui::Ui,

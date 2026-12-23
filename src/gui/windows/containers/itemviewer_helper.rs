@@ -7,6 +7,7 @@ use crate::core::utils::text::{apply_eden_text_overrides, paint_truncated_text};
 use crate::core::utils::widgets::{
     apply_eden_visual_overrides, clickable_icon, draw_checkbox, loading_spinner,
 };
+use crate::core::window_handle::HWND;
 use crate::gui::icon_system::{AppIcon, paint_icon};
 use crate::gui::theme::{ThemePalette, apply_checkbox_colors, error_color};
 use crate::gui::utils::{
@@ -29,7 +30,6 @@ use egui::text::{CCursor, CCursorRange};
 use egui::{FontFamily, FontId};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::HWND;
 
 const ITEM_VIEWER_COLUMN_RESIZE_ACTIVE_ID: &str = "item_viewer_column_resize_active";
 
@@ -177,6 +177,7 @@ pub fn handle_context_menu_actions(
     let all_shortcuts = context_paths.iter().all(|path| {
         path.extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+            || (cfg!(not(windows)) && path.is_symlink())
     });
 
     // Load the shell menu once per selection (used for "Open with" and "Show more options").
@@ -354,8 +355,8 @@ pub fn handle_context_menu_actions(
                 }
             } else {
                 ui.scope(|ui| {
-                    ui.style_mut().spacing.button_padding = egui::vec2(38.0, 7.0);
-                    ui.menu_button("Open with", |ui| {
+                    ui.style_mut().spacing.button_padding = egui::vec2(46.0, 7.0);
+                    let row = ui.menu_button("Open with", |ui| {
                         draw_shell_menu_items(
                             ui,
                             &open_with.children,
@@ -364,6 +365,17 @@ pub fn handle_context_menu_actions(
                             all_shortcuts,
                         );
                     });
+                    let row = row.response.rect;
+                    crate::gui::explorer_style::paint_glyph(
+                        ui.painter(),
+                        egui::Rect::from_center_size(
+                            egui::pos2(row.left() + 22.0, row.center().y),
+                            egui::vec2(16.0, 16.0),
+                        ),
+                        glyph::OPEN_WITH,
+                        16.0,
+                        xc.text,
+                    );
                 });
             }
         }
@@ -394,6 +406,12 @@ pub fn handle_context_menu_actions(
         ));
         ui.close();
     }
+    if win11_menu_item(ui, &xc, Some(glyph::RENAME), "Copy name", None, true) {
+        *action = Some(ItemViewerAction::Context(
+            ItemViewerContextAction::CopyName(context_paths.clone()),
+        ));
+        ui.close();
+    }
     if win11_menu_item(
         ui,
         &xc,
@@ -413,6 +431,9 @@ pub fn handle_context_menu_actions(
         &context_paths,
         crate::core::app_commands::Place::Items,
     );
+    if cfg!(not(windows)) {
+        return;
+    }
     win11_menu_separator(ui, &xc);
     let has_native = hwnd.is_some() && explorer_state.windows_context_menu_cache.is_some();
     if win11_menu_item(
@@ -1203,16 +1224,19 @@ pub fn handle_editing_file_name(
 
         // Show validation tooltip if error flag is set
         if rename_state.validation_error_show {
-            let tooltip_text = format!(
-                "{}{}{}{}{}{}{}",
-                &i18n.tr("tooltip_rename_invalid_text1"),
-                "\n",
-                &i18n.tr("tooltip_rename_invalid_text2"),
-                "\n",
-                &i18n.tr("tooltip_rename_invalid_text3"),
-                "\n",
-                &i18n.tr("tooltip_rename_invalid_text4")
-            );
+            let mut lines = vec![i18n.tr("tooltip_rename_invalid_text1")];
+            if cfg!(windows) {
+                lines.push(i18n.tr("tooltip_rename_invalid_text2"));
+                lines.push(i18n.tr("tooltip_rename_invalid_text3"));
+            } else {
+                /* The same words with the one character Linux forbids. */
+                let rule = i18n.tr("tooltip_rename_invalid_text2");
+                if let Some((words, _)) = rule.split_once('<') {
+                    lines.push(format!("{words}/"));
+                }
+            }
+            lines.push(i18n.tr("tooltip_rename_invalid_text4"));
+            let tooltip_text = lines.join("\n");
 
             // Calculate position above the input field
             let popup_pos = egui::pos2(edit_response.rect.left(), edit_response.rect.top() - 60.0);
@@ -1353,6 +1377,15 @@ pub fn paste_event() -> egui::Event {
         pressed: true,
         repeat: false,
         modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+    }
+}
+
+/* On Linux Ctrl+V arrives as the clipboard's text, which a file list has no use for. */
+#[cfg_attr(windows, allow(dead_code))]
+pub fn add_paste_press(input: &mut egui::RawInput) {
+    let pasted = |event: &egui::Event| matches!(event, egui::Event::Paste(_));
+    if input.events.iter().any(pasted) {
+        input.events.push(paste_event());
     }
 }
 
@@ -1569,11 +1602,11 @@ pub fn handle_global_actions(
             if is_recycle_bin_view || is_drive_view {
                 return;
             }
-            // Copy path shortcut - only enabled when exactly one item is selected
-            if explorer_state.selected_paths.len() == 1 {
-                let path = explorer_state.selected_paths.iter().next().unwrap().clone();
+            let mut paths: Vec<PathBuf> = explorer_state.selected_paths.iter().cloned().collect();
+            if !paths.is_empty() {
+                paths.sort();
                 action = Some(ItemViewerAction::Context(
-                    ItemViewerContextAction::CopyPath(vec![path]),
+                    ItemViewerContextAction::CopyPath(paths),
                 ));
             }
         }

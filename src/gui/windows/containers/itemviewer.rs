@@ -5,6 +5,7 @@ use crate::core::icons::IconCache;
 use crate::core::search::NameQuery;
 use crate::core::utils::text::apply_eden_text_overrides;
 use crate::core::utils::widgets::draw_checkbox;
+use crate::core::window_handle::HWND;
 use crate::gui::theme::ThemePalette;
 use crate::gui::utils::truncate_item_text;
 use crate::gui::windows::containers::box_select;
@@ -23,7 +24,6 @@ use egui::{FontFamily, FontId};
 use egui_extras::{Column, TableBuilder};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use windows::Win32::Foundation::HWND;
 
 pub fn draw_item_viewer(
     ui: &mut egui::Ui,
@@ -778,7 +778,7 @@ pub fn draw_item_viewer(
                             }
                         }
 
-                        if row_resp.double_clicked() && !drag_state.active && !is_non_ntfs_drive {
+                        if crate::gui::explorer_style::double_clicked(&row_resp) && !drag_state.active && !is_non_ntfs_drive {
                             if let Some(a) =
                                 double_click_action(file, modifiers, is_recycle_bin_view)
                             {

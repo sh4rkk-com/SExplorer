@@ -21,6 +21,7 @@ pub enum ItemViewerHeaderColumn {
     Tags,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum ItemViewerAction {
     Sort {
         column: SortColumn,
@@ -83,6 +84,7 @@ pub enum ItemViewerAction {
 pub enum ItemViewerContextAction {
     Copy(Vec<PathBuf>),
     CopyPath(Vec<PathBuf>),
+    CopyName(Vec<PathBuf>),
     Cut(Vec<PathBuf>),
     Paste,
     Restore(Vec<PathBuf>),

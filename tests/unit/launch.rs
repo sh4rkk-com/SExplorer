@@ -1,3 +1,6 @@
+#[path = "../common/mod.rs"]
+mod common;
+
 use super::*;
 use std::path::PathBuf;
 
@@ -6,17 +9,21 @@ fn parses_multiple_paths_and_new_window() {
     let options = parse_args([
         "EdenExplorer.exe",
         "--new-window",
-        "C:\\Projects",
-        "D:\\Archive",
+        &common::local_path("C:\\Projects").to_string_lossy(),
+        &common::local_path("D:\\Archive").to_string_lossy(),
     ])
     .unwrap();
     assert!(options.new_window);
     assert_eq!(
         options.paths,
-        vec![PathBuf::from("C:\\Projects"), PathBuf::from("D:\\Archive")]
+        vec![
+            common::local_path("C:\\Projects"),
+            common::local_path("D:\\Archive")
+        ]
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn allows_dash_prefixed_paths_after_double_dash() {
     let options = parse_args(["EdenExplorer.exe", "--", "-folder"]).unwrap();
@@ -68,10 +75,18 @@ fn normalizes_recycle_bin_aliases() {
 
 #[test]
 fn preserves_normal_directories() {
-    let options = parse_args(["EdenExplorer.exe", "C:\\Projects", "D:\\Archive"]).unwrap();
+    let options = parse_args([
+        "EdenExplorer.exe",
+        &common::local_path("C:\\Projects").to_string_lossy(),
+        &common::local_path("D:\\Archive").to_string_lossy(),
+    ])
+    .unwrap();
     assert_eq!(
         options.paths,
-        vec![PathBuf::from("C:\\Projects"), PathBuf::from("D:\\Archive")]
+        vec![
+            common::local_path("C:\\Projects"),
+            common::local_path("D:\\Archive")
+        ]
     );
 }
 
@@ -103,8 +118,36 @@ fn default_switches_are_read() {
     assert_eq!(read("--new-window"), None);
 }
 
+#[cfg(windows)]
 #[test]
 fn a_quoted_drive_root_survives_windows_argument_rules() {
     let options = parse_args(["SExplorer.exe", "C:\""]).unwrap();
     assert_eq!(options.paths, vec![PathBuf::from("C:\\")]);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn linux_arguments_may_be_uris_relative_or_after_a_double_dash() {
+    let read = |args: &[&str]| {
+        parse_args(std::iter::once("sexplorer").chain(args.iter().copied())).unwrap()
+    };
+    let options = read(&[
+        "--new-window",
+        "file:///home/a%20b",
+        "--",
+        "/-dash",
+        "/quote\"",
+    ]);
+    assert!(options.new_window);
+    assert_eq!(
+        options.paths,
+        ["/home/a b", "/-dash", "/quote\""].map(PathBuf::from)
+    );
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(read(&["src"]).paths, [here.join("src")]);
+    assert!(read(&["--everything"]).everything);
+    let search = read(&["--everything", "ext:mp4", "-draft", "size:>1gb"]);
+    assert_eq!(search.search, "ext:mp4 -draft size:>1gb");
+    assert!(search.paths.is_empty());
+    assert_eq!(read(&["--select=/a/b"]).select, Some("/a/b".into()));
 }

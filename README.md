@@ -34,6 +34,32 @@ SExplorer gives you the same Explorer, pixel for pixel, as a project you can ope
 change colours, move buttons, add commands or build something new on top of it. Nothing to
 relearn, nothing to install: download the zip and run `SExplorer.exe`, no admin rights needed.
 
+## Linux
+
+SExplorer also runs on Linux (X11, and Wayland through XWayland). Build and install it for
+your own user, no root needed:
+
+```sh
+tools/install-linux.sh
+```
+
+That puts `sexplorer` in `~/.local/bin` and adds **SExplorer** and **Everything** to the
+application menu. It does not replace your default file manager; `sexplorer --make-default`
+does, and `sexplorer --undo-default` puts the old one back. `tools/install-linux.sh --remove`
+uninstalls it.
+
+- **Address bar**: type a path, `~`, `$HOME/...` or a file to open it. Anything that is a
+  command runs in a terminal in the folder you are looking at, for example `git status`.
+- **Everything** (Ctrl+Shift+F, or `sexplorer --everything [text]`): finds any file or folder
+  on every mounted drive as you type. It understands `*.txt`, `a|b`, `!word`, `"exact words"`,
+  `ext:jpg;png`, `size:>1gb`, `dm:today`, `folder:`, `regex:` and more. The index stays on your
+  computer, in `~/.cache/sexplorer`, readable only by you.
+- **Copying** works with other programs both ways, including Nemo, Nautilus and Dolphin.
+- Deleted files go to the normal desktop trash.
+
+Network places open in the desktop's own file manager, and the entries that Windows programs
+add to the right-click menu do not exist here.
+
 ## Editions
 
 - **SExplorer** (this repository): the faithful 1:1 recreation. A clean base to fork and

@@ -54,7 +54,7 @@ separators, as Windows paths do. Unit tests never touch the user's file. */
 static CHOICES: Mutex<Option<HashMap<String, GroupBy>>> = Mutex::new(None);
 
 fn folder_key(dir: &Path) -> String {
-    dir.to_string_lossy().trim_end_matches('\\').to_lowercase()
+    crate::core::utils::paths::path_key(dir)
 }
 
 fn with_choices<R>(f: impl FnOnce(&mut HashMap<String, GroupBy>) -> R) -> Option<R> {
@@ -132,12 +132,7 @@ pub fn forget_all_group_choices() {
 }
 
 pub(crate) fn default_group_by(dir: &Path, downloads: Option<&Path>) -> GroupBy {
-    let same = |a: &Path, b: &Path| {
-        a.to_string_lossy()
-            .trim_end_matches('\\')
-            .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'))
-    };
-    if downloads.is_some_and(|d| same(d, dir)) {
+    if downloads.is_some_and(|d| crate::core::utils::paths::same_path(d, dir)) {
         GroupBy::DateModified
     } else {
         GroupBy::None

@@ -2,51 +2,22 @@ use crate::core::fs::{MY_HOME_PATH, MY_PC_PATH, MY_RECYCLE_BIN_PATH};
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
 use rust_embed::RustEmbed;
 use std::borrow::Cow;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use unic_langid::LanguageIdentifier;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
-use windows::Win32::System::Threading::{
-    CreateMutexW, INFINITE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE,
-    WaitForSingleObject,
-};
-use windows::core::PCWSTR;
+
+#[cfg(windows)]
+#[path = "windows/launch.rs"]
+mod native;
+#[cfg(not(windows))]
+#[path = "linux/launch.rs"]
+mod native;
+#[allow(unused_imports)]
+pub use native::*;
 
 #[derive(RustEmbed)]
 #[folder = "locales/"]
 struct LaunchLocalizations;
-
-const INSTANCE_MUTEX: &str = "Local\\SExplorer.SingleInstance.v1";
-const LANGUAGE_MAP: &[(u16, &str)] = &[
-    // English
-    (0x0409, "en-US"),
-    (0x0809, "en-US"),
-    (0x0C09, "en-US"),
-    (0x1009, "en-US"),
-    (0x1409, "en-US"),
-    (0x1809, "en-US"),
-    (0x1C09, "en-US"),
-    (0x2009, "en-US"),
-    (0x2409, "en-US"),
-    (0x2809, "en-US"),
-    (0x2C09, "en-US"),
-    (0x3009, "en-US"),
-    (0x3409, "en-US"),
-    // Indonesian
-    (0x0421, "id-ID"),
-    // Japanese
-    (0x0411, "ja-JP"),
-    // Chinese
-    (0x0404, "zh-TW"),
-    (0x0804, "zh-CN"),
-    (0x0C04, "zh-HK"),
-];
-
-pub struct InstanceGuard {
-    handle: HANDLE,
-}
 
 #[derive(Debug, Default)]
 pub struct LaunchOptions {
@@ -54,6 +25,14 @@ pub struct LaunchOptions {
     pub new_window: bool,
     pub background: bool,
     pub quit: bool,
+    /* The window that searches every drive. */
+    pub everything: bool,
+    /* What to search for there: all that follows --everything. */
+    pub search: String,
+    /* The file with the tab that this window opens for; see `window_family`. */
+    pub float: Option<PathBuf>,
+    /* An item to select in the folder it lies in. */
+    pub select: Option<PathBuf>,
     /* Some(true) makes SExplorer the default for folders, Some(false) undoes it. */
     pub set_default: Option<bool>,
 }
@@ -62,6 +41,7 @@ pub struct LaunchOptions {
 pub enum LaunchError {
     UnknownOption(String),
     InvalidDirectory(PathBuf),
+    #[cfg_attr(not(windows), allow(dead_code))]
     MutexCreate(String),
 }
 
@@ -99,8 +79,6 @@ struct LaunchI18n {
 impl LaunchI18n {
     fn new() -> Self {
         let locale = system_locale();
-        println!("Windows locale: {}", locale);
-
         let langid = LanguageIdentifier::from_str(&locale)
             .unwrap_or_else(|_| LanguageIdentifier::from_str("en-US").unwrap());
 
@@ -139,26 +117,6 @@ impl LaunchI18n {
     }
 }
 
-impl Drop for InstanceGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = ReleaseMutex(self.handle);
-            let _ = CloseHandle(self.handle);
-        }
-    }
-}
-
-#[cfg(windows)]
-pub fn system_locale() -> String {
-    let langid = unsafe { GetUserDefaultUILanguage() };
-
-    LANGUAGE_MAP
-        .iter()
-        .find(|(id, _)| *id == langid)
-        .map(|(_, locale)| (*locale).to_string())
-        .unwrap_or_else(|| "en-US".to_string())
-}
-
 pub fn parse_args<I, S>(args: I) -> Result<LaunchOptions, LaunchError>
 where
     I: IntoIterator<Item = S>,
@@ -169,7 +127,12 @@ where
 
     for raw in args.into_iter().skip(1) {
         let arg = raw.into();
-        if !after_double_dash && arg == "--" {
+        if options.everything {
+            if !options.search.is_empty() {
+                options.search.push(' ');
+            }
+            options.search.push_str(&arg);
+        } else if !after_double_dash && arg == "--" {
             after_double_dash = true;
         } else if !after_double_dash && arg == "--new-window" {
             options.new_window = true;
@@ -177,6 +140,18 @@ where
             options.background = true;
         } else if !after_double_dash && arg == "--quit" {
             options.quit = true;
+        } else if cfg!(not(windows)) && !after_double_dash && arg == "--everything" {
+            options.everything = true;
+        } else if cfg!(not(windows))
+            && !after_double_dash
+            && let Some(file) = arg.strip_prefix("--float=")
+        {
+            options.float = Some(PathBuf::from(file));
+        } else if cfg!(not(windows))
+            && !after_double_dash
+            && let Some(item) = arg.strip_prefix("--select=")
+        {
+            options.select = Some(PathBuf::from(item));
         } else if !after_double_dash && arg == "--make-default" {
             options.set_default = Some(true);
         } else if !after_double_dash && arg == "--undo-default" {
@@ -184,11 +159,28 @@ where
         } else if !after_double_dash && arg.starts_with('-') {
             return Err(LaunchError::UnknownOption(arg));
         } else if !arg.is_empty() {
-            options.paths.push(normalize_path(PathBuf::from(arg)));
+            options.paths.push(path_from_argument(&arg));
         }
     }
 
     Ok(options)
+}
+
+/* Other programs may hand over a file URI, and a relative path counts from where the
+command was given. */
+fn path_from_argument(arg: &str) -> PathBuf {
+    #[cfg(not(windows))]
+    if let Some(path) = crate::core::utils::clipboard::parse_uris(arg)
+        .into_iter()
+        .next()
+    {
+        return path;
+    }
+    let path = normalize_path(PathBuf::from(arg));
+    if cfg!(windows) || is_virtual_path(&path) {
+        return path;
+    }
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 pub fn existing_directories(options: &LaunchOptions) -> Result<Vec<PathBuf>, LaunchError> {
@@ -207,79 +199,12 @@ pub fn existing_directories(options: &LaunchOptions) -> Result<Vec<PathBuf>, Lau
 
 pub enum Instance {
     /* The first SExplorer: it stays in memory when its window is closed. */
+    #[cfg_attr(not(windows), allow(dead_code))]
     Resident(InstanceGuard),
     /* One more window beside the ones already open. */
     Extra,
     /* A window that waited in memory took over. */
     Done,
-}
-
-/* Every launch gets its own window, as in File Explorer. One that waits in memory is used
-when there is one, so opening a window costs no process, graphics or font start-up. A
-`--background` launch (at sign-in) that finds SExplorer running has nothing to do. */
-pub fn acquire_or_forward(paths: &[PathBuf], background: bool) -> Result<Instance, LaunchError> {
-    let name = wide(INSTANCE_MUTEX);
-    let handle = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) }
-        .map_err(|e| LaunchError::MutexCreate(e.to_string()))?;
-    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
-        return Ok(Instance::Resident(InstanceGuard { handle }));
-    }
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    if background || crate::core::window_family::open_in_waiting_window(paths) {
-        return Ok(Instance::Done);
-    }
-    Ok(Instance::Extra)
-}
-
-pub fn resident_is_running() -> bool {
-    open_resident_mutex().is_some_and(|handle| {
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        true
-    })
-}
-
-/* Returns once the resident SExplorer has ended, however it ended. */
-pub fn wait_for_resident_to_end() {
-    let Some(handle) = open_resident_mutex() else {
-        return;
-    };
-    unsafe {
-        WaitForSingleObject(handle, INFINITE);
-        let _ = ReleaseMutex(handle);
-        let _ = CloseHandle(handle);
-    }
-}
-
-fn open_resident_mutex() -> Option<HANDLE> {
-    let name = wide(INSTANCE_MUTEX);
-    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) }.ok()
-}
-
-/* A parked SExplorer gives its pages back to Windows; they come back on use. */
-pub fn trim_working_set() {
-    use windows::Win32::System::Memory::{
-        SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
-    };
-    use windows::Win32::System::Threading::GetCurrentProcess;
-    unsafe {
-        let _ = SetProcessWorkingSetSizeEx(
-            GetCurrentProcess(),
-            usize::MAX,
-            usize::MAX,
-            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
-        );
-    }
-}
-
-pub(crate) fn wide(value: &str) -> Vec<u16> {
-    std::ffi::OsStr::new(value)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
 }
 
 fn load_locale(bundle: &mut FluentBundle<FluentResource>, locale: &str) {
@@ -326,7 +251,9 @@ pub fn normalize_path(path: PathBuf) -> PathBuf {
     let value = path.to_string_lossy();
 
     /* Windows opens a drive with "C:\", where \" reads as an escaped quote. */
-    if let Some(root) = value.strip_suffix('"') {
+    if cfg!(windows)
+        && let Some(root) = value.strip_suffix('"')
+    {
         return normalize_path(PathBuf::from(format!("{root}\\")));
     }
 

@@ -16,6 +16,18 @@ pub struct DropTargets {
     pub nav_targets: Vec<DropTargetRegion>,
 }
 
+impl DropTargets {
+    /* The folder a drop at this place goes into. */
+    pub fn at(&self, pos: egui::Pos2) -> Option<PathBuf> {
+        [&self.breadcrumb_target, &self.tab_target, &self.item_target]
+            .into_iter()
+            .chain(&self.nav_targets)
+            .chain(&self.item_background_targets)
+            .find(|region| region.target.is_some() && region.rect.is_some_and(|r| r.contains(pos)))
+            .and_then(|region| region.target.clone())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum NativeDropCommand {
     TransferFiles {

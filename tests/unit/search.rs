@@ -1,3 +1,6 @@
+#[path = "../common/mod.rs"]
+mod common;
+
 use super::{NameQuery, SearchRequest, location_below, start_search};
 use crate::core::fs::DateStyle;
 use std::path::Path;
@@ -53,12 +56,13 @@ fn finds_files_in_subfolders_and_then_ends() {
 
 #[test]
 fn location_is_relative_to_the_searched_folder() {
-    let root = Path::new("A:\\Music");
-    let deep = location_below(Path::new("A:\\Music\\Adds\\x.wav"), root);
+    let root = &common::local_path("A:\\Music");
+    let nested = common::local_path("A:\\Music\\Adds\\x.wav");
+    let deep = location_below(&nested, root);
     assert_eq!(deep, Some(Path::new("Adds")));
     assert_eq!(
-        location_below(Path::new("A:\\Music\\x.wav"), root),
+        location_below(&common::local_path("A:\\Music\\x.wav"), root),
         Some(Path::new(""))
     );
-    assert_eq!(location_below(Path::new("B:\\x.wav"), root), None);
+    assert_eq!(location_below(&common::local_path("B:\\x.wav"), root), None);
 }

@@ -9,6 +9,7 @@ use crate::core::i18n::I18n;
 use crate::core::icons::IconCache;
 use crate::core::utils::files::{folder_type_name, format_size, get_file_type_name};
 use crate::core::utils::thumbnails::ThumbnailService;
+use crate::core::window_handle::HWND;
 use crate::gui::explorer_style::{self as xs, ExplorerColors};
 use crate::gui::theme::ThemePalette;
 use crate::gui::windows::containers::box_select;
@@ -30,7 +31,6 @@ use egui::{Color32, FontFamily, FontId, Pos2, Rect, Vec2, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use windows::Win32::Foundation::HWND;
 
 const LINE_HEIGHT: f32 = 16.0;
 const LEFT_MARGIN: f32 = 10.0;
@@ -697,7 +697,10 @@ pub fn draw_gallery_view(
                                 action = Some(a);
                             }
                         }
-                        if response.double_clicked() && !drag_state.active && !modal_input_blocked {
+                        if crate::gui::explorer_style::double_clicked(&response)
+                            && !drag_state.active
+                            && !modal_input_blocked
+                        {
                             if let Some(a) = double_click_action(file, modifiers, false) {
                                 action = Some(a);
                             }

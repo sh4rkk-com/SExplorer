@@ -224,3 +224,15 @@ fn ctrl_wheel_walks_the_views_and_stops_at_both_ends() {
     assert_eq!(view_after_steps(Some(S::Content), -3), Some(S::Content));
     assert_eq!(view_after_steps(None, 20), Some(S::ExtraLarge));
 }
+
+#[test]
+fn pasted_text_also_counts_as_the_paste_key() {
+    let mut input = eframe::egui::RawInput::default();
+    super::add_paste_press(&mut input);
+    assert!(input.events.is_empty());
+    input
+        .events
+        .push(eframe::egui::Event::Paste("file:///a".into()));
+    super::add_paste_press(&mut input);
+    assert!(input.events.contains(&super::paste_event()));
+}

@@ -1,5 +1,6 @@
 use crate::core::i18n::I18n;
 use crate::core::icons::IconCache;
+use crate::core::window_handle::HWND;
 use crate::gui::dragdrop::DropTargets;
 use crate::gui::theme::ThemePalette;
 use crate::gui::windows::containers::enums::ItemViewerAction;
@@ -16,7 +17,6 @@ use egui_extras::{Size, StripBuilder};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use windows::Win32::Foundation::HWND;
 
 // Draws one view's breadcrumb + item viewer + status bar (the content of
 // either half of a split tab, or the whole content area for an unsplit tab).

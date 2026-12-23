@@ -8,6 +8,7 @@ use crate::core::indexer::{
 use crate::core::utils::tabs::update_tab_infos_cache;
 use crate::core::utils::thumbnails::ThumbnailService;
 use crate::core::window_family::{Request, take_requests};
+use crate::core::window_handle::HWND;
 use crate::gui::dragdrop::{DragDropBackend, DropTargets};
 use crate::gui::explorer_style as xs;
 use crate::gui::theme::{
@@ -42,7 +43,7 @@ use crate::gui::windows::tab_moves::{FloatingTab, TabPull};
 use crate::gui::windows::windowsoverrides as native;
 use crate::gui::windows::windowsoverrides::{
     CAPTION_CONTROLS_WIDTH, TITLE_BAR_HEIGHT, apply_window_override, apply_window_theme,
-    consume_clipboard_dirty, install_wndproc, set_window_position,
+    consume_clipboard_dirty, set_window_position,
 };
 use eframe::egui;
 use std::collections::HashMap;
@@ -51,10 +52,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Foundation::{POINT, RECT};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reveal {
@@ -144,7 +141,7 @@ fn default_locale_for_system(system_locale: &str) -> &'static str {
     }
 }
 
-fn system_theme_mode() -> ThemeMode {
+pub(crate) fn system_theme_mode() -> ThemeMode {
     if crate::core::shell_settings::windows_app_mode_is_light() {
         ThemeMode::Light
     } else {
@@ -429,6 +426,11 @@ impl MainWindow {
     /* The native viewport applies the maximized state at start-up. Avoid calling ShowWindow
     again here, which causes a visible normal-to-maximized flash. */
     fn place_window(&self, hwnd: HWND) {
+        #[cfg(not(windows))]
+        if let Some(bounds) = native::floating_bounds() {
+            set_window_position(hwnd, bounds.x, bounds.y);
+            return;
+        }
         if self.opens_maximized() {
             return;
         }
@@ -548,8 +550,49 @@ impl MainWindow {
     }
 }
 
+#[cfg(not(windows))]
+impl MainWindow {
+    /* Opened on the folder an item lies in, with the item selected. */
+    pub fn showing(mut self, item: &std::path::Path) -> Self {
+        let Some(dir) = item.parent() else {
+            return self;
+        };
+        self.open_startup_paths(&[dir.to_path_buf()]);
+        let side = self.focused_split;
+        self.active_tab_mut()
+            .view_mut(side)
+            .explorer_state
+            .pending_selection_paths = Some(vec![item.to_path_buf()]);
+        self
+    }
+
+    /* Everything a closing window leaves behind, however it is closed. */
+    fn watch_close(&mut self, ctx: &egui::Context) {
+        use crate::core::file_dialogs::{self as dialogs, Question};
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if !dialogs::operations().is_empty() && !crate::gui::windows::file_dialogs::closes_anyway()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if dialogs::current() != Some(Question::CloseWhileBusy) {
+                dialogs::show(Question::CloseWhileBusy);
+            }
+            return;
+        }
+        if let Some(hwnd) = self.hwnd {
+            native::save_manual_window_size(hwnd);
+        }
+    }
+}
+
 impl eframe::App for MainWindow {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(not(windows))]
+        {
+            native::filter_input(_ctx, raw_input);
+            crate::gui::windows::containers::itemviewer_helper::add_paste_press(raw_input);
+        }
         if crate::gui::windows::windowsoverrides::take_paste_press() {
             raw_input
                 .events
@@ -580,6 +623,18 @@ impl eframe::App for MainWindow {
             self.handle_request(ctx, request);
         }
         self.join_window_below();
+        #[cfg(not(windows))]
+        {
+            self.watch_close(ctx);
+            if ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::F,
+                )
+            }) {
+                crate::core::window_family::open_everything();
+            }
+        }
         if self.background_start == Some(true) {
             self.background_start = None;
             if self.parked {
@@ -621,14 +676,10 @@ impl eframe::App for MainWindow {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
 
-                unsafe {
-                    if let Err(e) = install_wndproc(hwnd) {
-                        eprintln!("Failed to install wndproc: {}", e);
-                    }
-                }
+                native::attach(hwnd);
 
                 self.dragdrop = Some(Box::new(
-                    crate::gui::windows::dragdrop::WindowsDragDropBackend::new(Some(hwnd)),
+                    crate::gui::windows::dragdrop::NativeDragDropBackend::new(Some(hwnd)),
                 ));
             } else {
                 eprintln!("Failed to get HWND on first frame");
@@ -638,9 +689,12 @@ impl eframe::App for MainWindow {
         if !self.window_override_set {
             if let Some(hwnd) = self.hwnd {
                 apply_window_override(hwnd, &palette);
+                #[cfg(windows)]
                 let alpha_surface = frame
                     .wgpu_render_state()
                     .is_some_and(|rs| rs.adapter.get_info().backend == eframe::wgpu::Backend::Dx12);
+                #[cfg(not(windows))]
+                let alpha_surface = false;
                 xs::set_mica_active(
                     alpha_surface
                         && crate::gui::windows::windowsoverrides::apply_system_backdrop(
@@ -1045,7 +1099,11 @@ impl eframe::App for MainWindow {
                                 (SplitSide::Primary, primary_rect, primary_focused),
                                 (SplitSide::Secondary, secondary_rect, !primary_focused),
                             ] {
-                                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                /* Without a name of its own each side would share scroll and column state. */
+                                let pane = egui::UiBuilder::new()
+                                    .id_salt(("split", side == SplitSide::Secondary))
+                                    .max_rect(rect);
+                                ui.scope_builder(pane, |ui| {
                                     ui.set_clip_rect(rect);
                                     if focused {
                                         ui.painter().hline(
@@ -1333,6 +1391,22 @@ impl eframe::App for MainWindow {
                     .filter_map(|file| file.path.clone())
                     .collect()
             });
+            #[cfg(not(windows))]
+            if !dropped_paths.is_empty()
+                && let Some(crate::gui::dragdrop::NativeDropCommand::TransferFiles {
+                    sources,
+                    target_dir,
+                    effect,
+                }) =
+                    crate::gui::windows::dragdrop::dropped(self.hwnd, &drop_targets, dropped_paths)
+            {
+                pending_action = Some(ItemViewerAction::TransferItems {
+                    sources,
+                    target_dir,
+                    effect,
+                });
+            }
+            #[cfg(windows)]
             if !dropped_paths.is_empty() {
                 pending_action = Some(ItemViewerAction::FilesDropped(dropped_paths));
             }
@@ -1344,32 +1418,7 @@ impl eframe::App for MainWindow {
         }
         if pending_action.is_none() && primary_drag_active && !native_drag_active {
             let pointer_inside = if let Some(hwnd) = self.hwnd {
-                unsafe {
-                    let mut screen_pt = POINT::default();
-                    if GetCursorPos(&mut screen_pt).is_err() {
-                        false
-                    } else {
-                        let mut client_rect = RECT::default();
-                        if GetClientRect(hwnd, &mut client_rect).is_err() {
-                            false
-                        } else {
-                            let mut top_left = POINT {
-                                x: client_rect.left,
-                                y: client_rect.top,
-                            };
-                            let mut bottom_right = POINT {
-                                x: client_rect.right,
-                                y: client_rect.bottom,
-                            };
-                            let _ = ClientToScreen(hwnd, &mut top_left);
-                            let _ = ClientToScreen(hwnd, &mut bottom_right);
-                            screen_pt.x >= top_left.x
-                                && screen_pt.x < bottom_right.x
-                                && screen_pt.y >= top_left.y
-                                && screen_pt.y < bottom_right.y
-                        }
-                    }
-                }
+                native::cursor_is_inside(hwnd)
             } else {
                 true
             };
@@ -1460,6 +1509,15 @@ impl eframe::App for MainWindow {
         self.handle_sidebar_action(sidebar_action, sidebar_drag_sources.as_deref());
         self.handle_tabs_action(tabs_action, tabs_drag_sources.as_deref());
         self.follow_pulled_tab(ui.ctx());
+        #[cfg(not(windows))]
+        {
+            crate::gui::windows::file_dialogs::draw(ui.ctx());
+            if crate::core::file_dialogs::take_reload() {
+                self.load_path();
+            }
+            crate::gui::windows::properties::draw(ui.ctx(), self.icon_cache.as_ref());
+            native::show_resize_cursor(ui.ctx());
+        }
         if let Reveal::Draw { focus } = self.reveal {
             self.reveal = Reveal::Drawn { focus };
             ui.ctx().request_repaint();

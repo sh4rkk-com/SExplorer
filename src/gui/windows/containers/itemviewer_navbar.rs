@@ -13,7 +13,6 @@ use eframe::egui;
 use egui::FontId;
 use egui::text::{CCursor, CCursorRange};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub fn draw_itemviewer_navigation_bar(
     ui: &mut egui::Ui,
@@ -608,29 +607,12 @@ fn draw_navigation_bar_buttons(
 }
 
 pub(crate) fn open_default_terminal(current_dir: &Path) {
-    let start_dir = if current_dir.to_string_lossy() == MY_PC_PATH || !current_dir.exists() {
+    let start_dir = if crate::core::launch::is_virtual_path(current_dir) || !current_dir.exists() {
         dirs::home_dir().unwrap_or_else(|| current_dir.to_path_buf())
     } else {
         current_dir.to_path_buf()
     };
-
-    let launched = Command::new("wt.exe")
-        .arg("-d")
-        .arg(&start_dir)
-        .spawn()
-        .is_ok()
-        || Command::new("powershell.exe")
-            .current_dir(&start_dir)
-            .spawn()
-            .is_ok()
-        || Command::new("cmd.exe")
-            .current_dir(&start_dir)
-            .spawn()
-            .is_ok();
-
-    if !launched {
-        eprintln!("Failed to open terminal");
-    }
+    crate::gui::windows::native_ops::open_terminal(&start_dir);
 }
 
 fn measure_breadcrumb_width(ui: &egui::Ui, font_id: &egui::FontId, text: &str) -> f32 {

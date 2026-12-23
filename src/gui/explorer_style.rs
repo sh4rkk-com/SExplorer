@@ -157,6 +157,7 @@ pub fn nav_pane_width_from(sizer: &[u8]) -> Option<f32> {
 }
 
 /* Reads a DWORD from HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced. */
+#[cfg_attr(not(windows), allow(unused_variables))]
 pub fn read_explorer_dword(name: &str) -> Option<u32> {
     #[cfg(windows)]
     unsafe {
@@ -223,7 +224,6 @@ pub fn fluent_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(FLUENT_FAMILY.into()))
 }
 
-/* Segoe UI Semibold, read from Windows at runtime like the icon font. */
 const SEMIBOLD_FAMILY: &str = "semibold";
 
 /* A new font set is bound from the next frame on; until then the regular face serves. */
@@ -237,16 +237,12 @@ pub fn semibold_family(ctx: &egui::Context) -> FontFamily {
 }
 
 pub fn register_semibold(fonts: &mut egui::FontDefinitions) {
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    let path = std::path::Path::new(&windir)
-        .join("Fonts")
-        .join("seguisb.ttf");
     let mut faces = fonts
         .families
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    if let Ok(bytes) = std::fs::read(path) {
+    if let Some(bytes) = crate::core::utils::fonts::semibold_font() {
         fonts.font_data.insert(
             SEMIBOLD_FAMILY.to_string(),
             std::sync::Arc::new(egui::FontData::from_owned(bytes)),
@@ -687,23 +683,18 @@ pub fn system_accent_opt() -> Option<Color32> {
     })
 }
 
-/* Loads Segoe Fluent Icons (or Segoe MDL2 Assets on Windows 10) from the
-system font folder at runtime. The font is not bundled. */
+/* Loads the font behind the glyph code points below. */
 pub fn register_fluent_icons(fonts: &mut egui::FontDefinitions) -> bool {
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    for file in ["SegoeIcons.ttf", "segmdl2.ttf"] {
-        let path = std::path::Path::new(&windir).join("Fonts").join(file);
-        if let Ok(bytes) = std::fs::read(&path) {
-            fonts.font_data.insert(
-                FLUENT_FAMILY.to_string(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            fonts.families.insert(
-                FontFamily::Name(FLUENT_FAMILY.into()),
-                vec![FLUENT_FAMILY.to_string()],
-            );
-            return true;
-        }
+    if let Some(bytes) = crate::core::utils::fonts::icon_font() {
+        fonts.font_data.insert(
+            FLUENT_FAMILY.to_string(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts.families.insert(
+            FontFamily::Name(FLUENT_FAMILY.into()),
+            vec![FLUENT_FAMILY.to_string()],
+        );
+        return true;
     }
     // No icon font: map the family to the default so glyph lookups still resolve.
     let fallback = fonts
@@ -781,6 +772,20 @@ pub fn paint_glyph_two_tone(
 
 /* A flat Explorer toolbar button: transparent until hovered, rounded 4px.
 Returns the response; the caller paints the content. */
+/* A double-click that comes soon after a click on something else is a triple click to egui,
+which does not look at where the first one was. */
+pub fn double_clicked(resp: &egui::Response) -> bool {
+    const LONGEST_TRIPLE: f64 = 1.0;
+    let id = egui::Id::new("sx_last_double_click");
+    let time = resp.ctx.input(|i| i.time);
+    if resp.double_clicked() {
+        resp.ctx.data_mut(|d| d.insert_temp(id, time));
+        return true;
+    }
+    let last = resp.ctx.data(|d| d.get_temp::<f64>(id));
+    resp.triple_clicked() && last.is_none_or(|last| time - last > LONGEST_TRIPLE)
+}
+
 pub fn flat_button(
     ui: &mut egui::Ui,
     size: egui::Vec2,

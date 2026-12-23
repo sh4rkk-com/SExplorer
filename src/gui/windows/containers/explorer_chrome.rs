@@ -10,6 +10,8 @@ use crate::core::fs::{MY_HOME_PATH, MY_PC_PATH, MY_RECYCLE_BIN_PATH};
 use crate::core::icons::IconCache;
 use crate::core::indexer::SidePane;
 use crate::core::quick_access::QuickAccessItem;
+use crate::core::utils::paths::same_path;
+use crate::core::window_handle::HWND;
 use crate::gui::explorer_style::{
     self as xs, ExplorerColors, glyph, paint_glyph, paint_glyph_two_tone,
 };
@@ -22,6 +24,7 @@ use crate::gui::windows::containers::structs::{
     ItemViewerDisplayMode, ItemViewerNavBarAction, SidebarAction, TabInfo, TabView, TabsAction,
     TopbarAction,
 };
+use crate::gui::windows::native_ops;
 use crate::gui::windows::tab_moves::TabPull;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2,
@@ -29,12 +32,14 @@ use eframe::egui::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use windows::Win32::Foundation::HWND;
 
 /* Shell paths for the virtual folders Explorer shows in its navigation pane. */
 pub const SHELL_HOME: &str = "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}";
 pub const SHELL_GALLERY: &str = "::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}";
 pub const SHELL_THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+/* The window that searches all drives; Linux only. */
+#[cfg(not(windows))]
+pub const EVERYTHING: &str = "::EVERYTHING::";
 pub const SHELL_NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
 pub const SHELL_RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 
@@ -44,6 +49,8 @@ pub const SHELL_RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 
 static DISPLAY_NAMES: LazyLock<Mutex<HashMap<PathBuf, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const FALLBACK_ROOT: &str = if cfg!(windows) { "C:\\" } else { "/" };
 
 /* The name Explorer shows for a path (drive labels, localized folder names). */
 pub fn shell_display_name(path: &Path) -> String {
@@ -62,50 +69,15 @@ pub fn shell_display_name(path: &Path) -> String {
             return name.clone();
         }
     }
-    let name = query_display_name(path).unwrap_or_else(|| {
+    let name = native_ops::display_name(path).unwrap_or_else(|| {
         path.file_name()
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| s.trim_end_matches('\\').to_string())
+            .unwrap_or_else(|| s.trim_end_matches(std::path::MAIN_SEPARATOR).to_string())
     });
     if let Ok(mut cache) = DISPLAY_NAMES.lock() {
         cache.insert(path.to_path_buf(), name.clone());
     }
     name
-}
-
-fn query_display_name(path: &Path) -> Option<String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-    use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW};
-    use windows::core::PCWSTR;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    unsafe {
-        let mut info = SHFILEINFOW::default();
-        let res = SHGetFileInfoW(
-            PCWSTR(wide.as_ptr()),
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            Some(&mut info),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_DISPLAYNAME,
-        );
-        if res == 0 {
-            return None;
-        }
-        let len = info
-            .szDisplayName
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(info.szDisplayName.len());
-        let name = String::from_utf16_lossy(&info.szDisplayName[..len]);
-        if name.is_empty() { None } else { Some(name) }
-    }
-}
-
-/* Opens a shell location (Network, phones) in the real File Explorer. */
-pub fn open_in_windows_explorer(target: &str) {
-    let _ = std::process::Command::new("explorer.exe")
-        .arg(target)
-        .spawn();
 }
 
 // ------------------------------------------------------------------
@@ -120,7 +92,13 @@ fn text_width(ui: &egui::Ui, text: &str) -> f32 {
     })
 }
 
-fn paint_text(painter: &egui::Painter, pos: Pos2, align: Align2, text: &str, color: Color32) {
+pub(crate) fn paint_text(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    color: Color32,
+) {
     painter.text(pos, align, text, xs::text_font(), color);
 }
 
@@ -162,13 +140,17 @@ fn icon_image(
     rect: Rect,
 ) {
     if let Some(tex) = icon_cache.get_small(&shell_path(path), is_dir) {
-        painter.image(
-            (&tex).into(),
-            rect,
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        paint_texture(painter, &tex, rect);
     }
+}
+
+pub(crate) fn paint_texture(painter: &egui::Painter, texture: &egui::TextureHandle, rect: Rect) {
+    painter.image(
+        texture.id(),
+        rect,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
 }
 
 fn tooltip(resp: egui::Response, text: &str) -> egui::Response {
@@ -176,7 +158,7 @@ fn tooltip(resp: egui::Response, text: &str) -> egui::Response {
 }
 
 /* Explorer-style popup menu frame. */
-fn menu_frame(c: &ExplorerColors) -> egui::Frame {
+pub(crate) fn menu_frame(c: &ExplorerColors) -> egui::Frame {
     egui::Frame::new()
         .fill(c.nav_row)
         .stroke(Stroke::new(1.0, c.divider))
@@ -262,7 +244,7 @@ pub(crate) fn new_menu_items(
     c: &ExplorerColors,
     icon_cache: Option<&IconCache>,
     dir: &Path,
-    hwnd: Option<windows::Win32::Foundation::HWND>,
+    hwnd: Option<crate::core::window_handle::HWND>,
     action: &mut Option<ItemViewerAction>,
 ) {
     /* Windows' own New handler gives Explorer's exact list and icons. */
@@ -418,7 +400,7 @@ fn paint_pin(painter: &egui::Painter, rect: Rect, size: f32, color: Color32) {
     paint_glyph(painter, rect, glyph::PIN, size, color);
 }
 
-fn menu_item(
+pub(crate) fn menu_item(
     ui: &mut egui::Ui,
     c: &ExplorerColors,
     g: Option<char>,
@@ -467,7 +449,7 @@ fn menu_item(
     enabled && resp.clicked()
 }
 
-fn menu_separator(ui: &mut egui::Ui, c: &ExplorerColors) {
+pub(crate) fn menu_separator(ui: &mut egui::Ui, c: &ExplorerColors) {
     let width = menu_row_width(ui, "", 0.0, 0.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, 9.0), Sense::hover());
     ui.painter().hline(
@@ -926,7 +908,7 @@ pub fn draw_tab_strip(
             ui.id().with("sx_tab_drag"),
             Sense::click_and_drag(),
         );
-        if drag_resp.double_clicked() {
+        if crate::gui::explorer_style::double_clicked(&drag_resp) {
             if let Some(hwnd) = hwnd {
                 crate::gui::windows::windowsoverrides::toggle_window_fullscreen(hwnd);
             }
@@ -965,13 +947,15 @@ pub(crate) fn elide(ui: &egui::Ui, text: &str, max_w: f32) -> String {
 }
 
 /* Minimize / maximize / close, 46 px wide like Windows 11. */
-fn draw_caption_buttons(ui: &mut egui::Ui, rect: Rect, c: &ExplorerColors, hwnd: Option<HWND>) {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        IsZoomed, PostMessageW, SW_MINIMIZE, ShowWindow, WM_CLOSE,
-    };
+pub(crate) fn draw_caption_buttons(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    c: &ExplorerColors,
+    hwnd: Option<HWND>,
+) {
+    use crate::gui::windows::windowsoverrides as native;
     let Some(hwnd) = hwnd else { return };
-    let maximized = unsafe { IsZoomed(hwnd).as_bool() };
+    let maximized = native::is_maximized(hwnd);
     let painter = ui.painter_at(rect);
     let h = xs_caption_height();
     for (i, (g, kind)) in [
@@ -1013,16 +997,10 @@ fn draw_caption_buttons(ui: &mut egui::Ui, rect: Rect, c: &ExplorerColors, hwnd:
         }
         paint_glyph(&painter, r, g, 10.0, glyph_color);
         if resp.clicked() {
-            unsafe {
-                match kind {
-                    0 => {
-                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                    }
-                    1 => crate::gui::windows::windowsoverrides::toggle_window_fullscreen(hwnd),
-                    _ => {
-                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                }
+            match kind {
+                0 => native::minimize_window(hwnd),
+                1 => native::toggle_window_fullscreen(hwnd),
+                _ => native::close_window(hwnd),
             }
         }
     }
@@ -1117,6 +1095,21 @@ fn address_history() -> Vec<String> {
         }
     }
     out
+}
+
+/* Takes "." and ".." out of a typed path. */
+fn clean_path(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            part => clean.push(part),
+        }
+    }
+    clean
 }
 
 /* Where a history entry leads: a folder, or one of SExplorer's virtual places. */
@@ -1291,7 +1284,7 @@ pub fn draw_nav_row(
     action
 }
 
-fn input_fill(
+pub(crate) fn input_fill(
     painter: &egui::Painter,
     rect: Rect,
     c: &ExplorerColors,
@@ -1460,20 +1453,44 @@ fn draw_address_bar(
             if lower == "this pc" || lower == "computer" {
                 action.nav_to = Some(PathBuf::from(MY_PC_PATH));
                 exit = true;
+            } else if lower == "home" && !view.nav.current.join(&input).exists() {
+                action.nav_to = Some(PathBuf::from(MY_HOME_PATH));
+                exit = true;
             } else if lower == "recycle bin" || lower == "shell:recyclebinfolder" {
                 action.nav_to = Some(PathBuf::from(MY_RECYCLE_BIN_PATH));
                 exit = true;
             } else {
+                /* A relative path starts at the open folder, as in Explorer. */
                 let expanded = PathBuf::from(expand_environment_variables(&input));
-                if expanded.exists() {
+                let base = &view.nav.current;
+                let expanded = if crate::core::launch::is_virtual_path(base) {
+                    expanded
+                } else {
+                    clean_path(&base.join(expanded))
+                };
+                let command_dir = if crate::core::launch::is_virtual_path(base) {
+                    dirs::home_dir().unwrap_or_else(|| PathBuf::from(FALLBACK_ROOT))
+                } else {
+                    base.clone()
+                };
+                if expanded.is_absolute() && expanded.exists() {
                     remember_address(&input);
-                    action.nav_to = Some(expanded);
+                    if expanded.is_dir() {
+                        action.nav_to = Some(expanded);
+                    } else {
+                        native_ops::open_file(&expanded);
+                    }
                     exit = true;
                 } else if input.contains("://") || input.starts_with("shell:") {
                     // URLs and shell: commands go to Windows, like Explorer does.
-                    open_in_windows_explorer(&input);
+                    native_ops::open_shell_place(&input);
+                    exit = true;
+                } else if native_ops::run_typed_command(&input, &command_dir) {
+                    remember_address(&input);
                     exit = true;
                 } else {
+                    /* Enter took the focus away; without it editing would end unexplained. */
+                    ui.memory_mut(|m| m.request_focus(edit_id));
                     view.breadcrumb_path_error = true;
                     view.breadcrumb_path_error_animation_time = ui.input(|i| i.time);
                 }
@@ -1647,6 +1664,8 @@ fn editable_path(path: &Path) -> String {
         "This PC".to_string()
     } else if s == MY_RECYCLE_BIN_PATH {
         "Recycle Bin".to_string()
+    } else if s == MY_HOME_PATH {
+        "Home".to_string()
     } else {
         s.to_string()
     }
@@ -1720,7 +1739,7 @@ fn list_child_folders(parent: &Path) -> Vec<(String, PathBuf)> {
         .map(|rd| {
             rd.filter_map(|e| e.ok())
                 .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                .filter(|e| !is_hidden_or_system(&e.path()))
+                .filter(|e| !native_ops::is_hidden_or_system(&e.path()))
                 .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
                 .collect()
         })
@@ -1728,13 +1747,6 @@ fn list_child_folders(parent: &Path) -> Vec<(String, PathBuf)> {
     out.sort_by_cached_key(|(n, _)| crate::core::utils::sorting::name_sort_key(n));
     out.truncate(500);
     out
-}
-
-fn is_hidden_or_system(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    std::fs::metadata(path)
-        .map(|m| m.file_attributes() & (0x2 | 0x4) != 0)
-        .unwrap_or(false)
 }
 
 fn draw_search_box(
@@ -1930,7 +1942,7 @@ pub fn draw_command_bar(
     dark_mode: bool,
     has_split: bool,
     icon_cache: Option<&IconCache>,
-    hwnd: Option<windows::Win32::Foundation::HWND>,
+    hwnd: Option<crate::core::window_handle::HWND>,
 ) -> CommandBarOut {
     let mut out = CommandBarOut::default();
     let painter = ui.painter_at(rect);
@@ -2308,13 +2320,22 @@ pub fn draw_command_bar(
                 out.open_terminal = true;
                 ui.close();
             }
+            #[cfg(not(windows))]
+            if menu_item(ui, c, Some(glyph::SEARCH), "Search Everything", false, true) {
+                crate::core::window_family::open_everything();
+                ui.close();
+            }
             // The switch back to Windows: opens this location in the real File Explorer
             // (handy for screen recordings).
             if menu_item(
                 ui,
                 c,
                 Some('\u{EC50}'),
-                "Open in File Explorer",
+                if cfg!(windows) {
+                    "Open in File Explorer"
+                } else {
+                    "Open in the default file manager"
+                },
                 false,
                 true,
             ) {
@@ -2325,7 +2346,7 @@ pub fn draw_command_bar(
                 } else {
                     view.nav.current.to_string_lossy().to_string()
                 };
-                open_in_windows_explorer(&target);
+                native_ops::open_shell_place(&target);
                 ui.close();
             }
             if menu_item(ui, c, Some('\u{E8A9}'), "Split view", has_split, true) {
@@ -2581,17 +2602,13 @@ enum NavToggle {
 
 /* A folder's visible subfolders, sorted by name as Explorer's tree shows them. */
 fn nav_subfolders(path: &Path) -> Vec<(PathBuf, String)> {
-    use std::os::windows::fs::MetadataExt;
-    const HIDDEN: u32 = 0x2;
-    const SYSTEM: u32 = 0x4;
     let mut folders: Vec<(PathBuf, String)> = std::fs::read_dir(path)
         .map(|entries| {
             entries
                 .flatten()
                 .filter(|entry| {
-                    entry
-                        .metadata()
-                        .is_ok_and(|m| m.is_dir() && m.file_attributes() & (HIDDEN | SYSTEM) == 0)
+                    entry.file_type().is_ok_and(|kind| kind.is_dir())
+                        && !native_ops::is_hidden_or_system(&entry.path())
                 })
                 .map(|entry| {
                     (
@@ -2712,32 +2729,48 @@ pub fn draw_nav_pane(
         .cloned()
         .collect();
 
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from(FALLBACK_ROOT));
     let pictures = dirs::picture_dir().unwrap_or_else(|| home.join("Pictures"));
-    let system_drive = std::env::var("SystemDrive")
-        .unwrap_or_else(|_| "C:".into())
-        .to_uppercase();
+    let system_drive = if cfg!(windows) {
+        std::env::var("SystemDrive")
+            .unwrap_or_else(|_| "C:".into())
+            .to_uppercase()
+    } else {
+        "/".to_string()
+    };
 
-    let mut entries: Vec<NavEntry> = Vec::new();
+    let mut entries: Vec<NavEntry> = vec![
+        NavEntry::Item {
+            label: "Home".into(),
+            path: PathBuf::from(MY_HOME_PATH),
+            icon_path: PathBuf::from(SHELL_HOME),
+            pinned: false,
+            indent: 0,
+            expandable: None,
+            toggle: None,
+            external: None,
+        },
+        NavEntry::Item {
+            label: "Gallery".into(),
+            path: pictures,
+            icon_path: PathBuf::from(SHELL_GALLERY),
+            pinned: false,
+            indent: 0,
+            expandable: None,
+            toggle: None,
+            external: None,
+        },
+    ];
+    #[cfg(not(windows))]
     entries.push(NavEntry::Item {
-        label: "Home".into(),
-        path: PathBuf::from(MY_HOME_PATH),
-        icon_path: PathBuf::from(SHELL_HOME),
+        label: "Everything".into(),
+        path: PathBuf::from(EVERYTHING),
+        icon_path: PathBuf::from(EVERYTHING),
         pinned: false,
         indent: 0,
         expandable: None,
         toggle: None,
-        external: None,
-    });
-    entries.push(NavEntry::Item {
-        label: "Gallery".into(),
-        path: pictures,
-        icon_path: PathBuf::from(SHELL_GALLERY),
-        pinned: false,
-        indent: 0,
-        expandable: None,
-        toggle: None,
-        external: None,
+        external: Some(EVERYTHING),
     });
     entries.push(NavEntry::Divider);
     for qa in quick_access {
@@ -2869,10 +2902,10 @@ pub fn draw_nav_pane(
                             let row = r;
                             let is_current = !path.as_os_str().is_empty()
                                 && external.is_none()
-                                && paths_equal(path, current)
+                                && same_path(path, current)
                                 && label.as_str() != "Gallery";
                             let accepts_drop = nav_drop_target(path, *external);
-                            let pins_on_drop = paths_equal(path, Path::new(MY_HOME_PATH));
+                            let pins_on_drop = same_path(path, Path::new(MY_HOME_PATH));
                             if accepts_drop {
                                 drop_targets.nav_targets.push(
                                     crate::gui::dragdrop::DropTargetRegion {
@@ -2889,9 +2922,9 @@ pub fn draw_nav_pane(
                                         && (accepts_drop
                                             || (pins_on_drop && !dragged_folders.is_empty()))
                                 }
-                                None => drag.hover_target.is_some_and(|target| {
-                                    accepts_drop && paths_equal(target, path)
-                                }),
+                                None => drag
+                                    .hover_target
+                                    .is_some_and(|target| accepts_drop && same_path(target, path)),
                             };
                             if drop_hover && released {
                                 if drag.sources.is_some() {
@@ -2990,7 +3023,7 @@ pub fn draw_nav_pane(
 
                             if resp.clicked() {
                                 if let Some(target) = external {
-                                    open_in_windows_explorer(&format!("shell:{}", target));
+                                    native_ops::open_shell_place(&format!("shell:{}", target));
                                 } else {
                                     action.nav_to = Some(path.clone());
                                 }
@@ -3186,6 +3219,9 @@ fn nav_context_menu(
         &[path.to_path_buf()],
         crate::core::app_commands::Place::Items,
     );
+    if cfg!(not(windows)) {
+        return;
+    }
     menu_separator(ui, c);
     if menu_item(ui, c, Some('\u{E712}'), "Show more options", false, true) {
         action.show_more_options = Some(path.to_path_buf());
@@ -3201,7 +3237,7 @@ pub(crate) fn draw_background_menu(
     icon_size: Option<crate::gui::windows::containers::structs::GalleryThumbnailSize>,
     sort: Option<(SortColumn, bool)>,
     icon_cache: Option<&IconCache>,
-    hwnd: Option<windows::Win32::Foundation::HWND>,
+    hwnd: Option<crate::core::window_handle::HWND>,
     action: &mut Option<ItemViewerAction>,
 ) {
     use crate::gui::windows::containers::grouping::{GroupBy, group_by_for};
@@ -3329,6 +3365,9 @@ pub(crate) fn draw_background_menu(
         &[current_dir.to_path_buf()],
         crate::core::app_commands::Place::FolderBackground,
     );
+    if cfg!(not(windows)) {
+        return;
+    }
     menu_separator(ui, c);
     if menu_item(ui, c, Some('\u{E712}'), "Show more options", false, true) {
         *action = Some(ItemViewerAction::ShowFolderShellMenu(
@@ -3336,11 +3375,6 @@ pub(crate) fn draw_background_menu(
         ));
         ui.close();
     }
-}
-
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
-    norm(a) == norm(b)
 }
 
 // ------------------------------------------------------------------
@@ -3698,7 +3732,7 @@ fn draw_home_contents(
                 paint_pin(&painter, pin, 10.0, c.nav_pin);
             }
             let resp = resp.on_hover_text(item.path.to_string_lossy());
-            if resp.double_clicked() {
+            if crate::gui::explorer_style::double_clicked(&resp) {
                 action = Some(ItemViewerAction::Open(item.path.clone()));
             }
             if resp.secondary_clicked() {
@@ -3818,7 +3852,7 @@ fn draw_home_contents(
             c.text_secondary,
         );
         let resp = resp.on_hover_text(recent.path.to_string_lossy());
-        if resp.double_clicked() {
+        if crate::gui::explorer_style::double_clicked(&resp) {
             action = Some(ItemViewerAction::OpenWithDefault(vec![recent.path.clone()]));
         }
         if resp.secondary_clicked() {
@@ -3978,7 +4012,7 @@ pub fn draw_this_pc_tiles(
             any_tile_clicked = true;
             action = Some(ItemViewerAction::ReplaceSelection(f.path.clone()));
         }
-        if resp.double_clicked() {
+        if crate::gui::explorer_style::double_clicked(&resp) {
             action = Some(ItemViewerAction::Open(f.path.clone()));
         }
         if resp.secondary_clicked() {

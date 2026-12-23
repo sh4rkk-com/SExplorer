@@ -4,8 +4,8 @@ mod common;
 use super::{
     MainWindow, active_tab_after_close, adopt_directory_settings, apply_directory_settings_to_view,
     directory_settings_snapshot_for_view, merge_directory_settings,
-    persist_directory_settings_snapshot, prepare_file_location_navigation, rename_item_via_shell,
-    swap_in_relisted_files, tab_index_for_id,
+    persist_directory_settings_snapshot, prepare_file_location_navigation, swap_in_relisted_files,
+    tab_index_for_id,
 };
 use crate::core::utils::tabs::update_tab_infos_cache;
 use crate::gui::utils::{SortColumn, SortKey};
@@ -14,6 +14,7 @@ use crate::gui::windows::containers::structs::SplitSide;
 use crate::gui::windows::containers::structs::{
     GalleryThumbnailSize, ItemViewerDisplayMode, TabView,
 };
+use crate::gui::windows::native_ops::rename_item;
 use crate::gui::windows::structs::{AppSettings, Navigation};
 use std::path::PathBuf;
 
@@ -85,7 +86,7 @@ fn file_location_navigation_marks_tab_metadata_dirty() {
 #[test]
 fn rename_missing_source_returns_error() {
     common::init_com();
-    assert!(rename_item_via_shell(&common::missing_path("rename.txt"), "renamed.txt").is_err());
+    assert!(rename_item(&common::missing_path("rename.txt"), "renamed.txt").is_err());
 }
 
 fn view_for(dir: &str) -> TabView {
@@ -99,7 +100,7 @@ fn remember(settings: &mut AppSettings, view: &TabView) -> bool {
 #[test]
 fn each_folder_reopens_with_its_own_sort_view_and_grouping() {
     let mut settings = AppSettings::default();
-    let mut photos = view_for(r"C:\sx-folder-memory\Photos");
+    let mut photos = view_for(&common::local_path(r"C:\sx-folder-memory\Photos").to_string_lossy());
     photos.sort_keys = vec![SortKey {
         column: SortColumn::Size,
         ascending: false,
@@ -113,13 +114,13 @@ fn each_folder_reopens_with_its_own_sort_view_and_grouping() {
     grouping::set_group_by_for(&photos.nav.current, GroupBy::Type);
     assert!(remember(&mut settings, &photos));
 
-    let mut other = view_for(r"C:\sx-folder-memory\Music");
+    let mut other = view_for(&common::local_path(r"C:\sx-folder-memory\Music").to_string_lossy());
     apply_directory_settings_to_view(&mut other, &settings);
     assert_eq!(other.sort_column, SortColumn::Name);
     assert_eq!(other.display_mode, ItemViewerDisplayMode::Details);
     assert_eq!(grouping::group_by_for(&other.nav.current), GroupBy::None);
 
-    let mut reopened = view_for(r"c:\SX-FOLDER-MEMORY\photos\");
+    let mut reopened = view_for(&common::retyped(r"C:\sx-folder-memory\Photos").to_string_lossy());
     apply_directory_settings_to_view(&mut reopened, &settings);
     assert_eq!(reopened.sort_column, SortColumn::Size);
     assert!(!reopened.sort_ascending);

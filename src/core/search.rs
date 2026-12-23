@@ -3,15 +3,15 @@
 Matches stream over the same channel type as a folder listing, nearest folders first, so the
 view shows them as they come in. Dropping the `FolderSearch` ends the walk. */
 
-use crate::core::fs::{DateStyle, FileItem, list_directory};
+use crate::core::fs::{
+    DateStyle, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FileItem, list_directory,
+};
 use crossbeam_channel::{Receiver, unbounded};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchRequest {
@@ -54,10 +54,10 @@ pub fn start_search(
                 time_format_24h,
                 |name, attributes| {
                     let has = |flag: u32| attributes & flag != 0;
-                    let hidden = has(FILE_ATTRIBUTE_HIDDEN.0);
+                    let hidden = has(FILE_ATTRIBUTE_HIDDEN);
                     /* Links are not followed: they can lead back to where the walk came from. */
-                    if has(FILE_ATTRIBUTE_DIRECTORY.0)
-                        && !has(FILE_ATTRIBUTE_REPARSE_POINT.0)
+                    if has(FILE_ATTRIBUTE_DIRECTORY)
+                        && !has(FILE_ATTRIBUTE_REPARSE_POINT)
                         && (request.include_hidden || !hidden)
                     {
                         folders.push_back(folder.join(name));

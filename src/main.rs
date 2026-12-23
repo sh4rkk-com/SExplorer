@@ -15,14 +15,10 @@ use crate::core::window_family;
 use crate::gui::MainWindow;
 use crate::gui::windows::windowsoverrides::set_egui_ctx;
 use eframe::{NativeOptions, egui};
-use std::os::windows::ffi::OsStrExt;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, MB_ICONERROR, MB_OK, MessageBoxW, SM_CXSCREEN, SM_CYSCREEN,
-};
-use windows::core::PCWSTR;
 
 fn main() -> eframe::Result<()> {
+    #[cfg(not(windows))]
+    crate::gui::windows::windowsoverrides::prefer_x11();
     let launch_options = match parse_args(std::env::args()) {
         Ok(options) => options,
         Err(error) => {
@@ -45,6 +41,14 @@ fn main() -> eframe::Result<()> {
     if launch_options.quit {
         window_family::request_quit();
         return Ok(());
+    }
+
+    #[cfg(not(windows))]
+    if launch_options.everything {
+        return crate::gui::windows::everything::run(
+            low_latency_wgpu_options(),
+            launch_options.search,
+        );
     }
 
     /* Started by another SExplorer to wait hidden until a window is needed. */
@@ -72,11 +76,14 @@ fn main() -> eframe::Result<()> {
         window_family::start_in_use();
     }
 
+    #[cfg(windows)]
     unsafe {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     crate::gui::windows::windowsoverrides::set_resident(instance_guard.is_some(), start_hidden);
 
+    #[cfg(windows)]
     if instance_guard.is_some() {
         crate::gui::windows::windowsoverrides::watch_win_e();
     }
@@ -86,8 +93,7 @@ fn main() -> eframe::Result<()> {
     let was_maximized = load_window_was_maximized_on_start();
     let should_maximize = was_maximized || matches!(window_size_mode, WindowSizeMode::FullScreen);
 
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32;
+    let (screen_w, screen_h) = screen_size();
 
     let window_size = match window_size_mode {
         WindowSizeMode::FullScreen => egui::Vec2::new(screen_w, screen_h),
@@ -104,7 +110,17 @@ fn main() -> eframe::Result<()> {
         .map(|(x, y)| egui::pos2(x as f32, y as f32))
         .unwrap_or_else(|| egui::pos2(pos_x, pos_y));
 
+    #[cfg(not(windows))]
+    if let Some(bounds) = launch_options
+        .float
+        .as_deref()
+        .and_then(window_family::receive_floating)
+    {
+        crate::gui::windows::windowsoverrides::set_floating(bounds);
+    }
+
     let mut viewport = egui::ViewportBuilder::default()
+        .with_title("SExplorer")
         .with_maximized(should_maximize)
         .with_icon(icon)
         .with_title_shown(false)
@@ -118,6 +134,22 @@ fn main() -> eframe::Result<()> {
         viewport = viewport
             .with_inner_size(window_size)
             .with_position(initial_position);
+    }
+
+    #[cfg(not(windows))]
+    {
+        use crate::gui::windows::windowsoverrides as native;
+        viewport = viewport
+            .with_app_id("SExplorer")
+            .with_min_inner_size(native::MIN_SIZE);
+        if let Some(bounds) = native::floating_bounds() {
+            viewport = viewport
+                .with_maximized(false)
+                .with_active(false)
+                .with_always_on_top()
+                .with_inner_size([bounds.width as f32, bounds.height as f32])
+                .with_position([bounds.x as f32, bounds.y as f32]);
+        }
     }
 
     // Before the graphics device exists, or the driver won't see it this launch.
@@ -141,10 +173,34 @@ fn main() -> eframe::Result<()> {
             cc.egui_ctx.set_fonts(fonts);
             egui_extras::install_image_loaders(&cc.egui_ctx);
             set_egui_ctx(&cc.egui_ctx);
+            #[cfg(not(windows))]
+            crate::core::file_dialogs::set_has_window(true);
 
-            Ok(Box::new(MainWindow::new_with_paths(launch_paths.clone())))
+            let window = MainWindow::new_with_paths(launch_paths.clone());
+            #[cfg(not(windows))]
+            let window = match &launch_options.select {
+                Some(item) => window.showing(item),
+                None => window,
+            };
+            Ok(Box::new(window))
         }),
     )
+}
+
+#[cfg(windows)]
+fn screen_size() -> (f32, f32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe {
+        (
+            GetSystemMetrics(SM_CXSCREEN) as f32,
+            GetSystemMetrics(SM_CYSCREEN) as f32,
+        )
+    }
+}
+
+#[cfg(not(windows))]
+fn screen_size() -> (f32, f32) {
+    crate::gui::windows::windowsoverrides::screen_size().unwrap_or((1920.0, 1080.0))
 }
 
 // Real hardware first (a discrete GPU, then integrated), then DX12 among
@@ -177,18 +233,25 @@ fn low_latency_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::wgpu;
 
     let mut setup = WgpuSetupCreateNew::without_display_handle();
-    /* A DirectComposition swapchain carries alpha, so the tab strip can show the
-    system Mica backdrop the way File Explorer does. Without DX12 the surface
-    stays opaque and the UI paints a solid tab strip instead. */
-    setup
-        .instance_descriptor
-        .backend_options
-        .dx12
-        .presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
-    /* Probing Vulkan and OpenGL drivers as well cost hundreds of milliseconds
-    on every launch, and DX12 is the backend chosen anyway. Every Windows 10 and
-    11 PC has a DX12 adapter, if only the WARP software one. */
-    setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    #[cfg(windows)]
+    {
+        /* A DirectComposition swapchain carries alpha, so the tab strip can show the
+        system Mica backdrop the way File Explorer does. Without DX12 the surface
+        stays opaque and the UI paints a solid tab strip instead. */
+        setup
+            .instance_descriptor
+            .backend_options
+            .dx12
+            .presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        /* Probing Vulkan and OpenGL drivers as well cost hundreds of milliseconds
+        on every launch, and DX12 is the backend chosen anyway. Every Windows 10 and
+        11 PC has a DX12 adapter, if only the WARP software one. */
+        setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    }
+    #[cfg(not(windows))]
+    {
+        setup.instance_descriptor.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+    }
     setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
         adapters
             .iter()
@@ -218,6 +281,8 @@ fn apply_default(on: bool) -> i32 {
     const SIGN_OUT_NEEDED: i32 = 2;
     if !on {
         crate::core::default_app::turn_off();
+        /* Elsewhere no copy waits in memory, and open windows are none of its business. */
+        #[cfg(windows)]
         window_family::request_quit();
         for _ in 0..30 {
             if !resident_is_running() {
@@ -225,7 +290,10 @@ fn apply_default(on: bool) -> i32 {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        #[cfg(windows)]
         let unanswered = crate::gui::windows::windowsoverrides::win_e_is_unanswered();
+        #[cfg(not(windows))]
+        let unanswered = false;
         return if unanswered { SIGN_OUT_NEEDED } else { 0 };
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -235,6 +303,7 @@ fn apply_default(on: bool) -> i32 {
         eprintln!("Could not make SExplorer the default: {err}");
         return 1;
     }
+    #[cfg(windows)]
     let _ = std::process::Command::new(exe).arg("--background").spawn();
     0
 }
@@ -244,6 +313,9 @@ fn show_launch_error(error: &LaunchError) {
 
     #[cfg(windows)]
     {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        use windows::core::PCWSTR;
         let text: Vec<u16> = std::ffi::OsStr::new(&message)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -284,6 +356,14 @@ fn load_icon() -> egui::IconData {
                 height,
             };
         }
+    }
+    #[cfg(not(windows))]
+    if let Some(rgba) = crate::core::icon_art::rgba(crate::core::icon_art::Art::FolderFull, 256) {
+        return egui::IconData {
+            rgba,
+            width: 256,
+            height: 256,
+        };
     }
     match image::load_from_memory(ICON_BYTES) {
         Ok(img) => {

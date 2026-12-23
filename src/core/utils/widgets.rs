@@ -94,6 +94,7 @@ pub fn clickable_icon(ui: &mut Ui, icon: StyledIcon, palette: &ThemePalette) -> 
     resp
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn clickable_windows_icon(
     ui: &mut Ui,
     icon: StyledIcon,

@@ -1,5 +1,6 @@
 use crate::core::fs::{MY_PC_PATH, MY_RECYCLE_BIN_PATH};
 use crate::core::i18n::I18n;
+use crate::core::window_handle::HWND;
 use crate::gui::icon_system::{AppIcon, paint_icon};
 use crate::gui::theme::{ThemePalette, active_tab_text_color, active_tab_text_outline_color};
 use crate::gui::utils::truncate_item_text;
@@ -8,7 +9,6 @@ use crate::gui::windows::windowsoverrides::{CAPTION_CONTROLS_WIDTH, toggle_windo
 use eframe::egui;
 use egui::{FontFamily, FontId};
 use std::path::PathBuf;
-use windows::Win32::Foundation::HWND;
 
 const PREFERRED_TAB_WIDTH: f32 = 180.0;
 const MIN_TAB_WIDTH: f32 = 80.0;

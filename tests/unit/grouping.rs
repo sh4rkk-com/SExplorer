@@ -1,3 +1,6 @@
+#[path = "../common/mod.rs"]
+mod common;
+
 use super::{
     GroupBy, apply_grouping, date_group, default_group_by, folder_key, group_by_for,
     header_row_height, name_group, set_group_by_for, size_group, with_choices,
@@ -47,13 +50,19 @@ fn name_and_size_groups() {
 
 #[test]
 fn downloads_groups_by_date_by_default() {
-    let downloads = Path::new("C:\\Users\\me\\Downloads");
+    let downloads = &common::local_path("C:\\Users\\me\\Downloads");
     assert_eq!(
-        default_group_by(Path::new("c:\\users\\me\\downloads\\"), Some(downloads)),
+        default_group_by(
+            &common::retyped("C:\\Users\\me\\Downloads"),
+            Some(downloads)
+        ),
         GroupBy::DateModified
     );
     assert_eq!(
-        default_group_by(Path::new("C:\\Users\\me\\Desktop"), Some(downloads)),
+        default_group_by(
+            &common::local_path("C:\\Users\\me\\Desktop"),
+            Some(downloads)
+        ),
         GroupBy::None
     );
 }
@@ -183,14 +192,14 @@ fn the_first_group_header_sits_closer_to_the_column_header() {
 
 #[test]
 fn a_folder_keeps_its_group_choice_whatever_case_the_path_is_typed_in() {
-    let dir = Path::new(r"C:\sx-group-memory\Projects");
+    let dir = &common::local_path(r"C:\sx-group-memory\Projects");
     set_group_by_for(dir, GroupBy::Type);
     assert_eq!(
-        group_by_for(Path::new(r"c:\SX-GROUP-MEMORY\projects\")),
+        group_by_for(&common::retyped(r"C:\sx-group-memory\Projects")),
         GroupBy::Type
     );
     assert_eq!(
-        group_by_for(Path::new(r"C:\sx-group-memory\Other")),
+        group_by_for(&common::local_path(r"C:\sx-group-memory\Other")),
         GroupBy::None
     );
 }
