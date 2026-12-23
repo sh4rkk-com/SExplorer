@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crossbeam_channel::Sender;
 
+use crate::core::batch_rename::{Step, backwards};
 use crate::core::utils::files::FileOpProgress;
 
 #[cfg(windows)]
@@ -31,6 +32,8 @@ pub enum UndoOp {
     Renamed { original: PathBuf, current: PathBuf },
     /* Original paths of recycled items: undone by restoring them. */
     Recycled(Vec<PathBuf>),
+    /* The steps of renaming several items: undone by taking them backwards. */
+    RenamedAll(Vec<Step>),
 }
 
 pub const MAX_UNDO: usize = 50;
@@ -38,7 +41,7 @@ pub const MAX_UNDO: usize = 50;
 fn is_empty(op: &UndoOp) -> bool {
     match op {
         UndoOp::Created(p) | UndoOp::Recycled(p) => p.is_empty(),
-        UndoOp::Moved(p) => p.is_empty(),
+        UndoOp::Moved(p) | UndoOp::RenamedAll(p) => p.is_empty(),
         UndoOp::Renamed { original, current } => original == current,
     }
 }
@@ -106,6 +109,11 @@ pub fn reversal_of(op: &UndoOp, exists: impl Fn(&Path) -> bool) -> UndoOp {
                 .map(|(original, current)| (current.clone(), original.clone()))
                 .collect(),
         ),
+        /* All steps or none were taken back, so the first one tells. */
+        UndoOp::RenamedAll(steps) => UndoOp::RenamedAll(match steps.first() {
+            Some((from, to)) if exists(from) && !exists(to) => backwards(steps),
+            _ => Vec::new(),
+        }),
         UndoOp::Renamed { original, current } => {
             if exists(original) && !exists(current) {
                 UndoOp::Renamed {

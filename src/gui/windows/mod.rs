@@ -1,6 +1,7 @@
 pub mod containers; // small reusable components
 
 pub mod about;
+pub mod batch_rename;
 pub mod customizetheme;
 #[cfg_attr(not(windows), path = "linux/dragdrop.rs")]
 pub mod dragdrop;

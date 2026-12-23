@@ -989,3 +989,23 @@ pub fn filename_has_valid_characters_realtime(name: &str) -> bool {
 #[cfg(test)]
 #[path = "../../../../tests/unit/linux_files.rs"]
 mod tests;
+
+/* Gives an item another name, never over something else that has it. */
+pub fn rename_path(from: &Path, to: &Path) -> Result<()> {
+    match rename_new(from, to) {
+        Err(err) if err.kind() == ErrorKind::AlreadyExists && !name_taken(from, to) => {
+            fs::rename(from, to)
+        }
+        result => result,
+    }
+}
+
+/* Whether something else has the name `to`. On a drive that ignores case, an item answers to
+its own name in other letters. */
+pub fn name_taken(from: &Path, to: &Path) -> bool {
+    let id =
+        |path: &Path| fs::symlink_metadata(path).map(|m| (m.dev(), m.ino(), m.nlink(), m.is_dir()));
+    let Ok(there) = id(to) else { return false };
+    let same_letters = from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
+    !(same_letters && id(from).is_ok_and(|own| own == there && (own.3 || own.2 == 1)))
+}

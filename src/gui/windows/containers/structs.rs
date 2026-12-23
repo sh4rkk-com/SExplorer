@@ -1076,6 +1076,11 @@ pub enum FileOpCompletion {
         before_entries: HashSet<PathBuf>,
         is_cut: bool,
     },
+    /* Several items renamed at once: all of them were, or none. */
+    RenameAll {
+        changes: Vec<crate::core::batch_rename::Change>,
+        steps: Vec<crate::core::batch_rename::Step>,
+    },
     /* Undo or redo: records the step back the other way once its effect is known. */
     Undo {
         op: crate::core::undo::UndoOp,

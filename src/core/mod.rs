@@ -1,5 +1,6 @@
 #[cfg_attr(not(windows), path = "linux/app_commands.rs")]
 pub mod app_commands;
+pub mod batch_rename;
 #[cfg_attr(not(windows), path = "linux/default_app.rs")]
 pub mod default_app;
 #[cfg_attr(not(windows), path = "linux/drives.rs")]

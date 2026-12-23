@@ -41,6 +41,7 @@ rand = "0.9"
 notify = "8.2"
 semver = "1.0"
 ureq = { version = "2.12", features = ["json"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 
 [target.'cfg(windows)'.dependencies]
 ntapi = "0.4.3"
@@ -89,7 +90,6 @@ windows-collections = "0.3.2"
 libc = "0.2"
 memchr = "2"
 rayon = "1.11"
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 resvg = "0.45"
 x11rb = { version = "0.13", features = ["randr", "xfixes"] }
 

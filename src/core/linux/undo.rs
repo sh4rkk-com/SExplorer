@@ -41,6 +41,9 @@ fn reverse(op: &UndoOp, notify: &Arc<dyn Fn() + Send + Sync>) -> std::io::Result
                     rename_new(current, original)?;
                 }
             }
+            UndoOp::RenamedAll(steps) => {
+                crate::core::batch_rename::perform(&backwards(steps))?;
+            }
             UndoOp::Recycled(paths) => {
                 for item in trash::newest_for(paths) {
                     trash::restore(&item)?;

@@ -688,6 +688,28 @@ impl MainWindow {
                     self.persist_tags();
                 }
             }
+            FileOpCompletion::RenameAll { changes, steps } => {
+                let happened = steps
+                    .first()
+                    .is_some_and(|(from, to)| !from.exists() || to.exists());
+                if happened {
+                    self.undo_history
+                        .record(crate::core::undo::UndoOp::RenamedAll(steps));
+                    let mut tags_changed = false;
+                    for change in &changes {
+                        tags_changed |= self.tags_state.remap_path_prefix(&change.from, &change.to);
+                    }
+                    if tags_changed {
+                        self.persist_tags();
+                    }
+                    let side = self.focused_split;
+                    self.active_tab_mut()
+                        .view_mut(side)
+                        .explorer_state
+                        .pending_selection_paths =
+                        Some(changes.into_iter().map(|change| change.to).collect());
+                }
+            }
             FileOpCompletion::Undo { op, redo } => {
                 let reversal = crate::core::undo::reversal_of(&op, |p| p.exists());
                 self.undo_history.finish(reversal, redo);
@@ -1763,6 +1785,46 @@ impl MainWindow {
         draw_about_window(&mut self.i18n, ctx, &mut self.about_window, palette);
     }
 
+    pub fn handle_draw_batch_rename(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        use crate::gui::windows::batch_rename::{BatchRenameAction, draw_batch_rename};
+        let dark = self.theme == ThemeMode::Dark;
+        let Some(window) = self.batch_rename.as_mut() else {
+            return;
+        };
+        let action = draw_batch_rename(ctx, window, &self.i18n, palette, dark);
+        if let Some(action) = action {
+            self.batch_rename = None;
+            if let BatchRenameAction::Rename(changes) = action {
+                self.rename_all(changes);
+            }
+        }
+    }
+
+    fn rename_all(&mut self, changes: Vec<crate::core::batch_rename::Change>) {
+        use crate::core::batch_rename::{perform, steps_for};
+        if self.file_op.is_some() {
+            return;
+        }
+        let steps = steps_for(&changes);
+        let (tx, rx) = unbounded();
+        let work = steps.clone();
+        std::thread::spawn(move || {
+            let error = perform(&work).err().map(|err| err.to_string());
+            let _ = tx.send(FileOpProgress::Finished {
+                cancelled: false,
+                error,
+            });
+            crate::gui::windows::windowsoverrides::request_animation_frame();
+        });
+        self.file_op = Some(FileOpState {
+            rx,
+            completion: FileOpCompletion::RenameAll { changes, steps },
+            total: 0,
+            done: 0,
+            current_item: String::new(),
+        });
+    }
+
     pub fn handle_draw_update_window(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
         if let Some(url) = draw_update_window(&self.i18n, ctx, &mut self.update_window, palette) {
             native_ops::open_url(&url);
@@ -2354,6 +2416,7 @@ impl MainWindow {
         self.theme_customizer.open
             || self.settings_window.open
             || self.about_window.open
+            || self.batch_rename.is_some()
             || self.update_window.open
             || self.tags_state.picker.is_some()
             || self.tags_state.delete_confirmation.is_some()
@@ -2390,6 +2453,22 @@ impl MainWindow {
         view.breadcrumb_select_all_on_focus = true;
         view.breadcrumb_path_error = false;
         view.breadcrumb_path_error_animation_time = 0.0;
+    }
+
+    /* What is selected together with `path`, in the order the list shows it. */
+    fn selection_with(&self, path: &Path) -> Vec<PathBuf> {
+        let view = self.active_tab().view(self.focused_split);
+        let selected = &view.explorer_state.selected_paths;
+        if !selected.contains(path) {
+            return vec![path.to_path_buf()];
+        }
+        view.item_viewer_filter_state
+            .cached_indices
+            .iter()
+            .filter_map(|index| view.files.get(*index))
+            .filter(|item| selected.contains(&item.path))
+            .map(|item| item.path.clone())
+            .collect()
     }
 
     fn selected_path_for_rename(&self) -> Option<PathBuf> {
@@ -3269,6 +3348,11 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
             }
             ItemViewerAction::StartEdit(path)
                 if crate::core::launch::own_place_above(&path).is_some() => {}
+            ItemViewerAction::StartEdit(path) if explorer.selection_with(&path).len() > 1 => {
+                explorer.batch_rename = Some(crate::gui::windows::batch_rename::BatchRename::new(
+                    &explorer.selection_with(&path),
+                ));
+            }
             ItemViewerAction::StartEdit(path) => {
                 let name = path
                     .file_name()
