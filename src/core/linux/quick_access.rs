@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::core::drives;
 use crate::core::indexer::write_atomically;
+use crate::core::kept::Kept;
 use crate::core::trash::{decode_path, encode_path};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct QuickAccessItem {
     pub name: String,
     pub path: PathBuf,
@@ -23,28 +25,16 @@ pub struct RecentFile {
     pub accessed: SystemTime,
 }
 
-static ITEMS: Mutex<Option<(Instant, Vec<QuickAccessItem>)>> = Mutex::new(None);
+static ITEMS: Kept<Vec<QuickAccessItem>> = Kept::new(Duration::from_secs(10), load);
 static RECENT: Mutex<Option<(Instant, Vec<RecentFile>)>> = Mutex::new(None);
-const FRESH: Duration = Duration::from_secs(10);
 
-pub fn items(_ctx: &eframe::egui::Context) -> Vec<QuickAccessItem> {
-    let Ok(mut cache) = ITEMS.lock() else {
-        return Vec::new();
-    };
-    if let Some((read, items)) = cache.as_ref()
-        && read.elapsed() < FRESH
-    {
-        return items.clone();
-    }
-    let items = load();
-    *cache = Some((Instant::now(), items.clone()));
-    items
+pub fn items(ctx: &eframe::egui::Context) -> Vec<QuickAccessItem> {
+    let ctx = ctx.clone();
+    ITEMS.get(move || ctx.request_repaint())
 }
 
 pub fn invalidate() {
-    if let Ok(mut cache) = ITEMS.lock() {
-        *cache = None;
-    }
+    ITEMS.expire();
 }
 
 fn usual_folders() -> Vec<PathBuf> {
@@ -66,12 +56,19 @@ fn usual_folders() -> Vec<PathBuf> {
 fn load() -> Vec<QuickAccessItem> {
     let hidden = unpinned_folders();
     let mut seen = HashSet::new();
+    /* Asking a computer that is off whether it still has the folder would take for ever. */
+    let far: Vec<PathBuf> = drives::mounts()
+        .into_iter()
+        .filter(drives::is_network)
+        .map(|mount| mount.path)
+        .collect();
+    let is_there = |path: &Path| far.iter().any(|far| path.starts_with(far)) || path.is_dir();
     let mut list: Vec<QuickAccessItem> = usual_folders()
         .into_iter()
         .filter(|path| !hidden.contains(path))
         .map(|path| (path, None))
         .chain(bookmarks())
-        .filter(|(path, _)| seen.insert(path.clone()) && path.is_dir())
+        .filter(|(path, _)| seen.insert(path.clone()) && is_there(path))
         .map(|(path, name)| QuickAccessItem {
             name: name.unwrap_or_else(|| {
                 path.file_name()
@@ -174,11 +171,9 @@ fn make_parent(file: &Path) -> Result<()> {
 }
 
 pub fn is_pinned(path: &Path) -> bool {
-    ITEMS.lock().is_ok_and(|cache| {
-        cache
-            .as_ref()
-            .is_some_and(|(_, items)| items.iter().any(|i| i.pinned && i.path == path))
-    })
+    ITEMS
+        .peek(|items| items.iter().any(|i| i.pinned && i.path == path))
+        .unwrap_or(false)
 }
 
 /* Reading the list touches every file, so a worker does it; Home shows the last one. */

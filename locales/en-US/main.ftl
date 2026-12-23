@@ -249,3 +249,8 @@ hotkey_settings = Open the settings
 settings_full_path = Always show the full path in the address bar
 tooltip_settings_full_path = Spells out the real path, such as /home/me/Pictures, in place of breadcrumbs. Each folder in it can be clicked.
 network_is_empty = No network places found. To open one, type its address in the address bar, such as smb://server/share or sftp://host.
+
+# Services: folders that cannot be shown
+folder_no_permission = You do not have permission to open this folder.
+folder_is_gone = This folder does not exist any more.
+folder_is_unreadable = This folder could not be read.

@@ -104,3 +104,52 @@ fn debouncer_reports_remaining_time() {
         Some(WATCH_DEBOUNCE - Duration::from_millis(100))
     );
 }
+
+#[test]
+fn a_folder_that_cannot_be_listed_says_why_until_it_can() {
+    let s = Scratch::new("listing-failure");
+    let folder = s.0.join("folder");
+    let list = || {
+        let (sender, items) = crossbeam_channel::unbounded();
+        scan_dir_async(folder.clone(), sender, DateStyle::Iso, true);
+        items.iter().count()
+    };
+    let settled = |wanted: Option<std::io::ErrorKind>| {
+        let begun = Instant::now();
+        while listing_failure(&folder) != wanted {
+            assert!(begun.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert_eq!(list(), 0);
+    settled(Some(std::io::ErrorKind::NotFound));
+    s.file("folder/item.txt", "x");
+    assert_eq!(list(), 1);
+    settled(None);
+}
+
+#[test]
+fn a_vanished_folder_leads_to_the_nearest_one_above() {
+    let s = Scratch::new("way-out");
+    s.file("kept/item.txt", "x");
+    assert_eq!(way_out(&s.0.join("kept")), None);
+    assert_eq!(
+        way_out(&s.0.join("kept/gone/deeper")),
+        Some(s.0.join("kept"))
+    );
+    assert_eq!(way_out(Path::new(MY_PC_PATH)), None);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_unplugged_drive_leads_to_this_pc() {
+    for place in [
+        "/media/nobody-here/Stick",
+        "/media/nobody-here/Stick/a/b",
+        "/run/media/nobody-here/Stick",
+    ] {
+        assert_eq!(way_out(Path::new(place)), Some(PathBuf::from(MY_PC_PATH)));
+    }
+    assert!(!holds_only_drives(Path::new("/media/me/Stick")));
+    assert!(!holds_only_drives(Path::new("/mediathek")));
+}

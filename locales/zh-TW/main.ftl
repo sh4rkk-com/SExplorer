@@ -249,3 +249,8 @@ hotkey_settings = 開啟設定
 settings_full_path = 一律在網址列顯示完整路徑
 tooltip_settings_full_path = 顯示實際路徑（如 /home/me/Pictures）來取代導覽階層。其中的每個資料夾都可以點選。
 network_is_empty = 找不到網路位置。可在網址列輸入位址開啟，例如 smb://server/share 或 sftp://host。
+
+# Services: folders that cannot be shown
+folder_no_permission = 您沒有權限開啟此資料夾。
+folder_is_gone = 此資料夾已不存在。
+folder_is_unreadable = 無法讀取此資料夾。

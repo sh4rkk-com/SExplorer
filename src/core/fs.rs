@@ -4,6 +4,7 @@ use crossbeam_channel::Sender;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -184,23 +185,70 @@ pub fn scan_dir_async(
 
         #[cfg(not(windows))]
         let begun = std::time::Instant::now();
+        /* The view went on to another folder. */
+        let nobody_waits = std::cell::Cell::new(false);
         let found = |item: FileItem| {
             /* A slow drive must not keep the list waiting; the rest is looked up later. */
             #[cfg(not(windows))]
             if item.is_dir && begun.elapsed() < Duration::from_millis(150) {
                 crate::core::icons::learn_folder(&item.path);
             }
-            let _ = tx.send(item);
+            nobody_waits.set(tx.send(item).is_err());
         };
-        list_directory(
+        let listed = list_directory(
             &path,
             date_style,
             time_format_24h,
             |_, _| true,
             found,
-            || false,
+            || nobody_waits.get(),
         );
+        remember_outcome(&path, listed.err().map(|err| err.kind()));
     });
+}
+
+/* Folders whose last listing failed, and why: an empty list alone would read as an empty
+folder. */
+static UNREADABLE: Mutex<Vec<(PathBuf, std::io::ErrorKind)>> = Mutex::new(Vec::new());
+
+fn remember_outcome(path: &Path, failure: Option<std::io::ErrorKind>) {
+    const MOST: usize = 64;
+    if let Ok(mut unreadable) = UNREADABLE.lock() {
+        unreadable.retain(|(other, _)| other != path);
+        if let Some(kind) = failure {
+            unreadable.push((path.to_path_buf(), kind));
+            let too_many = unreadable.len().saturating_sub(MOST);
+            unreadable.drain(..too_many);
+        }
+    }
+}
+
+pub fn listing_failure(path: &Path) -> Option<std::io::ErrorKind> {
+    let unreadable = UNREADABLE.lock().ok()?;
+    let (_, kind) = unreadable.iter().find(|(other, _)| other == path)?;
+    Some(*kind)
+}
+
+/* Where to go when the open folder was deleted, renamed or unplugged: the nearest folder
+above that is still there. None: the folder exists, or nobody can tell. */
+pub fn way_out(path: &Path) -> Option<PathBuf> {
+    let gone = |path: &Path| {
+        std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    };
+    if crate::core::launch::is_virtual_path(path) || portable::is_portable_path(&path.into()) {
+        return None;
+    }
+    if !gone(path) {
+        return None;
+    }
+    let above = path
+        .ancestors()
+        .skip(1)
+        .find(|above| above.is_dir() || holds_only_drives(above));
+    Some(match above {
+        Some(above) if !holds_only_drives(above) => above.to_path_buf(),
+        _ => PathBuf::from(MY_PC_PATH),
+    })
 }
 
 #[cfg(not(windows))]
