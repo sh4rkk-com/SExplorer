@@ -135,6 +135,14 @@ pub fn run(wgpu_options: eframe::egui_wgpu::WgpuConfiguration, text: String) -> 
     )
 }
 
+/* Never longer than its track, which is next to nothing in a very low window. */
+fn scroll_handle_length(rows: f64, count: f64, track: f32) -> f32 {
+    const SHORTEST: f32 = 28.0;
+    ((rows / count) as f32 * track)
+        .max(SHORTEST)
+        .min(track.max(0.0))
+}
+
 /* Where a row of one list is in the next. Another index has other ids for the same files. */
 fn moved_row(old: &Results, new: &Results, row: usize) -> Option<usize> {
     let mut id = *old.ids.get(row)?;
@@ -784,7 +792,7 @@ impl EverythingPage {
             return;
         }
         let most = count - rows;
-        let length = ((rows / count) as f32 * rect.height()).clamp(28.0, rect.height());
+        let length = scroll_handle_length(rows, count, rect.height());
         let room = rect.height() - length;
         let resp = ui.interact(rect, ui.id().with("scrollbar"), Sense::click_and_drag());
         if let Some(at) = resp.interact_pointer_pos() {
