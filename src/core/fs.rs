@@ -35,20 +35,31 @@ pub const MY_RECYCLE_BIN_PATH: &str = "::RECYCLE_BIN::";
 
 // Watch a directory for changes to its immediate children. The watcher is
 // returned to the caller and must be kept alive for notifications to arrive.
-// `on_event` runs on the watcher thread for every event (used to wake the UI).
+// `on_event` runs on the watcher thread whenever an event is waiting that was not
+// waiting before (used to wake the UI), so a burst of events wakes it once.
 pub fn watch_directory(
     path: &Path,
     changed_tx: Sender<()>,
     on_event: impl Fn() + Send + 'static,
 ) -> notify::Result<RecommendedWatcher> {
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if event.is_ok() {
+        if event.is_ok_and(|event| is_change(&event.kind)) && changed_tx.is_empty() {
             let _ = changed_tx.try_send(());
             on_event();
         }
     })?;
     watcher.watch(path, RecursiveMode::NonRecursive)?;
     Ok(watcher)
+}
+
+/* Linux also reports who merely opens or reads something. Listing a folder does that, so
+taking it for a change would list the folder again and again for ever. */
+fn is_change(kind: &notify::EventKind) -> bool {
+    use notify::event::{AccessKind, AccessMode};
+    match kind {
+        notify::EventKind::Access(access) => *access == AccessKind::Close(AccessMode::Write),
+        _ => true,
+    }
 }
 
 // Quiet period after the last filesystem event before a rescan is allowed.
@@ -291,61 +302,5 @@ impl FileItem {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn debouncer_is_idle_without_events() {
-        let mut d = ChangeDebouncer::default();
-        let t0 = Instant::now();
-        assert!(!d.is_pending());
-        assert_eq!(d.time_until_due(t0), None);
-        assert!(!d.take_due(t0 + Duration::from_secs(10)));
-    }
-
-    #[test]
-    fn debouncer_waits_for_quiet_period_then_fires_once() {
-        let mut d = ChangeDebouncer::default();
-        let t0 = Instant::now();
-        d.record_event(t0);
-        assert!(!d.take_due(t0 + Duration::from_millis(100)));
-        assert!(d.take_due(t0 + WATCH_DEBOUNCE));
-        assert!(!d.is_pending());
-        assert!(!d.take_due(t0 + Duration::from_secs(5)));
-    }
-
-    #[test]
-    fn debouncer_burst_coalesces_into_one_rescan() {
-        let mut d = ChangeDebouncer::default();
-        let t0 = Instant::now();
-        for i in 0..10 {
-            d.record_event(t0 + Duration::from_millis(i * 100));
-        }
-        // Last event at +900ms; not due until 300ms after it.
-        assert!(!d.take_due(t0 + Duration::from_millis(1100)));
-        assert!(d.take_due(t0 + Duration::from_millis(1200)));
-        assert!(!d.take_due(t0 + Duration::from_millis(1300)));
-    }
-
-    #[test]
-    fn debouncer_continuous_burst_is_capped_by_max_wait() {
-        let mut d = ChangeDebouncer::default();
-        let t0 = Instant::now();
-        for i in 0..30 {
-            d.record_event(t0 + Duration::from_millis(i * 100));
-        }
-        assert!(d.take_due(t0 + WATCH_MAX_WAIT));
-    }
-
-    #[test]
-    fn debouncer_reports_remaining_time() {
-        let mut d = ChangeDebouncer::default();
-        let t0 = Instant::now();
-        d.record_event(t0);
-        assert_eq!(
-            d.time_until_due(t0 + Duration::from_millis(100)),
-            Some(WATCH_DEBOUNCE - Duration::from_millis(100))
-        );
-    }
-}
+#[path = "../../tests/unit/fs.rs"]
+mod tests;

@@ -917,25 +917,21 @@ impl MainWindow {
             return;
         }
 
-        // Async directory listing
-        let (tx, rx) = unbounded();
-        scan_dir_async(
-            current_path.clone(),
-            tx,
-            self.settings_window.current_settings.date_style,
-            self.settings_window.current_settings.time_format_24h,
-        );
         let folder_scanning_enabled = self
             .settings_window
             .current_settings
             .folder_scanning_enabled;
         let shutdown = Arc::clone(&self.shutdown);
+        let (date_style, time_format_24h) = {
+            let settings = &self.settings_window.current_settings;
+            (settings.date_style, settings.time_format_24h)
+        };
         let view = self.active_tab_mut().view_mut(side);
         let (directory_change_tx, directory_change_rx) = unbounded();
         view.directory_watcher = match crate::core::fs::watch_directory(
             &current_path,
             directory_change_tx,
-            crate::gui::windows::windowsoverrides::request_repaint,
+            crate::gui::windows::windowsoverrides::request_animation_frame,
         ) {
             Ok(watcher) => Some(watcher),
             /* Home and the like are no folders. */
@@ -949,6 +945,9 @@ impl MainWindow {
             }
         };
         view.directory_change_rx = Some(directory_change_rx);
+        /* Listed only once it is watched, or a change in between would go unnoticed. */
+        let (tx, rx) = unbounded();
+        scan_dir_async(current_path, tx, date_style, time_format_24h);
         view.rx = Some(rx);
         view.is_loading = true;
 
