@@ -274,3 +274,9 @@ batch_rename_twice = 兩個項目的名稱會相同
 batch_rename_taken = 另一個項目已使用此名稱
 batch_rename_bad_regex = 規則運算式不完整
 batch_rename_go = 重新命名
+
+# Go-to box
+hotkey_go_to = 移至資料夾、索引標籤或命令
+go_to_hint = 移至資料夾、索引標籤或命令
+go_to_nothing = 找不到任何項目
+go_to_open_tab = 開啟的索引標籤

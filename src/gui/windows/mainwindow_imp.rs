@@ -2417,6 +2417,7 @@ impl MainWindow {
             || self.settings_window.open
             || self.about_window.open
             || self.batch_rename.is_some()
+            || self.go_to.is_some()
             || self.update_window.open
             || self.tags_state.picker.is_some()
             || self.tags_state.delete_confirmation.is_some()
@@ -2514,121 +2515,103 @@ impl MainWindow {
 
     /* These work while something is typed too, such as in the search box. */
     fn handle_tab_shortcuts(&mut self, ctx: &egui::Context) -> bool {
-        let mut action = TabsAction::default();
-        if self.shortcut_pressed(ctx, 5) {
-            self.activate_tab_relative(-1);
+        const TABS: [usize; 7] = [5, 4, 23, 3, 2, 18, 19];
+        if let Some(index) = TABS.into_iter().find(|i| self.shortcut_pressed(ctx, *i)) {
+            self.run_command(ctx, index);
             return true;
-        } else if self.shortcut_pressed(ctx, 4) {
-            self.activate_tab_relative(1);
-            return true;
-        } else if self.shortcut_pressed(ctx, 23) {
-            self.toggle_split_for_active_tab();
-            return true;
-        } else if self.shortcut_pressed(ctx, 3) {
-            action.open_new = true;
-        } else if self.shortcut_pressed(ctx, 2) {
-            action.close = Some(self.active_tab().id);
-        } else if self.shortcut_pressed(ctx, 18) {
-            action.reopen_closed = true;
-        } else if self.shortcut_pressed(ctx, 19) {
-            action.duplicate = Some(self.active_tab().id);
-        } else if let Some(index) = tab_by_number(ctx, self.tabs.len()) {
-            action.activate = Some(self.tabs[index].id);
-        } else {
-            return false;
         }
+        let Some(index) = tab_by_number(ctx, self.tabs.len()) else {
+            return false;
+        };
+        let action = TabsAction {
+            activate: Some(self.tabs[index].id),
+            ..Default::default()
+        };
         self.handle_tabs_action(Some(action), None);
         true
     }
 
     pub fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        const GO_TO: usize = 26;
+        const OTHERS: [usize; 9] = [20, 21, 22, 6, 7, 0, 8, 9, 10];
+        if self.go_to.is_some() && self.shortcut_pressed(ctx, GO_TO) {
+            self.toggle_go_to(ctx);
+            return;
+        }
         if self.global_shortcuts_disabled(ctx) {
             return;
         }
-
+        if self.shortcut_pressed(ctx, GO_TO) {
+            self.toggle_go_to(ctx);
+            return;
+        }
         if self.handle_tab_shortcuts(ctx) || ctx.egui_wants_keyboard_input() {
             return;
         }
-
-        if self.shortcut_pressed(ctx, 20) {
-            let folder = self.current_nav().current.clone();
-            crate::gui::windows::tab_moves::open_in_new_window(folder);
-            return;
+        if let Some(index) = OTHERS.into_iter().find(|i| self.shortcut_pressed(ctx, *i)) {
+            self.run_command(ctx, index);
         }
-        if self.shortcut_pressed(ctx, 21) {
-            let folder = self.current_nav().current.clone();
-            crate::gui::windows::containers::itemviewer_navbar::open_default_terminal(&folder);
-            return;
-        }
-        if self.shortcut_pressed(ctx, 22) {
-            let settings = &mut self.settings_window.current_settings;
-            settings.show_hidden_files_folders = !settings.show_hidden_files_folders;
-            self.save_app_settings_to_disk();
-            self.reload_shown_views();
-            return;
-        }
+    }
 
-        let shortcuts = ctx.input(|input| {
-            let binding = |index: usize| {
-                self.settings_window
-                    .current_settings
-                    .hotkey_values
-                    .get(index)
-                    .map(String::as_str)
-                    .unwrap_or(HOTKEYS[index].0)
-            };
-            (
-                hotkey_pressed(input, binding(6)),
-                hotkey_pressed(input, binding(7)),
-                hotkey_pressed(input, binding(0)),
-                hotkey_pressed(input, binding(8)),
-                hotkey_pressed(input, binding(9)),
-                hotkey_pressed(input, binding(10)),
-            )
-        });
-
-        if shortcuts.0 {
-            self.create_new_folder();
-            return;
-        }
-
-        if shortcuts.1 {
-            self.load_path();
-            return;
-        }
-
-        if shortcuts.2 {
-            self.toggle_fullscreen();
-        }
-
-        if shortcuts.3 {
-            self.enter_address_bar_edit_mode();
-            return;
-        }
-
-        if shortcuts.4 {
-            if self.rename_state.is_none()
-                && !self
-                    .active_tab()
-                    .view(self.focused_split)
-                    .breadcrumb_path_editing
-                && let Some(path) = self.selected_path_for_rename()
-            {
-                let action = ItemViewerAction::StartEdit(path);
-                handle_pending_actions(Some(action), self);
+    /* Does what the shortcut at this place in the list stands for. */
+    pub(crate) fn run_command(&mut self, ctx: &egui::Context, index: usize) {
+        let active = self.active_tab().id;
+        let typing_a_path = self
+            .active_tab()
+            .view(self.focused_split)
+            .breadcrumb_path_editing;
+        let mut tabs = TabsAction::default();
+        match index {
+            0 => self.toggle_fullscreen(),
+            1 => {
+                let paths = self
+                    .selected_paths_for_properties()
+                    .unwrap_or_else(|| vec![self.current_nav().current.clone()]);
+                self.handle_context_action(ItemViewerContextAction::CopyPath(paths));
             }
-            return;
-        }
-
-        if shortcuts.5 {
-            if !self
-                .active_tab()
-                .view(self.focused_split)
-                .breadcrumb_path_editing
-                && let Some(paths) = self.selected_paths_for_properties()
-            {
-                self.open_properties_multi(&paths);
+            2 => tabs.close = Some(active),
+            3 => tabs.open_new = true,
+            4 => self.activate_tab_relative(1),
+            5 => self.activate_tab_relative(-1),
+            6 => self.create_new_folder(),
+            7 => self.load_path(),
+            8 => self.enter_address_bar_edit_mode(),
+            9 => {
+                if self.rename_state.is_none()
+                    && !typing_a_path
+                    && let Some(path) = self.selected_path_for_rename()
+                {
+                    handle_pending_actions(Some(ItemViewerAction::StartEdit(path)), self);
+                }
             }
+            10 => {
+                if !typing_a_path && let Some(paths) = self.selected_paths_for_properties() {
+                    self.open_properties_multi(&paths);
+                }
+            }
+            18 => tabs.reopen_closed = true,
+            19 => tabs.duplicate = Some(active),
+            20 => {
+                let folder = self.current_nav().current.clone();
+                crate::gui::windows::tab_moves::open_in_new_window(folder);
+            }
+            21 => {
+                let folder = self.current_nav().current.clone();
+                crate::gui::windows::containers::itemviewer_navbar::open_default_terminal(&folder);
+            }
+            22 => {
+                let settings = &mut self.settings_window.current_settings;
+                settings.show_hidden_files_folders = !settings.show_hidden_files_folders;
+                self.save_app_settings_to_disk();
+                self.reload_shown_views();
+            }
+            23 => self.toggle_split_for_active_tab(),
+            25 => self.settings_window.open = true,
+            26 => self.toggle_go_to(ctx),
+            _ => {}
+        }
+        if matches!(index, 2 | 3 | 18 | 19) {
+            self.handle_tabs_action(Some(tabs), None);
         }
     }
 

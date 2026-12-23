@@ -78,6 +78,7 @@ pub struct MainWindow {
     pub(crate) theme_customizer: ThemeCustomizer,
     pub(crate) settings_window: SettingsWindow,
     pub(crate) about_window: AboutWindow,
+    pub(crate) go_to: Option<crate::gui::windows::go_to::GoTo>,
     pub(crate) batch_rename: Option<crate::gui::windows::batch_rename::BatchRename>,
     pub(crate) update_window: UpdateWindow,
     pub(crate) dropped_files: Vec<PathBuf>,
@@ -316,6 +317,7 @@ impl Default for MainWindow {
             settings_window: Default::default(),
             about_window: Default::default(),
             batch_rename: None,
+            go_to: None,
             update_window: Default::default(),
             dropped_files: Vec::new(), // Files dropped from external drag and drop
             external_drag_to_internal_hover: false, // Whether external drag is hovering over the item viewer
@@ -1679,6 +1681,7 @@ impl eframe::App for MainWindow {
         self.handle_draw_settings_window(ui.ctx(), &palette);
         self.handle_draw_about_window(ui.ctx(), &palette);
         self.handle_draw_batch_rename(ui.ctx(), &palette);
+        self.handle_draw_go_to(ui.ctx());
         self.handle_draw_update_window(ui.ctx(), &palette);
         self.handle_global_shortcuts(ui.ctx());
 

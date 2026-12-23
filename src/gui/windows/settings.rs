@@ -53,6 +53,7 @@ pub(crate) const HOTKEYS: &[(&str, &str, bool)] = &[
     ("Ctrl+Shift+S", "hotkey_split_view", true),
     ("Ctrl+1 ... Ctrl+9", "hotkey_go_to_tab", false),
     ("Ctrl+,", "hotkey_settings", false),
+    ("Ctrl+Shift+P", "hotkey_go_to", true),
 ];
 
 /* Saved lists name shortcuts by position. New ones are added at the end, so that a list
@@ -226,7 +227,7 @@ const HOTKEY_GROUPS: &[(&str, &[usize])] = &[
     ("hotkey_group_application", &[0, 20, 25]),
     ("hotkey_group_tabs", &[2, 3, 4, 5, 18, 19, 23, 24]),
     ("hotkey_group_files_folders", &[1, 6, 9, 10, 15, 16, 21, 22]),
-    ("hotkey_group_navigation", &[7, 8, 11, 12, 13, 14, 17]),
+    ("hotkey_group_navigation", &[26, 7, 8, 11, 12, 13, 14, 17]),
 ];
 
 // Returns the last `max_chars` characters of `s` prefixed with "...", or `s`

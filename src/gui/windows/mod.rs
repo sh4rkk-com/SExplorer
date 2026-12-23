@@ -6,6 +6,7 @@ pub mod customizetheme;
 #[cfg_attr(not(windows), path = "linux/dragdrop.rs")]
 pub mod dragdrop;
 pub mod enums;
+pub mod go_to;
 pub mod mainwindow;
 pub mod mainwindow_imp;
 #[cfg_attr(windows, path = "windows/native_ops.rs")]

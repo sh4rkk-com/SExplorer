@@ -6,6 +6,7 @@ pub mod default_app;
 #[cfg_attr(not(windows), path = "linux/drives.rs")]
 pub mod drives;
 pub mod fs;
+pub mod fuzzy;
 pub mod i18n;
 #[cfg_attr(not(windows), path = "linux/icons.rs")]
 pub mod icons;

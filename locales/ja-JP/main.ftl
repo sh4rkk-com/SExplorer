@@ -274,3 +274,9 @@ batch_rename_twice = 2 つの項目が同じ名前になります
 batch_rename_taken = 別の項目がこの名前を使用しています
 batch_rename_bad_regex = 正規表現が正しくありません
 batch_rename_go = 名前の変更
+
+# Go-to box
+hotkey_go_to = フォルダー、タブ、コマンドへ移動
+go_to_hint = フォルダー、タブ、コマンドへ移動
+go_to_nothing = 見つかりませんでした
+go_to_open_tab = 開いているタブ

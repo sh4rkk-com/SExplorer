@@ -274,3 +274,9 @@ batch_rename_twice = Two items would get the same name
 batch_rename_taken = Another item already has this name
 batch_rename_bad_regex = The regular expression is not complete
 batch_rename_go = Rename
+
+# Go-to box
+hotkey_go_to = Go to a folder, tab or command
+go_to_hint = Go to a folder, tab or command
+go_to_nothing = Nothing found
+go_to_open_tab = Open tab

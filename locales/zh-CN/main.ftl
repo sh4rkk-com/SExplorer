@@ -274,3 +274,9 @@ batch_rename_twice = 两个项目的名称会相同
 batch_rename_taken = 另一个项目已使用此名称
 batch_rename_bad_regex = 正则表达式不完整
 batch_rename_go = 重命名
+
+# Go-to box
+hotkey_go_to = 转到文件夹、标签页或命令
+go_to_hint = 转到文件夹、标签页或命令
+go_to_nothing = 未找到任何内容
+go_to_open_tab = 打开的标签页

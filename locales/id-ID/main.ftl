@@ -274,3 +274,9 @@ batch_rename_twice = Dua item akan mendapat nama yang sama
 batch_rename_taken = Item lain sudah memakai nama ini
 batch_rename_bad_regex = Ekspresi reguler belum lengkap
 batch_rename_go = Ganti nama
+
+# Go-to box
+hotkey_go_to = Buka folder, tab, atau perintah
+go_to_hint = Buka folder, tab, atau perintah
+go_to_nothing = Tidak ada yang ditemukan
+go_to_open_tab = Tab terbuka
