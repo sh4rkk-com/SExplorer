@@ -4,7 +4,8 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]  # Trigger on PR open, new commits, and reopen
     branches:
-      - main  # Only run for PRs targeting main branch
+      - main
+      - sexplorer
 
 permissions:
   contents: read
@@ -73,3 +74,36 @@ jobs:
           echo "Binary not found with expected names"
         }
       shell: pwsh
+
+  linux-check:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v5
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: stable
+        components: clippy
+
+    - name: Cache cargo registry
+      uses: actions/cache@v5
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-cargo-ci-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-ci-
+
+    - name: Run Clippy lints
+      run: cargo clippy --all-targets --all-features --locked
+
+    - name: Run tests
+      run: cargo test --locked
+
+    - name: Check the installer
+      run: sh -n tools/install-linux.sh
