@@ -80,6 +80,10 @@ pub struct Engine {
     rebuild: AtomicBool,
     recheck: AtomicBool,
     recheck_now: AtomicBool,
+    /* The index differs from the file it is kept in. */
+    pub unsaved: AtomicBool,
+    /* Nobody sees the list otherwise, so nothing is searched for it. */
+    in_view: AtomicBool,
     notify: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -97,6 +101,8 @@ impl Engine {
             rebuild: AtomicBool::new(false),
             recheck: AtomicBool::new(false),
             recheck_now: AtomicBool::new(false),
+            unsaved: AtomicBool::new(false),
+            in_view: AtomicBool::new(true),
             notify: Box::new(notify),
         }
     }
@@ -138,6 +144,7 @@ impl Engine {
 
     /* The index has other contents now, so the same search can find something else. */
     pub fn index_changed(&self) {
+        self.unsaved.store(true, Ordering::Release);
         self.changed.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut wanted) = self.wanted.lock() {
             wanted.0 += 1;
@@ -153,7 +160,17 @@ impl Engine {
     }
 
     pub fn repaint(&self) {
-        (self.notify)();
+        if self.in_view.load(Ordering::Acquire) {
+            (self.notify)();
+        }
+    }
+
+    pub fn set_in_view(&self, in_view: bool) {
+        if self.in_view.swap(in_view, Ordering::AcqRel) != in_view
+            && let Ok(_wanted) = self.wanted.lock()
+        {
+            self.wake.notify_all();
+        }
     }
 
     pub fn request_rebuild(&self) {
@@ -190,8 +207,10 @@ impl Engine {
                 let Ok(mut wanted) = self.wanted.lock() else {
                     return;
                 };
-                while wanted.0 == done || wanted.1.is_none() {
-                    done = wanted.0;
+                while wanted.0 == done
+                    || wanted.1.is_none()
+                    || !self.in_view.load(Ordering::Acquire)
+                {
                     let Ok(next) = self.wake.wait(wanted) else {
                         return;
                     };

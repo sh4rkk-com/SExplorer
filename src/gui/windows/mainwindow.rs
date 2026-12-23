@@ -726,6 +726,12 @@ impl eframe::App for MainWindow {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // The watcher thread wakes the UI on each event; no idle heartbeat.
         self.refresh_changed_directories(ui.ctx());
+        #[cfg(not(windows))]
+        if let Some(page) = &self.everything {
+            let tab = self.active_tab();
+            let mut views = std::iter::once(&tab.primary_view).chain(&tab.split_view);
+            page.set_in_view(views.any(|view| crate::core::fs::is_everything(&view.nav.current)));
+        }
         self.update_searches(ui.ctx());
         xs::set_window_focused(ui.ctx().input(|i| i.viewport().focused.unwrap_or(true)));
 

@@ -177,33 +177,54 @@ fn find_drives() -> Vec<DriveInfo> {
         .collect()
 }
 
-/* A share whose computer is off never answers. It goes without its numbers, and is not
-asked again until it has answered. */
 fn spaces_of(places: Vec<PathBuf>) -> Vec<Option<(u64, u64)>> {
     const PATIENCE: Duration = Duration::from_millis(150);
-    static WAITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-    let mut spaces = vec![None; places.len()];
+    ask(places, PATIENCE, get_drive_space)
+        .into_iter()
+        .map(Option::flatten)
+        .collect()
+}
+
+/* Asks every place at once. A share whose computer is off never answers: that gives None,
+and after a few times nobody asks it again until it has. */
+pub fn ask<T: Send + 'static>(
+    places: Vec<PathBuf>,
+    patience: Duration,
+    question: fn(&Path) -> T,
+) -> Vec<Option<T>> {
+    const MOST_ASKED: usize = 3;
+    static WAITING: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+    /* Two questions about one place do not wait for each other. */
+    let about = question as usize;
+    let mut given: Vec<Option<T>> = places.iter().map(|_| None).collect();
     let (sender, answers) = crossbeam_channel::unbounded();
     for (at, place) in places.into_iter().enumerate() {
+        let key = (place, about);
         match WAITING.lock() {
-            Ok(mut waiting) if !waiting.contains(&place) => waiting.push(place.clone()),
+            Ok(mut waiting)
+                if waiting.iter().filter(|other| **other == key).count() < MOST_ASKED =>
+            {
+                waiting.push(key.clone())
+            }
             _ => continue,
         }
         let sender = sender.clone();
         std::thread::spawn(move || {
-            let space = get_drive_space(&place);
-            if let Ok(mut waiting) = WAITING.lock() {
-                waiting.retain(|other| *other != place);
+            let answer = question(&key.0);
+            if let Ok(mut waiting) = WAITING.lock()
+                && let Some(at) = waiting.iter().position(|other| *other == key)
+            {
+                waiting.swap_remove(at);
             }
-            let _ = sender.send((at, space));
+            let _ = sender.send((at, answer));
         });
     }
     drop(sender);
-    let deadline = Instant::now() + PATIENCE;
-    while let Ok((at, space)) = answers.recv_deadline(deadline) {
-        spaces[at] = space;
+    let deadline = Instant::now() + patience;
+    while let Ok((at, answer)) = answers.recv_deadline(deadline) {
+        given[at] = Some(answer);
     }
-    spaces
+    given
 }
 
 /* Whether this is a drive's own folder, and then whether it can be unplugged. */

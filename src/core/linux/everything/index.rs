@@ -14,6 +14,9 @@ pub mod flag {
     pub const LINK: u8 = 2;
     pub const PROGRAM: u8 = 4;
     pub const GONE: u8 = 8;
+    /* A folder that was read in the very moment it changed: its time says nothing about
+    what came right after. */
+    pub const UNSETTLED: u8 = 16;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -46,6 +49,7 @@ pub struct Index {
     children: Vec<u32>,
     /* What was added to folders since then. */
     added: HashMap<u32, Vec<u32>>,
+    roots: Vec<u32>,
     gone: usize,
     /* The roots' children were read completely at least once. */
     pub complete: bool,
@@ -98,6 +102,10 @@ impl<'a> Entry<'a> {
 
     pub fn size(&self) -> Option<u64> {
         (!self.is_folder()).then_some(self.record().size)
+    }
+
+    pub fn is_unsettled(&self) -> bool {
+        self.record().flags & flag::UNSETTLED != 0
     }
 
     pub fn modified(&self) -> Option<i64> {
@@ -174,6 +182,9 @@ impl Index {
             size: found.size,
             modified: found.modified.unwrap_or(NO_TIME),
         });
+        if parent == NONE {
+            self.roots.push(id);
+        }
         Some(id)
     }
 
@@ -184,16 +195,23 @@ impl Index {
         Some(id)
     }
 
-    /* The values a file has now; a folder's time tells whether it was read since. */
-    pub fn update(&mut self, id: u32, found: &Found) {
+    /* The values a file has now. Returns whether they are others than before. */
+    pub fn update(&mut self, id: u32, found: &Found) -> bool {
         let record = &mut self.records[id as usize];
-        record.size = found.size;
-        record.modified = found.modified.unwrap_or(NO_TIME);
-        record.flags = found.flags;
+        let now = Record {
+            size: found.size,
+            modified: found.modified.unwrap_or(NO_TIME),
+            flags: found.flags,
+            ..*record
+        };
+        std::mem::replace(record, now) != now
     }
 
-    pub fn set_modified(&mut self, id: u32, modified: Option<i64>) {
-        self.records[id as usize].modified = modified.unwrap_or(NO_TIME);
+    /* A folder's time tells whether it changed since it was read. */
+    pub fn set_read_at(&mut self, id: u32, found: &Found) {
+        let record = &mut self.records[id as usize];
+        record.modified = found.modified.unwrap_or(NO_TIME);
+        record.flags = (record.flags & !flag::UNSETTLED) | (found.flags & flag::UNSETTLED);
     }
 
     /* Takes an entry out, with everything below it. */
@@ -233,6 +251,11 @@ impl Index {
         }
         (self.first_child, self.children) = (first, children);
         self.added.clear();
+        self.names.shrink_to_fit();
+        self.lower.shrink_to_fit();
+        self.records.shrink_to_fit();
+        let ids = 0..self.records.len() as u32;
+        self.roots = ids.filter(|id| self.entry(*id).is_root()).collect();
     }
 
     pub fn children_of(&self, id: u32) -> Vec<u32> {
@@ -250,8 +273,10 @@ impl Index {
     }
 
     pub fn roots(&self) -> Vec<u32> {
-        (0..self.records.len() as u32)
-            .filter(|id| self.entry(*id).is_root() && !self.entry(*id).is_gone())
+        self.roots
+            .iter()
+            .copied()
+            .filter(|id| !self.entry(*id).is_gone())
             .collect()
     }
 
@@ -303,9 +328,20 @@ impl Index {
         Some(at)
     }
 
-    /* Leaves out what is gone. A parent always comes before its children, so one pass is
-    enough. */
+    /* What is gone still takes up room. Worth a new index once that is a good part of it. */
+    pub fn is_wasteful(&self) -> bool {
+        const LEAST: usize = 20_000;
+        self.gone > LEAST.max(self.living() / 4)
+    }
+
+    /* Leaves out what is gone. */
     pub fn compacted(&self) -> Index {
+        self.renumbered().0
+    }
+
+    /* The same with the new number of every entry, NONE for what is gone. A parent always
+    comes before its children, so one pass is enough. */
+    pub fn renumbered(&self) -> (Index, Vec<u32>) {
         let mut fresh = Index {
             complete: self.complete,
             ..Index::default()
@@ -332,7 +368,7 @@ impl Index {
             });
         }
         fresh.arrange();
-        fresh
+        (fresh, new_ids)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -345,6 +381,7 @@ impl Index {
         };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
+            remove_abandoned(dir);
         }
         let partial = path.with_extension(format!("{}.part", std::process::id()));
         let write = || -> Result<()> {
@@ -409,6 +446,20 @@ impl Index {
         };
         index.arrange();
         Some(index)
+    }
+}
+
+/* What a program that was ended while it saved has left behind. */
+fn remove_abandoned(dir: &Path) {
+    const LONG_AGO: std::time::Duration = std::time::Duration::from_secs(3600);
+    for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = file.path();
+        let age = file.metadata().and_then(|meta| meta.modified());
+        if path.extension().is_some_and(|e| e == "part")
+            && age.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > LONG_AGO))
+        {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
