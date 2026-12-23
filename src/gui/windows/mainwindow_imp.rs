@@ -22,7 +22,7 @@ use crate::gui::windows::containers::enums::{
 };
 use crate::gui::windows::containers::itemviewer_navbar::open_default_terminal;
 use crate::gui::windows::containers::structs::{
-    FavoriteItem, FileOpCompletion, FileOpState, FilterState, GalleryThumbnailSize,
+    Arrivals, FavoriteItem, FileOpCompletion, FileOpState, FilterState, GalleryThumbnailSize,
     ItemViewerColumnFitRequest, ItemViewerColumnState, ItemViewerDisplayMode,
     ItemViewerFolderSizeState, ItemViewerNavBarAction, RenameState, SidebarAction, SplitSide,
     TabState, TabView, TabsAction, TopbarAction,
@@ -44,6 +44,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/* How long opening a folder waits for all of it, how long one frame may spend on items
+that keep coming, and how often a list still being read is looked at. */
+const LISTING_PATIENCE: Duration = Duration::from_millis(40);
+const LISTING_SLICE: Duration = Duration::from_millis(4);
+const LISTING_POLL: Duration = Duration::from_millis(16);
 
 pub(crate) fn default_column_state(settings: &AppSettings) -> ItemViewerColumnState {
     ItemViewerColumnState::from_saved_orders(
@@ -811,11 +817,9 @@ impl MainWindow {
             .search
             .as_ref()
             .is_some_and(|running| running.request == search.request);
-        if again {
-            view.staged_files = Some(Vec::new());
-        } else {
+        view.arrivals = Arrivals::begin(again);
+        if !again {
             let query = crate::core::search::NameQuery::new(&search.request.query);
-            view.staged_files = None;
             view.files.retain(|file| query.matches(&file.name));
             view.item_viewer_filter_state.dirty = true;
         }
@@ -860,10 +864,8 @@ impl MainWindow {
             view.pending_size_queue.clear();
             view.pending_size_set.clear();
             view.is_loading = false;
-            if in_place {
-                view.staged_files = Some(Vec::new());
-            } else {
-                view.staged_files = None;
+            view.arrivals = Arrivals::begin(in_place);
+            if !in_place {
                 apply_directory_settings_to_view(view, &current_settings);
                 view.files.clear();
                 view.explorer_state.selected_paths.clear();
@@ -963,6 +965,12 @@ impl MainWindow {
             let num_threads = num_cpus::get().clamp(2, 8); // more only wait for the same drive
             view.size_threads =
                 calculate_folder_sizes_parallel(size_req_rx, size_done_tx, shutdown, num_threads);
+        }
+
+        /* Nearly every folder is read in less time than one frame takes, so it replaces the
+        old one at once instead of flashing an empty list first. */
+        if !in_place {
+            self.take_in_listing(side, LISTING_PATIENCE);
         }
     }
 
@@ -2648,109 +2656,105 @@ impl MainWindow {
             }
         }
 
-        if updated {
-            let sort_keys = self.active_tab().view(side).sort_keys.clone();
+        let sort_keys = self.active_tab().view(side).sort_keys.clone();
+        if updated && sort_keys.iter().any(|key| key.column == SortColumn::Size) {
             let tag_counts = self.tag_counts_for_sort_keys(&sort_keys);
-            sort_files_by_keys(
-                &mut self.active_tab_mut().view_mut(side).files,
-                &sort_keys,
-                &tag_counts,
-            );
+            let view = self.active_tab_mut().view_mut(side);
+            sort_files_by_keys(&mut view.files, &sort_keys, &tag_counts);
+            view.item_viewer_filter_state.dirty = true;
         }
         updated
     }
 
     pub fn handle_directory_batch_recieve(&mut self, ctx: &egui::Context) {
-        let mut any_updated = self.handle_directory_batch_recieve_for(SplitSide::Primary);
+        let mut any_updated = self.take_in_listing(SplitSide::Primary, Duration::ZERO);
         if self.active_tab().split_view.is_some() {
-            any_updated |= self.handle_directory_batch_recieve_for(SplitSide::Secondary);
+            any_updated |= self.take_in_listing(SplitSide::Secondary, Duration::ZERO);
         }
         if any_updated {
             ctx.request_repaint();
         }
+        let tab = self.active_tab();
+        let still_reading = tab.primary_view.rx.is_some()
+            || tab.split_view.as_ref().is_some_and(|v| v.rx.is_some());
+        if still_reading {
+            /* A folder's reader does not wake the window itself. */
+            ctx.request_repaint_after(LISTING_POLL);
+        }
     }
 
-    fn handle_directory_batch_recieve_for(&mut self, side: SplitSide) -> bool {
-        if self.active_tab().view(side).rx.is_none() {
-            return false;
-        }
-
-        let mut any_change = false;
-        let mut batch = Vec::with_capacity(128);
-        let mut disconnected = false;
-
-        {
-            let view = self.active_tab().view(side);
-            let rx = view.rx.as_ref().unwrap();
-            for _ in 0..128 {
-                match rx.try_recv() {
-                    Ok(item) => batch.push(item),
-                    Err(crossbeam_channel::TryRecvError::Empty) => break,
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
-
+    /* Collects what the folder's reader has found, waiting up to `patience` for the rest,
+    and puts it on screen when it is due. True when the list changed. */
+    fn take_in_listing(&mut self, side: SplitSide, patience: Duration) -> bool {
+        let begun = Instant::now();
         let view = self.active_tab().view(side);
-        if view.search.is_some() && view.staged_files.is_none() && !batch.is_empty() {
-            let shown: std::collections::HashSet<&Path> =
-                view.files.iter().map(|file| file.path.as_path()).collect();
-            batch.retain(|item| !shown.contains(item.path.as_path()));
-        }
-
-        if !batch.is_empty() {
-            /* The places on the Network page are whole drives of other computers. */
-            let folder_scanning_enabled = self
-                .settings_window
-                .current_settings
-                .folder_scanning_enabled
-                && !crate::core::launch::is_virtual_path(&self.active_tab().view(side).nav.current);
-            for item in batch.iter() {
-                if item.is_dir && folder_scanning_enabled {
-                    // Only set up folder size tracking if scanning is enabled
-                    self.folder_sizes.entry(item.path.clone()).or_insert(
-                        ItemViewerFolderSizeState {
-                            bytes: 0,
-                            done: false,
-                        },
-                    );
-                    let view = self.active_tab_mut().view_mut(side);
-                    if view.pending_size_set.insert(item.path.clone()) {
-                        view.pending_size_queue.push_back(item.path.clone());
-                    }
+        let Some(rx) = view.rx.as_ref() else {
+            return false;
+        };
+        let mut batch = Vec::new();
+        let mut finished = false;
+        while begun.elapsed() < patience.max(LISTING_SLICE) {
+            let left = patience.saturating_sub(begun.elapsed());
+            match rx.recv_timeout(left) {
+                Ok(item) => batch.push(item),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => break,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    finished = true;
+                    break;
                 }
             }
+        }
 
-            let view = self.active_tab_mut().view_mut(side);
-            if let Some(staged) = view.staged_files.as_mut() {
-                staged.extend(batch);
-            } else {
-                let sort_keys = view.sort_keys.clone();
-                let tag_counts = self.tag_counts_for_sort_keys(&sort_keys);
+        /* The places on the Network page are whole drives of other computers. */
+        let folder_scanning_enabled = self
+            .settings_window
+            .current_settings
+            .folder_scanning_enabled
+            && !crate::core::launch::is_virtual_path(&self.active_tab().view(side).nav.current);
+        if folder_scanning_enabled {
+            for item in batch.iter_mut().filter(|item| item.is_dir) {
+                let known = self.folder_sizes.entry(item.path.clone()).or_insert(
+                    ItemViewerFolderSizeState {
+                        bytes: 0,
+                        done: false,
+                    },
+                );
+                /* Listed again: it keeps its place in a list sorted by size. */
+                item.file_size = (known.bytes > 0).then_some(known.bytes);
                 let view = self.active_tab_mut().view_mut(side);
-                view.files.extend(batch);
-                sort_files_by_keys(&mut view.files, &sort_keys, &tag_counts);
-                any_change = true;
+                if view.pending_size_set.insert(item.path.clone()) {
+                    view.pending_size_queue.push_back(item.path.clone());
+                }
             }
         }
 
-        if disconnected {
-            let sort_keys = self.active_tab().view(side).sort_keys.clone();
-            let tag_counts = self.tag_counts_for_sort_keys(&sort_keys);
-            let view = self.active_tab_mut().view_mut(side);
+        let view = self.active_tab_mut().view_mut(side);
+        let due = view.arrivals.take_due(batch, finished, Instant::now());
+        if finished {
             view.rx = None;
             view.is_loading = false;
-            if let Some(mut staged) = view.staged_files.take() {
-                sort_files_by_keys(&mut staged, &sort_keys, &tag_counts);
-                swap_in_relisted_files(view, staged);
-            }
-            any_change = true;
         }
-
-        any_change
+        let Some(mut arrived) = due else {
+            return false;
+        };
+        let sort_keys = view.sort_keys.clone();
+        let tag_counts = self.tag_counts_for_sort_keys(&sort_keys);
+        let view = self.active_tab_mut().view_mut(side);
+        if view.arrivals.replaces() {
+            sort_files_by_keys(&mut arrived, &sort_keys, &tag_counts);
+            swap_in_relisted_files(view, arrived);
+            return true;
+        }
+        if view.search.is_some() {
+            let shown: std::collections::HashSet<&Path> =
+                view.files.iter().map(|file| file.path.as_path()).collect();
+            arrived.retain(|item| !shown.contains(item.path.as_path()));
+        }
+        let mut files = std::mem::take(&mut view.files);
+        files.extend(arrived);
+        sort_files_by_keys(&mut files, &sort_keys, &tag_counts);
+        swap_in_relisted_files(view, files);
+        true
     }
 }
 

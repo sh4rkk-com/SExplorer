@@ -360,6 +360,7 @@ pub fn draw_gallery_view(
     settings_window: &mut SettingsWindow,
     hwnd: Option<HWND>,
     sort: Option<(crate::gui::utils::SortColumn, bool)>,
+    loading: Option<bool>,
     modal_input_blocked: bool,
     is_focused: bool,
     active_tab_id: u64,
@@ -379,7 +380,7 @@ pub fn draw_gallery_view(
             &current_dir,
             drag_state,
             modal_input_blocked,
-            false,
+            loading,
         );
     }
 

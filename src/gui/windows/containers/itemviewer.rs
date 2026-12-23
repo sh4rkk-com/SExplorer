@@ -70,6 +70,7 @@ pub fn draw_item_viewer(
     let explorer_state = &mut view.explorer_state;
     let current_dir = view.nav.current.clone();
     let is_loading = view.is_loading;
+    let shows_waiting = is_loading && view.arrivals.is_slow(std::time::Instant::now());
     let font_id = FontId::new(palette.text_size, FontFamily::Proportional);
     let mut hovered_drop_target: Option<PathBuf> = None;
     let mut hovered_drop_target_rect: Option<egui::Rect> = None;
@@ -223,6 +224,7 @@ pub fn draw_item_viewer(
             settings_window,
             hwnd,
             sort_keys.first().map(|k| (k.column, k.ascending)),
+            is_loading.then_some(shows_waiting),
             modal_input_blocked,
             is_focused,
             active_tab_id,
@@ -236,9 +238,9 @@ pub fn draw_item_viewer(
         return gallery_action;
     }
 
-    /* Details keeps its header for an empty folder, as Explorer does; only the
-    first load and drive lists use the full-area empty state. */
-    let loading_empty = is_loading && files.is_empty();
+    /* Details keeps its header for an empty folder, as Explorer does; only a folder that
+    takes long and drive lists use the full-area empty state. */
+    let loading_empty = shows_waiting && files.is_empty();
     if visible_items_empty && (loading_empty || is_drive_view) {
         let empty_action = draw_empty_item_viewer_area(
             ui,
@@ -250,7 +252,7 @@ pub fn draw_item_viewer(
             &current_dir,
             drag_state,
             modal_input_blocked,
-            loading_empty,
+            is_loading.then_some(shows_waiting),
         )
         .or(action);
         if filter_state.active {
@@ -929,7 +931,7 @@ pub fn draw_item_viewer(
                         });
                 }
             }
-            if visible_items_empty {
+            if visible_items_empty && (!is_loading || filter_state.active) {
                 ui.painter().text(
                     egui::pos2(
                         table_rect.center().x,

@@ -2941,15 +2941,18 @@ pub fn draw_empty_item_viewer_area(
     current_dir: &PathBuf,
     drag_state: &DragState,
     modal_input_blocked: bool,
-    show_loading_spinner: bool,
+    /* Still being read: whether that takes long enough to say so. */
+    loading: Option<bool>,
 ) -> Option<ItemViewerAction> {
     let empty_rect = ui.available_rect_before_wrap();
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(empty_rect), |ui| {
-        ui.centered_and_justified(|ui| {
-            if show_loading_spinner {
+        ui.centered_and_justified(|ui| match loading {
+            Some(true) => {
                 loading_spinner(ui, 28.0);
-            } else {
+            }
+            Some(false) => {}
+            None => {
                 ui.label(empty_text(current_dir, i18n));
             }
         });

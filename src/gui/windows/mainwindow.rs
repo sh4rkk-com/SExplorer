@@ -727,6 +727,9 @@ impl eframe::App for MainWindow {
         // The watcher thread wakes the UI on each event; no idle heartbeat.
         self.refresh_changed_directories(ui.ctx());
         self.update_searches(ui.ctx());
+        /* Before anything is drawn: what a click or key chooses this frame then refers to
+        the same list as the action that follows from it. */
+        self.handle_directory_batch_recieve(ui.ctx());
         xs::set_window_focused(ui.ctx().input(|i| i.viewport().focused.unwrap_or(true)));
 
         if crate::gui::windows::windowsoverrides::consume_system_theme_changed() {
@@ -1583,7 +1586,6 @@ impl eframe::App for MainWindow {
             .and_then(|a| a.move_files_to_breadcrumb_dir.as_ref())
             .is_some();
 
-        self.handle_directory_batch_recieve(ui.ctx());
         self.handle_file_op_progress(ui.ctx());
         self.handle_directory_size_updates(ui.ctx());
         self.handle_throttle_size_requests(ui.ctx());

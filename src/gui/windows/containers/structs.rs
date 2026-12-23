@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver as StdReceiver;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct ExplorerState {
@@ -76,6 +77,57 @@ pub enum SplitSide {
     Secondary,
 }
 
+/* What a folder's reader has found and the list does not show yet. A list that is new shows
+what there is after a moment and then grows in steps, so its rows are not reshuffled with
+every item; one that replaces an older list of the same folder waits until it is complete. */
+pub struct Arrivals {
+    items: Vec<FileItem>,
+    replaces: bool,
+    begun: Instant,
+    due: Instant,
+}
+
+impl Arrivals {
+    const FIRST_LOOK: Duration = Duration::from_millis(120);
+    const STEP: Duration = Duration::from_millis(300);
+    const SLOW: Duration = Duration::from_millis(400);
+
+    pub fn begin(replaces: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            items: Vec::new(),
+            replaces,
+            begun: now,
+            due: now + Self::FIRST_LOOK,
+        }
+    }
+
+    pub fn replaces(&self) -> bool {
+        self.replaces
+    }
+
+    /* Whether the wait is long enough to be worth a sign of it. */
+    pub fn is_slow(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.begun) >= Self::SLOW
+    }
+
+    /* Adds what was found and gives back everything the list should take in now. */
+    pub fn take_due(
+        &mut self,
+        found: Vec<FileItem>,
+        finished: bool,
+        now: Instant,
+    ) -> Option<Vec<FileItem>> {
+        self.items.extend(found);
+        let step = !self.replaces && !self.items.is_empty() && now >= self.due;
+        if !finished && !step {
+            return None;
+        }
+        self.due = now + Self::STEP;
+        Some(std::mem::take(&mut self.items))
+    }
+}
+
 // One directory view: its own navigation, sort/selection/filter, listing, and
 // async scan state. A tab always has a `primary_view`; if `split_view` is
 // `Some`, the tab shows both side by side.
@@ -100,10 +152,10 @@ pub struct TabView {
     pub drag_state: DragState,
     pub is_loading: bool,
     /* The folder `files` was listed from. Reloading that same folder (after a drop,
-    a rename, a change on disk) collects the new listing in `staged_files` and swaps
+    a rename, a change on disk) collects the new listing in `arrivals` and swaps
     it in once complete, so the view never empties and icons never flash. */
     pub loaded_path: Option<PathBuf>,
-    pub staged_files: Option<Vec<FileItem>>,
+    pub arrivals: Arrivals,
     pub rx: Option<Receiver<FileItem>>,
     /* Set while `files` holds search results from below the folder. */
     pub search: Option<crate::core::search::FolderSearch>,
@@ -147,7 +199,7 @@ impl TabView {
             drag_state: DragState::default(),
             is_loading: false,
             loaded_path: None,
-            staged_files: None,
+            arrivals: Arrivals::begin(false),
             search: None,
             rx: None,
             directory_change_rx: None,
@@ -1405,3 +1457,7 @@ pub struct ItemViewerColumnWidths {
 #[cfg(test)]
 #[path = "../../../../tests/unit/tags.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/arrivals.rs"]
+mod arrival_tests;
