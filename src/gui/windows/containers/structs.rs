@@ -943,6 +943,7 @@ pub struct SidebarAction {
     pub open_new_window: Option<PathBuf>,
     pub show_more_options: Option<PathBuf>,
     pub open_settings: bool,
+    pub empty_recycle_bin: bool,
     pub drop_hover: Option<crate::gui::windows::containers::explorer_chrome::NavDropHover>,
 }
 

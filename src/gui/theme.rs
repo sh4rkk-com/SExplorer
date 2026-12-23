@@ -480,6 +480,10 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
         }
     }
 
+    /* Debug builds would outline in red, for one frame, whatever takes the place of something
+    else. The bars do that on purpose whenever another tab comes to the front. */
+    style.debug.warn_if_rect_changes_id = false;
+
     ctx.set_style_of(theme, style);
     ctx.set_theme(theme);
 }

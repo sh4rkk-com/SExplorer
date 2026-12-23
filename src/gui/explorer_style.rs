@@ -13,8 +13,11 @@ pub const TAB_STRIP_HEIGHT: f32 = 40.0;
 pub const NAV_ROW_HEIGHT: f32 = 48.0;
 /* "New", cut/copy/paste/rename/share/delete, Sort, View, "...", Preview. */
 pub const COMMAND_BAR_HEIGHT: f32 = 48.0;
-/* Status bar at the bottom ("13 items"). */
+/* Status bar at the bottom ("13 items"), and the view buttons in it: they keep clear of the
+window's edge. */
 pub const STATUS_BAR_HEIGHT: f32 = 24.0;
+pub const VIEW_TOGGLE_SIZE: f32 = 20.0;
+pub const VIEW_TOGGLE_GAP: f32 = 2.0;
 /* Icon-only buttons of the navigation row and command bar, and their hover square. */
 pub const ICON_BUTTON: egui::Vec2 = egui::Vec2::splat(36.0);
 /* Address bar and search box height and corner radius. */
@@ -24,10 +27,22 @@ pub const INPUT_RADIUS: u8 = 4;
 pub const NAV_BUTTON_SIZE: f32 = 40.0;
 /* Navigation pane width in a fresh Windows, used until Explorer has saved its own. */
 pub const NAV_PANE_WIDTH: f32 = 160.0;
-/* The Settings button below the navigation pane. */
-pub const NAV_FOOTER_HEIGHT: f32 = 36.0;
+/* The line above the Settings row below the navigation pane, and the room around it. */
+pub const NAV_FOOTER_GAP: f32 = 4.0;
 /* Width of the scrollbar strip the navigation pane gets when its rows do not fit. */
 pub const NAV_SCROLLBAR_WIDTH: f32 = 17.0;
+/* From the 16 px icon of a navigation pane row to its label, Settings included. */
+pub const NAV_LABEL_GAP: f32 = 4.0;
+
+/* Every menu of the chrome has rows of one height on one grid: the middle of the icon (or
+the mark of the current choice), then the label. A menu with both marks and icons gives the
+marks a column of their own. */
+pub const MENU_ROW_HEIGHT: f32 = 32.0;
+pub const MENU_ICON_X: f32 = 18.0;
+pub const MENU_LABEL_GAP: f32 = 22.0;
+pub const MENU_MARK_COLUMN: f32 = 20.0;
+/* What stays free above and below a menu that is as tall as the window. */
+pub const MENU_WINDOW_MARGIN: f32 = 8.0;
 
 /* Everything that differs between Explorer's normal and compact view, measured on
 Windows 11 at 100% scaling. */
@@ -204,6 +219,10 @@ pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
 /* Tabs. */
 pub const TAB_HEIGHT: f32 = 32.0;
 pub const TAB_TOP: f32 = 8.0;
+/* The line that icon, title and close button of every tab and the "+" are centred on. */
+pub const TAB_CENTER_Y: f32 = TAB_TOP + TAB_HEIGHT * 0.5;
+/* Height of the fill under the pointer of a resting tab and of the "+". */
+pub const TAB_PILL_HEIGHT: f32 = 28.0;
 pub const TAB_STRIP_LEFT: f32 = 8.0;
 /* How far a dragged tab leaves the strip before it becomes a window of its own. */
 pub const TAB_PULL_DISTANCE: f32 = 12.0;
@@ -430,8 +449,9 @@ pub struct ExplorerColors {
 
 pub fn colors(dark: bool) -> ExplorerColors {
     let mut c = base_colors(dark);
-    /* Explorer deepens its navigation row and inputs while the window is active. */
-    if dark && window_focused() {
+    /* Over Mica Explorer deepens its navigation row and inputs while the window is active.
+    On the plain strip that would leave the open tab the colour of what is behind it. */
+    if dark && window_focused() && mica_active() {
         c.nav_row = Color32::from_rgb(0x1F, 0x1F, 0x1F);
         c.input = Color32::from_rgb(0x2C, 0x2C, 0x2C);
         c.input_hover = Color32::from_rgb(0x32, 0x32, 0x32);
@@ -744,8 +764,14 @@ pub fn paint_glyph(
     if glyph == glyph::DETAILS_PANE {
         paint_glyph(painter, rect, glyph::PREVIEW, size, color);
         let unit = size / 16.0;
-        let left = rect.center().x + 3.0 * unit;
-        for y in [-2.5, 0.0, 2.5] {
+        /* The pane in Windows' icon starts further right than in the bundled one. */
+        let (x, rows) = if cfg!(windows) {
+            (3.0, [-2.5, 0.0, 2.5])
+        } else {
+            (2.0, [-3.5, -0.5, 2.5])
+        };
+        let left = rect.center().x + x * unit;
+        for y in rows {
             painter.hline(
                 left..=left + 3.0 * unit,
                 rect.center().y + y * unit,
