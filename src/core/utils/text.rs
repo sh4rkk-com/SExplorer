@@ -61,8 +61,9 @@ pub fn expand_environment_variables(path: &str) -> String {
     result
 }
 
+/* Rounded down, or the text would reach out of its column. */
 fn width_bucket(width: f32) -> u32 {
-    (width / 8.0).round() as u32
+    width.max(0.0) as u32
 }
 
 // Truncate text using egui's native single-pass text wrapping.
@@ -92,35 +93,6 @@ fn truncate_text_native(
 
         (display_text, true)
     })
-}
-
-pub fn paint_truncated_text(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    text: &str,
-    font_id: &egui::FontId,
-    color: egui::Color32,
-    truncate: bool,
-) -> bool {
-    let galley = ui.fonts_mut(|f| {
-        if truncate {
-            let mut job = LayoutJob::single_section(
-                text.to_owned(),
-                TextFormat::simple(font_id.clone(), color),
-            );
-            job.wrap = TextWrapping::truncate_at_width(rect.width().max(0.0));
-            job.break_on_newline = false;
-            f.layout_job(job)
-        } else {
-            f.layout_no_wrap(text.to_owned(), font_id.clone(), color)
-        }
-    });
-
-    let truncated = truncate && galley.elided;
-    let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
-    ui.painter().with_clip_rect(rect).galley(pos, galley, color);
-
-    truncated
 }
 
 // Truncates text to fit within `max_width`, caching results for performance.

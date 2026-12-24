@@ -486,3 +486,19 @@ fn an_item_asked_for_is_selected_once_it_is_listed() {
     assert!(state.pending_selection_paths.is_none());
     assert_eq!(state.selected_paths, selected(&["f2"]).selected_paths);
 }
+
+#[test]
+fn shortened_text_stays_inside_any_width() {
+    let ctx = egui::Context::default();
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let font = FontId::proportional(12.0);
+        let name = "a very long file name that will certainly not fit.txt";
+        for width in 60..90 {
+            let width = width as f32 + 0.4;
+            let (text, cut) = truncate_item_text(ui, name, width, &font, egui::Color32::BLACK);
+            assert!(cut);
+            let taken = measure_text_width(ui, &text, &font, egui::Color32::BLACK);
+            assert!(taken <= width, "{taken} in {width}");
+        }
+    });
+}

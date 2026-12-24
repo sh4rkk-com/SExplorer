@@ -3,7 +3,7 @@ use crate::core::fs::FileItem;
 use crate::core::i18n::I18n;
 use crate::core::icons::IconCache;
 use crate::core::utils::files::filename_has_valid_characters_realtime;
-use crate::core::utils::text::{apply_eden_text_overrides, paint_truncated_text};
+use crate::core::utils::text::apply_eden_text_overrides;
 use crate::core::utils::widgets::{
     apply_eden_visual_overrides, clickable_icon, draw_checkbox, loading_spinner,
 };
@@ -30,23 +30,6 @@ use egui::text::{CCursor, CCursorRange};
 use egui::{FontFamily, FontId};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
-const ITEM_VIEWER_COLUMN_RESIZE_ACTIVE_ID: &str = "item_viewer_column_resize_active";
-
-pub fn set_item_viewer_column_resize_active(ui: &mut egui::Ui, active: bool) {
-    ui.memory_mut(|mem| {
-        mem.data
-            .insert_temp(egui::Id::new(ITEM_VIEWER_COLUMN_RESIZE_ACTIVE_ID), active);
-    });
-}
-
-fn item_viewer_column_resize_active(ui: &egui::Ui) -> bool {
-    ui.memory(|mem| {
-        mem.data
-            .get_temp::<bool>(egui::Id::new(ITEM_VIEWER_COLUMN_RESIZE_ACTIVE_ID))
-            .unwrap_or(false)
-    })
-}
 
 pub fn draw_external_to_internal_drag_overlay(
     ui: &mut egui::Ui,
@@ -573,6 +556,8 @@ fn invoke_shell_menu_item(
     }
 }
 
+/* Between the edge of a column and its text, the same for headers and rows. */
+const CELL_PADDING: f32 = 7.0;
 const TEXT_LEFT_PADDING: f32 = 2.0;
 const ICON_HORIZONTAL_PADDING: f32 = 2.0;
 // SExplorer: Explorer puts the icon 8 px into the Name column and the text at 27 px.
@@ -632,6 +617,14 @@ pub fn note_name_click(
     name: egui::Rect,
     explorer_state: &mut ExplorerState,
 ) {
+    /* The second click of a double-click opens the item. */
+    if ctx.input(|i| {
+        i.pointer
+            .button_double_clicked(egui::PointerButton::Primary)
+    }) {
+        explorer_state.name_click = None;
+        return;
+    }
     let (time, pressed_at, pointer, modified) = ctx.input(|i| {
         (
             i.time,
@@ -829,27 +822,22 @@ pub fn handle_draw_col_name(
         }
     }
 
-    let text_width = available_width - text_offset_x;
+    let text_width = available_width - text_offset_x - CELL_PADDING;
     let color = get_text_color(is_selected, is_cut, palette);
-    let resizing_column = item_viewer_column_resize_active(ui);
     let text_rect = egui::Rect::from_min_max(
         egui::pos2(rect.min.x + text_offset_x, rect.min.y),
         egui::pos2(rect.min.x + text_offset_x + text_width.max(0.0), rect.max.y),
     );
 
     let shown_name = crate::core::shell_settings::display_name(&file.name, &file.path, file.is_dir);
-    if resizing_column {
-        paint_truncated_text(ui, text_rect, &shown_name, font_id, color, false);
-    } else {
-        let (display_name, _) = truncate_item_text(ui, &shown_name, text_width, font_id, color);
-        ui.painter().text(
-            egui::pos2(text_rect.left(), text_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            display_name,
-            font_id.clone(),
-            color,
-        );
-    }
+    let (display_name, _) = truncate_item_text(ui, &shown_name, text_width, font_id, color);
+    ui.painter().text(
+        egui::pos2(text_rect.left(), text_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        display_name,
+        font_id.clone(),
+        color,
+    );
 
     None
 }
@@ -1124,11 +1112,19 @@ pub fn handle_editing_file_name(
         let font = FontId::new(palette.text_size, FontFamily::Proportional);
         let text_w = measure_text_width(ui, &rename_state.new_name, &font, palette.text_normal);
         let width = rename_box_width(text_w, text_rect.width());
-        if centered {
-            egui::Rect::from_center_size(text_rect.center(), egui::vec2(width, text_rect.height()))
+        /* As high as the field will be, so that its text stays where the name was. */
+        /* egui's own margin above and below the text of a field. */
+        const FIELD_MARGIN: f32 = 2.0;
+        let height = ui.fonts_mut(|fonts| fonts.row_height(&font)) + FIELD_MARGIN * 2.0;
+        let left = if centered {
+            text_rect.center().x - width / 2.0
         } else {
-            egui::Rect::from_min_size(text_rect.min, egui::vec2(width, text_rect.height()))
-        }
+            text_rect.left()
+        };
+        egui::Rect::from_min_size(
+            egui::pos2(left, text_rect.center().y - height / 2.0),
+            egui::vec2(width, height),
+        )
     };
 
     let mut action: Option<ItemViewerAction> = None;
@@ -1859,7 +1855,7 @@ fn draw_header_cell(
                 _ => 0.0,
             };
             ui.painter().text(
-                egui::pos2(cell.left() + 6.0 + inset, cell.top() + 12.0),
+                egui::pos2(cell.left() + CELL_PADDING + inset, cell.top() + 12.0),
                 egui::Align2::LEFT_CENTER,
                 &label,
                 crate::gui::explorer_style::text_font(),
@@ -2436,33 +2432,34 @@ pub fn draw_table_text(
         egui::Sense::hover(),
     );
 
-    if item_viewer_column_resize_active(ui) {
-        paint_truncated_text(ui, rect, text, font_id, color, false);
+    // Size is right-aligned, everything else starts at the left.
+    let right = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::new(TABLE_TEXT_RIGHT_KEY)))
+        .unwrap_or(false);
+    let (display_text, _) = truncate_item_text(
+        ui,
+        text,
+        (rect.width() - CELL_PADDING * 2.0).max(0.0),
+        font_id,
+        color,
+    );
+    if right {
+        ui.painter().text(
+            egui::pos2(rect.right() - CELL_PADDING, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            display_text,
+            font_id.clone(),
+            color,
+        );
     } else {
-        // SExplorer: 7 px cell padding like Explorer; Size is right-aligned.
-        let right = ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(egui::Id::new(TABLE_TEXT_RIGHT_KEY)))
-            .unwrap_or(false);
-        let (display_text, _) =
-            truncate_item_text(ui, text, (rect.width() - 14.0).max(0.0), font_id, color);
-        if right {
-            ui.painter().text(
-                egui::pos2(rect.right() - 8.0, rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                display_text,
-                font_id.clone(),
-                color,
-            );
-        } else {
-            ui.painter().text(
-                egui::pos2(rect.left() + 7.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                display_text,
-                font_id.clone(),
-                color,
-            );
-        }
+        ui.painter().text(
+            egui::pos2(rect.left() + CELL_PADDING, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            display_text,
+            font_id.clone(),
+            color,
+        );
     }
 
     response.on_hover_cursor(egui::CursorIcon::Default)
@@ -2765,21 +2762,22 @@ fn compute_item_viewer_column_widths(
         ),
     };
 
-    let icon_padding = if show_item_viewer_icons {
-        palette.row_height + 6.0
-    } else {
-        0.0
-    };
+    let name_offset = name_text_offset(
+        &compute_layout(ui, false, false, palette),
+        show_item_viewer_icons,
+    );
 
     for &idx in filtered_indices {
         let file = &files[idx];
 
-        widths.name = widths
-            .name
-            .max(measure_text_width(ui, &file.name, font_id, palette.text_normal) + icon_padding);
+        let name = crate::core::shell_settings::display_name(&file.name, &file.path, file.is_dir);
+        widths.name = widths.name.max(
+            measure_text_width(ui, &name, font_id, palette.text_normal) + name_offset
+                - CELL_PADDING,
+        );
 
         let type_text = if file.is_dir {
-            "Folder".to_string()
+            crate::core::utils::files::folder_type_name().to_string()
         } else if let Some(ext) = file.path.extension().and_then(|ext| ext.to_str()) {
             get_file_type_name(ext, file_type_cache).to_string()
         } else {
@@ -2822,6 +2820,16 @@ fn compute_item_viewer_column_widths(
                 font_id,
                 palette.text_normal,
             ));
+            for (width, text) in [
+                (&mut widths.deleted_width, &file.deleted_time),
+                (
+                    &mut widths.original_directory_width,
+                    &file.original_directory,
+                ),
+            ] {
+                let text = text.as_deref().unwrap_or_default();
+                *width = width.max(measure_text_width(ui, text, font_id, palette.text_normal));
+            }
             widths.created_width = widths.created_width.max(measure_text_width(
                 ui,
                 file.created_time.as_deref().unwrap_or("—"),
@@ -2831,12 +2839,24 @@ fn compute_item_viewer_column_widths(
         }
     }
 
-    widths.name = widths.name.max(220.0);
+    /* Rounding must not cut the longest text after all. */
+    let padding = CELL_PADDING * 2.0 + 1.0;
+    for width in [
+        &mut widths.name,
+        &mut widths.original_directory_width,
+        &mut widths.type_width,
+        &mut widths.size_width,
+        &mut widths.tags_width,
+        &mut widths.modified_width,
+        &mut widths.created_width,
+        &mut widths.usage_width,
+        &mut widths.deleted_width,
+    ] {
+        *width = (*width + padding).ceil();
+    }
     widths.type_width = widths.type_width.max(60.0);
     widths.size_width = widths.size_width.max(75.0);
     widths.tags_width = widths.tags_width.max(35.0);
-    widths.modified_width = widths.modified_width.max(120.0);
-    widths.created_width = widths.created_width.max(120.0);
     widths.usage_width = widths.usage_width.max(150.0);
 
     widths

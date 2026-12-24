@@ -370,12 +370,6 @@ pub fn draw_item_viewer(
                 } else {
                     1
                 };
-            let resize_handle_count = column_layout.ordered_columns.len() + checkbox_column_count;
-            let column_resize_active = (0..resize_handle_count).any(|index| {
-                ui.ctx()
-                    .is_being_dragged(table_state_id.with("resize_column").with(index))
-            });
-            set_item_viewer_column_resize_active(ui, column_resize_active);
 
             /* Explorer grabs a column divider only in the header: a press, or a hover,
             below it leaves the columns fixed for that frame. */
@@ -421,7 +415,7 @@ pub fn draw_item_viewer(
             for &column in &column_layout.ordered_columns {
                 let column = match column {
                     ItemViewerHeaderColumn::Name => Column::initial(column_layout.name_width)
-                        .at_least(180.0)
+                        .at_least(100.0)
                         .resizable(resize_from_header),
 
                     ItemViewerHeaderColumn::OriginalDirectory => {
@@ -618,6 +612,18 @@ pub fn draw_item_viewer(
                         });
                         if box_press.is_some() {
                             box_began = box_press;
+                        }
+
+                        if is_focused
+                            && explorer_state.focus_ring
+                            && explorer_state.selection_focus == Some(idx)
+                        {
+                            row_hover_painter.rect_stroke(
+                                row_resp.rect,
+                                egui::CornerRadius::ZERO,
+                                egui::Stroke::new(1.0, header_colors.input_focus_line),
+                                egui::StrokeKind::Inside,
+                            );
                         }
 
                         if row_resp.hovered() && !is_selected {
