@@ -150,6 +150,7 @@ pub fn draw_item_viewer(
         filter_state.generation = filter_state.generation.wrapping_add(1);
         keep_visible_selection(explorer_state, files, &filter_state.cached_indices);
         restore_rows(explorer_state, files, &filter_state.cached_indices);
+        end_rename_of_missing(rename_state, files);
     }
     remember_rows(explorer_state, files, &filter_state.cached_indices);
     let takes_keys = !modal_input_blocked

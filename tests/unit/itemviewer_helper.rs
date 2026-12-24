@@ -502,3 +502,24 @@ fn shortened_text_stays_inside_any_width() {
         }
     });
 }
+
+#[test]
+fn a_rename_ends_when_its_item_is_gone() {
+    let rename = |path: &std::path::Path| {
+        Some(RenameState {
+            path: path.to_path_buf(),
+            new_name: "name".into(),
+            should_focus: false,
+            validation_error_show: false,
+        })
+    };
+    let mut listed = rename("f1".as_ref());
+    end_rename_of_missing(&mut listed, &files(3));
+    assert!(listed.is_some());
+    let mut just_made = rename(&std::env::temp_dir());
+    end_rename_of_missing(&mut just_made, &files(3));
+    assert!(just_made.is_some());
+    let mut gone = rename("no such item".as_ref());
+    end_rename_of_missing(&mut gone, &files(3));
+    assert!(gone.is_none());
+}

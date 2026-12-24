@@ -2053,6 +2053,17 @@ pub fn keep_visible_selection(state: &mut ExplorerState, files: &[FileItem], vis
     }
 }
 
+/* An open rename box keeps the keys to itself, also when its item is gone and nothing shows
+it any more. An item that was just made may exist before it is listed. */
+pub fn end_rename_of_missing(rename_state: &mut Option<RenameState>, files: &[FileItem]) {
+    if rename_state.as_ref().is_some_and(|rename| {
+        !files.iter().any(|file| file.path == rename.path)
+            && rename.path.symlink_metadata().is_err()
+    }) {
+        *rename_state = None;
+    }
+}
+
 /* The rows Shift and the arrow keys go on from are kept as positions. Before the visible
 items change, these remember what stood there; afterwards they find it again. */
 pub fn remember_rows(state: &mut ExplorerState, files: &[FileItem], visible: &[usize]) {
