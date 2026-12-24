@@ -31,6 +31,16 @@ use egui::{FontFamily, FontId};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/* Some(true) is a deletion for good, by Shift+Delete. egui reads that on Windows as the old
+shortcut for Cut and sends no key; on Linux the key arrives as it is. */
+fn asked_to_delete(input: &egui::InputState) -> Option<bool> {
+    let shift = input.modifiers.shift;
+    if input.key_pressed(egui::Key::Delete) {
+        return Some(shift);
+    }
+    (shift && !input.modifiers.command && input.events.contains(&egui::Event::Cut)).then_some(true)
+}
+
 pub fn draw_external_to_internal_drag_overlay(
     ui: &mut egui::Ui,
     i18n: &I18n,
@@ -253,7 +263,7 @@ pub fn handle_context_menu_actions(
                     2 => ItemViewerAction::StartEdit(file.path.clone()),
                     _ => ItemViewerAction::Context(ItemViewerContextAction::Delete {
                         paths: context_paths.clone(),
-                        permanent: false,
+                        permanent: ui.input(|input| input.modifiers.shift),
                     }),
                 });
                 ui.close();
@@ -441,12 +451,6 @@ pub fn handle_context_menu_actions(
 }
 
 /// SExplorer: one Windows 11 context menu row (glyph, label, optional shortcut).
-/* Shift+Delete. On Windows egui reports it as the old shortcut for Cut. */
-fn deletes_for_good(input: &egui::InputState) -> bool {
-    let pressed = input.key_pressed(egui::Key::Delete) || input.events.contains(&egui::Event::Cut);
-    pressed && input.modifiers.shift && !input.modifiers.command
-}
-
 fn win11_menu_item(
     ui: &mut egui::Ui,
     c: &crate::gui::explorer_style::ExplorerColors,
@@ -1556,13 +1560,10 @@ pub fn handle_global_actions(
             )));
         }
 
-        let (delete, permanent) = ui.input(|input| {
-            (
-                input.key_pressed(egui::Key::Delete),
-                deletes_for_good(input),
-            )
-        });
-        if (delete || permanent) && !is_drive_view {
+        let delete = ui.input(asked_to_delete);
+        if let Some(permanent) = delete
+            && !is_drive_view
+        {
             let paths: Vec<PathBuf> = explorer_state.selected_paths.iter().cloned().collect();
 
             if !paths.is_empty() {
@@ -1589,16 +1590,7 @@ pub fn handle_global_actions(
                         )));
                     }
                 }
-                /* egui reads Shift+Delete as the old shortcut for Cut. On files it deletes
-                them for good, after Windows has asked. */
-                egui::Event::Cut if i.modifiers.shift && !i.modifiers.command => {
-                    if !is_drive_view && !explorer_state.selected_paths.is_empty() {
-                        action = Some(ItemViewerAction::Context(ItemViewerContextAction::Delete {
-                            paths: explorer_state.selected_paths.iter().cloned().collect(),
-                            permanent: true,
-                        }));
-                    }
-                }
+                egui::Event::Cut if asked_to_delete(i).is_some() => {}
                 egui::Event::Cut => {
                     if !is_drive_view && !explorer_state.selected_paths.is_empty() {
                         action = Some(ItemViewerAction::Context(ItemViewerContextAction::Cut(
@@ -1663,7 +1655,7 @@ pub fn handle_global_actions(
                 ));
             }
         }
-        if i.key_pressed(egui::Key::Delete) {
+        if let Some(permanent) = asked_to_delete(i) {
             if is_drive_view {
                 return;
             }
@@ -1675,7 +1667,7 @@ pub fn handle_global_actions(
 
             action = Some(ItemViewerAction::Context(ItemViewerContextAction::Delete {
                 paths,
-                permanent: deletes_for_good(i),
+                permanent,
             }));
         }
     });

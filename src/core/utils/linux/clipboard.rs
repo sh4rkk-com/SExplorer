@@ -162,7 +162,10 @@ impl Owner {
     fn answer(&self, event: Event) -> Result<(), Box<dyn std::error::Error>> {
         match event {
             Event::SelectionClear(_) => {
-                if let Ok(mut content) = self.content.lock() {
+                /* It may tell of an earlier loss, with new content put there since. */
+                if let Ok(mut content) = self.content.lock()
+                    && self.owner()? != self.window
+                {
                     *content = None;
                 }
             }
@@ -239,20 +242,19 @@ impl Owner {
         Ok(true)
     }
 
+    fn owner(&self) -> Result<Window, Box<dyn std::error::Error>> {
+        let c = &self.connection;
+        Ok(c.get_selection_owner(self.atoms.CLIPBOARD)?.reply()?.owner)
+    }
+
     fn own(&self, content: Content) -> Result<bool, Box<dyn std::error::Error>> {
-        if let Ok(mut current) = self.content.lock() {
-            *current = Some(content);
-        }
-        let selection = self.atoms.CLIPBOARD;
+        let mut current = self.content.lock().map_err(|_| "poisoned")?;
         self.connection
-            .set_selection_owner(self.window, selection, x11rb::CURRENT_TIME)?
+            .set_selection_owner(self.window, self.atoms.CLIPBOARD, x11rb::CURRENT_TIME)?
             .check()?;
-        let owner = self
-            .connection
-            .get_selection_owner(selection)?
-            .reply()?
-            .owner;
-        Ok(owner == self.window)
+        let owned = self.owner()? == self.window;
+        *current = owned.then_some(content);
+        Ok(owned)
     }
 }
 
@@ -286,64 +288,96 @@ pub fn copy_text_to_clipboard(_hwnd: Option<HWND>, text: &str) -> bool {
     own(Content::Text(text.to_string()))
 }
 
-/* What another program has on the clipboard, asked over a connection of its own so that
-the thread above can go on answering. */
-fn fetch(target: fn(&Atoms) -> Atom) -> Option<Vec<u8>> {
-    const PATIENCE: Duration = Duration::from_millis(800);
-    let owner = connect().ok()?;
-    let c = &owner.connection;
-    let a = &owner.atoms;
-    c.convert_selection(
-        owner.window,
-        a.CLIPBOARD,
-        target(a),
-        a.SEXPLORER_DATA,
-        x11rb::CURRENT_TIME,
-    )
-    .ok()?;
-    c.flush().ok()?;
-    let started = Instant::now();
+/* What another program has on the clipboard or lets go of in a drag, asked over a connection
+of its own so that the threads which answer such questions can go on. */
+pub fn fetch(selection: Atom, targets: &[Atom], time: Timestamp) -> Vec<Option<Vec<u8>>> {
+    let all = || -> Result<Vec<Option<Vec<u8>>>, Box<dyn std::error::Error>> {
+        let asker = connect()?;
+        let mut found = Vec::new();
+        for target in targets {
+            let answer = fetch_one(&asker, selection, *target, time)?;
+            /* Whoever does not answer once is not asked again: the window waits for this. */
+            if matches!(answer, Fetched::Nothing) {
+                break;
+            }
+            found.push(match answer {
+                Fetched::Data(data) => Some(data),
+                _ => None,
+            });
+        }
+        Ok(found)
+    };
+    let mut found = all().unwrap_or_default();
+    found.resize(targets.len(), None);
+    found
+}
+
+enum Fetched {
+    Data(Vec<u8>),
+    Refused,
+    Nothing,
+}
+
+fn fetch_one(
+    asker: &Owner,
+    selection: Atom,
+    target: Atom,
+    time: Timestamp,
+) -> Result<Fetched, Box<dyn std::error::Error>> {
+    const PATIENCE: Duration = Duration::from_millis(600);
+    let c = &asker.connection;
+    let place = asker.atoms.SEXPLORER_DATA;
+    c.delete_property(asker.window, place)?;
+    c.convert_selection(asker.window, selection, target, place, time)?;
+    c.flush()?;
+    let mut heard = Instant::now();
     let mut pieces: Option<Vec<u8>> = None;
-    while started.elapsed() < PATIENCE {
-        let Some(event) = c.poll_for_event().ok()? else {
+    while heard.elapsed() < PATIENCE {
+        let Some(event) = c.poll_for_event()? else {
             std::thread::sleep(Duration::from_millis(1));
             continue;
         };
         let ready = match &event {
-            Event::SelectionNotify(notify) if notify.property == x11rb::NONE => return None,
+            Event::SelectionNotify(notify) if notify.target != target => false,
+            Event::SelectionNotify(notify) if notify.property == x11rb::NONE => {
+                return Ok(Fetched::Refused);
+            }
             Event::SelectionNotify(_) => true,
             Event::PropertyNotify(change) => {
-                pieces.is_some()
-                    && change.atom == a.SEXPLORER_DATA
-                    && change.state == Property::NEW_VALUE
+                pieces.is_some() && change.atom == place && change.state == Property::NEW_VALUE
             }
             _ => false,
         };
         if !ready {
             continue;
         }
+        heard = Instant::now();
         let property = c
-            .get_property(
-                true,
-                owner.window,
-                a.SEXPLORER_DATA,
-                AtomEnum::ANY,
-                0,
-                u32::MAX / 4,
-            )
-            .ok()?
-            .reply()
-            .ok()?;
-        c.flush().ok()?;
+            .get_property(true, asker.window, place, AtomEnum::ANY, 0, u32::MAX / 4)?
+            .reply()?;
+        c.flush()?;
         match &mut pieces {
             /* A long list comes in pieces, and an empty one ends it. */
-            None if property.type_ == a.INCR => pieces = Some(Vec::new()),
-            None => return Some(property.value),
-            Some(all) if property.value.is_empty() => return Some(std::mem::take(all)),
+            None if property.type_ == asker.atoms.INCR => pieces = Some(Vec::new()),
+            None => return Ok(Fetched::Data(property.value)),
+            Some(all) if property.value.is_empty() => {
+                return Ok(Fetched::Data(std::mem::take(all)));
+            }
             Some(all) => all.extend(property.value),
         }
     }
-    None
+    Ok(Fetched::Nothing)
+}
+
+fn text_of(data: Option<Vec<u8>>) -> Option<String> {
+    /* Some programs count the zero that ends a text in C as part of it. */
+    let text = String::from_utf8(data?).ok()?;
+    Some(text.trim_end_matches('\0').to_string())
+}
+
+/* The files of a list of addresses, as a drop brings it. */
+pub fn files_from(data: Option<Vec<u8>>) -> Vec<PathBuf> {
+    text_of(data).map_or_else(Vec::new, |text| parse_uris(&text))
 }
 
 pub(crate) fn parse_copied(text: &str) -> Option<(Vec<PathBuf>, bool)> {
@@ -366,14 +400,16 @@ fn read() -> Option<(Vec<PathBuf>, bool)> {
         Some(Content::Text(_)) => return None,
         None => {}
     }
-    let text = |target| fetch(target).and_then(|data| String::from_utf8(data).ok());
-    text(|a| a.GNOME_FILES)
-        .and_then(|list| parse_copied(&list))
-        .or_else(|| {
-            let paths = parse_uris(&text(|a| a.URI_LIST)?);
-            let cut = text(|a| a.KDE_CUT).is_some_and(|mark| mark.starts_with('1'));
-            Some((paths, cut)).filter(|(paths, _)| !paths.is_empty())
-        })
+    let a = &owner.atoms;
+    let kinds = [a.GNOME_FILES, a.URI_LIST, a.KDE_CUT];
+    let mut found = fetch(a.CLIPBOARD, &kinds, x11rb::CURRENT_TIME).into_iter();
+    let mut next = || text_of(found.next().flatten());
+    let (copied, uris, mark) = (next(), next(), next());
+    copied.and_then(|list| parse_copied(&list)).or_else(|| {
+        let paths = parse_uris(&uris?);
+        let cut = mark.is_some_and(|mark| mark.starts_with('1'));
+        Some((paths, cut)).filter(|(paths, _)| !paths.is_empty())
+    })
 }
 
 static LAST_READ_WAS_CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
