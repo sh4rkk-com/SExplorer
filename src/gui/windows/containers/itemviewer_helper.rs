@@ -458,6 +458,12 @@ pub fn handle_context_menu_actions(
 }
 
 /// SExplorer: one Windows 11 context menu row (glyph, label, optional shortcut).
+/* Shift+Delete. On Windows egui reports it as the old shortcut for Cut. */
+fn deletes_for_good(input: &egui::InputState) -> bool {
+    let pressed = input.key_pressed(egui::Key::Delete) || input.events.contains(&egui::Event::Cut);
+    pressed && input.modifiers.shift && !input.modifiers.command
+}
+
 fn win11_menu_item(
     ui: &mut egui::Ui,
     c: &crate::gui::explorer_style::ExplorerColors,
@@ -1535,7 +1541,7 @@ pub fn handle_global_actions(
         let (delete, permanent) = ui.input(|input| {
             (
                 input.key_pressed(egui::Key::Delete),
-                input.modifiers.shift && input.events.contains(&egui::Event::Cut),
+                deletes_for_good(input),
             )
         });
         if (delete || permanent) && !is_drive_view {
@@ -1651,7 +1657,7 @@ pub fn handle_global_actions(
 
             action = Some(ItemViewerAction::Context(ItemViewerContextAction::Delete {
                 paths,
-                permanent: false,
+                permanent: deletes_for_good(i),
             }));
         }
     });
