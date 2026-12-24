@@ -153,6 +153,25 @@ fn moved_row(old: &Results, new: &Results, row: usize) -> Option<usize> {
     new.ids.iter().position(|other| *other == id)
 }
 
+/* The path column takes up what a resized window has more or less. Once it has nothing left
+to give, the others make room in turn, the name first. */
+fn fitted_columns(mut widths: [f32; 4], room: f32) -> [f32; 4] {
+    widths[1] = SMALLEST_COLUMN;
+    for column in [0, 3, 2] {
+        let missing = (widths.iter().sum::<f32>() - room).max(0.0);
+        widths[column] = (widths[column] - missing).max(SMALLEST_COLUMN.min(widths[column]));
+    }
+    let others = widths[0] + widths[2] + widths[3];
+    widths[1] = (room - others).max(SMALLEST_COLUMN);
+    widths
+}
+
+/* Files that are gone from the list are no longer selected. */
+fn still_listed(selected: &HashSet<u32>, ids: &[u32]) -> HashSet<u32> {
+    let listed = ids.iter().copied().filter(|id| selected.contains(id));
+    listed.take(selected.len()).collect()
+}
+
 impl EverythingPage {
     pub fn new(ctx: &egui::Context, text: String) -> Self {
         let waker = ctx.clone();
@@ -261,11 +280,14 @@ impl EverythingPage {
             self.list.top = row as f64 + self.list.top.fract();
         }
         self.list.cursor = self.list.cursor.and_then(keep);
+        self.list.anchor = keep(self.list.anchor).or(self.list.cursor).unwrap_or(0);
         if !Arc::ptr_eq(&new.index, &self.results.index) {
             self.list.selected.clear();
             if let Ok(mut fresh) = self.fresh.lock() {
                 fresh.clear();
             }
+        } else if !self.list.selected.is_empty() {
+            self.list.selected = still_listed(&self.list.selected, &new.ids);
         }
         self.results = new;
     }
@@ -424,8 +446,13 @@ impl EverythingPage {
             }
             let mut typed = String::new();
             i.events.retain(|event| match event {
+                /* With Shift it arrives as a copy as well. */
                 egui::Event::Copy => {
-                    commands.push(Command::Copy);
+                    commands.push(if i.modifiers.shift {
+                        Command::CopyPath
+                    } else {
+                        Command::Copy
+                    });
                     false
                 }
                 egui::Event::Cut => {
@@ -695,11 +722,7 @@ impl EverythingPage {
             let rest = (width - 100.0 - 150.0).max(300.0);
             *set = [rest * 0.42, rest * 0.58, 100.0, 150.0];
         }
-        /* The path column takes up what a resized window has more or less. */
-        let others = set[0] + set[2] + set[3];
-        let mut widths = *set;
-        widths[1] = (width - others).max(SMALLEST_COLUMN);
-        widths
+        fitted_columns(*set, width)
     }
 
     fn draw_header(&mut self, ui: &mut egui::Ui, rect: Rect, widths: [f32; 4], c: &ExplorerColors) {
