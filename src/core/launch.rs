@@ -36,6 +36,8 @@ pub struct LaunchOptions {
     pub select: Option<PathBuf>,
     /* Some(true) makes SExplorer the default for folders, Some(false) undoes it. */
     pub set_default: Option<bool>,
+    /* Where to write the app icon as a PNG; tools/install-macos.sh makes the bundle's from it. */
+    pub app_icon: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -154,6 +156,11 @@ where
             && let Some(item) = value_of(&raw, "--select=")
         {
             options.select = Some(item);
+        } else if cfg!(target_os = "macos")
+            && !after_double_dash
+            && let Some(file) = value_of(&raw, "--app-icon=")
+        {
+            options.app_icon = Some(file);
         } else if !after_double_dash && arg == "--make-default" {
             options.set_default = Some(true);
         } else if !after_double_dash && arg == "--undo-default" {

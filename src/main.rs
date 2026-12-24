@@ -37,6 +37,11 @@ fn main() -> eframe::Result<()> {
     #[cfg(target_os = "macos")]
     crate::gui::windows::windowsoverrides::listen_for_open_documents(!launch_paths.is_empty());
 
+    #[cfg(target_os = "macos")]
+    if let Some(file) = &launch_options.app_icon {
+        std::process::exit(write_app_icon(file));
+    }
+
     if let Some(on) = launch_options.set_default {
         std::process::exit(apply_default(on));
     }
@@ -361,6 +366,22 @@ fn show_launch_error(error: &LaunchError) {
     eprintln!("{message}");
 }
 
+#[cfg(target_os = "macos")]
+fn write_app_icon(file: &std::path::Path) -> i32 {
+    const SIZE: u32 = 1024;
+    let written = crate::core::icon_art::app_icon(SIZE)
+        .and_then(|rgba| image::RgbaImage::from_raw(SIZE, SIZE, rgba))
+        .map(|picture| picture.save(file));
+    match written {
+        Some(Ok(())) => 0,
+        Some(Err(error)) => {
+            eprintln!("Could not write {}: {error}", file.display());
+            1
+        }
+        None => 1,
+    }
+}
+
 static ICON_BYTES: &[u8] = include_bytes!("assets/icon.ico");
 
 fn load_icon() -> egui::IconData {
@@ -378,7 +399,24 @@ fn load_icon() -> egui::IconData {
             };
         }
     }
-    #[cfg(not(windows))]
+    /* In SExplorer.app the bundle's icon is the one; setting another would show in the Dock
+    only while SExplorer runs. An empty icon leaves it alone. */
+    #[cfg(target_os = "macos")]
+    if objc2_foundation::NSBundle::mainBundle()
+        .bundleIdentifier()
+        .is_some()
+    {
+        return egui::IconData::default();
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(rgba) = crate::core::icon_art::app_icon(256) {
+        return egui::IconData {
+            rgba,
+            width: 256,
+            height: 256,
+        };
+    }
+    #[cfg(target_os = "linux")]
     if let Some(rgba) = crate::core::icon_art::rgba(crate::core::icon_art::Art::FolderFull, 256) {
         return egui::IconData {
             rgba,

@@ -26,7 +26,17 @@ new="$app.new"
 rm -rf "$new"
 mkdir -p "$new/Contents/MacOS" "$new/Contents/Resources"
 install -m 755 "$target/release/SExplorer" "$new/Contents/MacOS/SExplorer"
-sips -s format icns "$repo/src/assets/icon.ico" --out "$new/Contents/Resources/SExplorer.icns" >/dev/null
+# The icon is the folder SExplorer draws, at every size macOS asks for.
+icons=$(mktemp -d)
+"$target/release/SExplorer" --app-icon="$icons/icon.png"
+mkdir "$icons/SExplorer.iconset"
+for size in 16 32 128 256 512; do
+    sips -z $size $size "$icons/icon.png" --out "$icons/SExplorer.iconset/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z $double $double "$icons/icon.png" --out "$icons/SExplorer.iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$icons/SExplorer.iconset" -o "$new/Contents/Resources/SExplorer.icns"
+rm -rf "$icons"
 
 cat > "$new/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
