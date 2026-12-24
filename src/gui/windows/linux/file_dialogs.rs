@@ -48,11 +48,26 @@ fn modal<R>(
         .backdrop_color(Color32::from_black_alpha(90))
         .frame(window_frame(c))
         .show(ctx, |ui| {
-            ui.set_width(width.min(ctx.content_rect().width() - 60.0));
+            ui.set_width(width.min((ctx.content_rect().width() - 60.0).max(0.0)));
+            show_box_edges(ui, c);
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             add(ui)
         })
         .inner
+}
+
+pub fn show_box_edges(ui: &mut egui::Ui, c: &ExplorerColors) {
+    /* Without an edge nobody sees a box that is not ticked. */
+    let widgets = &mut ui.visuals_mut().widgets;
+    for state in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+    ] {
+        state.bg_fill = c.input;
+        state.bg_stroke = Stroke::new(1.0, c.text_secondary);
+        state.fg_stroke.color = c.text;
+    }
 }
 
 pub fn window_frame(c: &ExplorerColors) -> egui::Frame {

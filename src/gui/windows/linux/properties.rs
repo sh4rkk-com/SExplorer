@@ -1,7 +1,7 @@
 /* The Properties window: what a file is, where it lies, how much it holds, and who may do
 what with it. */
 
-use super::file_dialogs::{button, colors, window_frame};
+use super::file_dialogs::{button, colors, show_box_edges, window_frame};
 use crate::core::file_dialogs as dialogs;
 use crate::core::fs::{DateStyle, filetime_from, filetime_to_string};
 use crate::core::icons::IconCache;
@@ -360,17 +360,7 @@ fn draw_permissions(
     is_dir: bool,
 ) {
     let before = *mode;
-    /* Without an edge nobody sees a box that is not ticked. */
-    let widgets = &mut ui.visuals_mut().widgets;
-    for state in [
-        &mut widgets.inactive,
-        &mut widgets.hovered,
-        &mut widgets.active,
-    ] {
-        state.bg_fill = c.input;
-        state.bg_stroke = egui::Stroke::new(1.0, c.text_secondary);
-        state.fg_stroke.color = c.text;
-    }
+    show_box_edges(ui, c);
     let last = if is_dir { "Enter" } else { "Run" };
     for (who, shift) in [("Owner may:", 6), ("Group may:", 3), ("Others may:", 0)] {
         ui.horizontal(|ui| {
