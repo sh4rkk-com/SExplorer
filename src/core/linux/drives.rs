@@ -1,16 +1,16 @@
 /* Drives under This PC: the root file system and everything mounted for the user. */
 
 use crate::core::fs::get_drive_space;
+use crate::core::kept::Kept;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-static DRIVE_LIST_DIRTY: AtomicBool = AtomicBool::new(true);
-static CACHE: Mutex<Option<(Instant, Vec<DriveInfo>)>> = Mutex::new(None);
-const CACHE_DURATION: Duration = Duration::from_secs(30);
+static DRIVE_LIST_DIRTY: AtomicBool = AtomicBool::new(false);
+static DRIVES: Kept<Vec<DriveInfo>> = Kept::new(Duration::from_secs(30), find_drives);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct DriveInfo {
     pub display: String,
     pub path: PathBuf,
@@ -31,13 +31,10 @@ pub struct Mount {
 }
 
 pub fn mark_drive_cache_dirty() {
+    DRIVES.expire();
     DRIVE_LIST_DIRTY.store(true, Ordering::Release);
-    if let Ok(mut cache) = CACHE.lock() {
-        *cache = None;
-    }
 }
 
-#[allow(dead_code)]
 pub fn consume_drive_list_dirty() -> bool {
     DRIVE_LIST_DIRTY.swap(false, Ordering::AcqRel)
 }
@@ -155,41 +152,89 @@ fn is_removable(device: &str) -> bool {
 }
 
 pub fn get_drive_infos() -> Vec<DriveInfo> {
-    if let Ok(cache) = CACHE.lock()
-        && let Some((read, drives)) = cache.as_ref()
-        && read.elapsed() < CACHE_DURATION
-    {
-        return drives.clone();
-    }
-    let mut drives: Vec<DriveInfo> = Vec::new();
+    DRIVES.get(crate::gui::windows::windowsoverrides::request_repaint)
+}
+
+fn find_drives() -> Vec<DriveInfo> {
+    let mut shown: Vec<Mount> = Vec::new();
     for mount in mounts().into_iter().filter(is_shown) {
-        if drives.iter().any(|drive| drive.path == mount.path) {
-            continue;
+        if !shown.iter().any(|other| other.path == mount.path) {
+            shown.push(mount);
         }
-        let space = get_drive_space(&mount.path);
-        drives.push(DriveInfo {
+    }
+    let spaces = spaces_of(shown.iter().map(|mount| mount.path.clone()).collect());
+    shown
+        .into_iter()
+        .zip(spaces)
+        .map(|(mount, space)| DriveInfo {
             display: drive_label(&mount.path).unwrap_or_else(|| mount.path.display().to_string()),
             is_removable: is_removable(&mount.device),
             total_space: space.map(|(total, _)| total),
             free_space: space.map(|(_, free)| free),
             device_path: Some(mount.device),
             path: mount.path,
+        })
+        .collect()
+}
+
+fn spaces_of(places: Vec<PathBuf>) -> Vec<Option<(u64, u64)>> {
+    const PATIENCE: Duration = Duration::from_millis(150);
+    ask(places, PATIENCE, get_drive_space)
+        .into_iter()
+        .map(Option::flatten)
+        .collect()
+}
+
+/* Asks every place at once. A share whose computer is off never answers: that gives None,
+and after a few times nobody asks it again until it has. */
+pub fn ask<T: Send + 'static>(
+    places: Vec<PathBuf>,
+    patience: Duration,
+    question: fn(&Path) -> T,
+) -> Vec<Option<T>> {
+    const MOST_ASKED: usize = 3;
+    static WAITING: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+    /* Two questions about one place do not wait for each other. */
+    let about = question as usize;
+    let mut given: Vec<Option<T>> = places.iter().map(|_| None).collect();
+    let (sender, answers) = crossbeam_channel::unbounded();
+    for (at, place) in places.into_iter().enumerate() {
+        let key = (place, about);
+        match WAITING.lock() {
+            Ok(mut waiting)
+                if waiting.iter().filter(|other| **other == key).count() < MOST_ASKED =>
+            {
+                waiting.push(key.clone())
+            }
+            _ => continue,
+        }
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let answer = question(&key.0);
+            if let Ok(mut waiting) = WAITING.lock()
+                && let Some(at) = waiting.iter().position(|other| *other == key)
+            {
+                waiting.swap_remove(at);
+            }
+            let _ = sender.send((at, answer));
         });
     }
-    if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((Instant::now(), drives.clone()));
+    drop(sender);
+    let deadline = Instant::now() + patience;
+    while let Ok((at, answer)) = answers.recv_deadline(deadline) {
+        given[at] = Some(answer);
     }
-    drives
+    given
 }
 
 /* Whether this is a drive's own folder, and then whether it can be unplugged. */
 pub fn known_drive(path: &Path) -> Option<bool> {
-    let cache = CACHE.lock().ok()?;
-    let (_, drives) = cache.as_ref()?;
-    drives
-        .iter()
-        .find(|drive| drive.path == path)
-        .map(|drive| drive.is_removable)
+    DRIVES.peek(|drives| {
+        drives
+            .iter()
+            .find(|drive| drive.path == path)
+            .map(|drive| drive.is_removable)
+    })?
 }
 
 pub fn is_raw_physical_drive_path(_path: &Path) -> bool {

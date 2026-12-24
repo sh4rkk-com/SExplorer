@@ -172,6 +172,17 @@ fn still_listed(selected: &HashSet<u32>, ids: &[u32]) -> HashSet<u32> {
     listed.take(selected.len()).collect()
 }
 
+/* The same files in another index, unless there are too many of them to look up. */
+fn moved_selection(selected: &HashSet<u32>, old: &Results, new: &Results) -> HashSet<u32> {
+    const MOST: usize = 2_000;
+    let (Ok(before), Ok(now)) = (old.index.read(), new.index.read()) else {
+        return HashSet::new();
+    };
+    let ids = selected.iter().take(MOST);
+    ids.filter_map(|id| now.find_path(&before.path(*id)))
+        .collect()
+}
+
 impl EverythingPage {
     pub fn new(ctx: &egui::Context, text: String) -> Self {
         let waker = ctx.clone();
@@ -215,6 +226,10 @@ impl EverythingPage {
 
     pub fn rebuild(&self) {
         self.engine.request_rebuild();
+    }
+
+    pub fn set_in_view(&self, in_view: bool) {
+        self.engine.set_in_view(in_view);
     }
 
     pub fn focus_search(&mut self) {
@@ -282,7 +297,8 @@ impl EverythingPage {
         self.list.cursor = self.list.cursor.and_then(keep);
         self.list.anchor = keep(self.list.anchor).or(self.list.cursor).unwrap_or(0);
         if !Arc::ptr_eq(&new.index, &self.results.index) {
-            self.list.selected.clear();
+            let moved = moved_selection(&self.list.selected, &self.results, &new);
+            self.list.selected = still_listed(&moved, &new.ids);
             if let Ok(mut fresh) = self.fresh.lock() {
                 fresh.clear();
             }

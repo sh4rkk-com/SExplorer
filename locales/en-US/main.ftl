@@ -291,7 +291,6 @@ item_info_folders = Folders
 item_info_files = Files
 
 # File list
-folder_not_readable = You don't have permission to open this folder.
 
 # Settings, theme, about, updates, properties and questions
 settings_folder_app_failed = Could not change the default file manager
@@ -303,3 +302,8 @@ hotkeys_needs_modifier = Hold Ctrl or Alt together with this key.
 theme_file_failed = The theme file could not be used
 about_based_on = Based on
 update_try_again = Try Again
+
+# Services: folders that cannot be shown
+folder_no_permission = You do not have permission to open this folder.
+folder_is_gone = This folder does not exist any more.
+folder_is_unreadable = This folder could not be read.

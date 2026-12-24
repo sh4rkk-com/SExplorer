@@ -1286,6 +1286,13 @@ impl TagsState {
         }
     }
 
+    /* Takes over the tags on disk, with what other windows changed. */
+    pub fn adopt(&mut self, snapshot: TagsSnapshot) {
+        let on_disk = Self::from_snapshot(snapshot);
+        self.groups = on_disk.groups;
+        self.next_group_id = self.next_group_id.max(on_disk.next_group_id);
+    }
+
     pub fn to_snapshot(&self) -> TagsSnapshot {
         TagsSnapshot {
             version: 1,

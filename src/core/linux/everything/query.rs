@@ -172,6 +172,7 @@ impl Query {
             let mut parser = Parser {
                 tokens: &tokens,
                 at: 0,
+                depth: 0,
                 options,
             };
             parser.list(false)?
@@ -254,6 +255,8 @@ fn tokens(text: &str) -> Vec<Token> {
 struct Parser<'a> {
     tokens: &'a [Token],
     at: usize,
+    /* Of groups in groups; what goes deeper than anyone types would run out of stack. */
+    depth: usize,
     options: Options,
 }
 
@@ -306,6 +309,17 @@ impl Parser<'_> {
     }
 
     fn one(&mut self) -> Parsed<Term> {
+        const DEEPEST: usize = 100;
+        if self.depth >= DEEPEST {
+            return Err("There are too many groups in this search.".to_string());
+        }
+        self.depth += 1;
+        let term = self.term();
+        self.depth -= 1;
+        term
+    }
+
+    fn term(&mut self) -> Parsed<Term> {
         match self.next() {
             /* A ! still waiting for its word excludes nothing. */
             Some(Token::Not) => match self.peek() {
@@ -322,7 +336,10 @@ impl Parser<'_> {
 }
 
 fn word(text: &str, quoted: bool, options: Options) -> Parsed<Term> {
+    /* Functions apply to the rest of the word, but nobody means a hundred of them. */
+    const MOST_FUNCTIONS: usize = 100;
     if let Some((name, rest)) = text.split_once(':')
+        && rest.bytes().filter(|byte| *byte == b':').count() < MOST_FUNCTIONS
         && let Some(term) = function(&name.to_ascii_lowercase(), rest, quoted, options)?
     {
         return Ok(term);

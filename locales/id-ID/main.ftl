@@ -291,7 +291,6 @@ item_info_folders = Folder
 item_info_files = File
 
 # File list
-folder_not_readable = Anda tidak memiliki izin untuk membuka folder ini.
 
 # Settings, theme, about, updates, properties and questions
 settings_folder_app_failed = Tidak dapat mengubah pengelola file default
@@ -303,3 +302,8 @@ hotkeys_needs_modifier = Tahan Ctrl atau Alt bersama tombol ini.
 theme_file_failed = File tema tidak dapat digunakan
 about_based_on = Berdasarkan
 update_try_again = Coba Lagi
+
+# Services: folders that cannot be shown
+folder_no_permission = Anda tidak memiliki izin untuk membuka folder ini.
+folder_is_gone = Folder ini sudah tidak ada.
+folder_is_unreadable = Folder ini tidak dapat dibaca.

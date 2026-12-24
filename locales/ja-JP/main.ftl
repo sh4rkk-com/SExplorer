@@ -291,7 +291,6 @@ item_info_folders = フォルダー
 item_info_files = ファイル
 
 # File list
-folder_not_readable = このフォルダーを開くアクセス許可がありません。
 
 # Settings, theme, about, updates, properties and questions
 settings_folder_app_failed = 既定のファイルマネージャーを変更できませんでした
@@ -303,3 +302,8 @@ hotkeys_needs_modifier = Ctrl または Alt と一緒に押してください。
 theme_file_failed = テーマファイルを使用できませんでした
 about_based_on = ベース
 update_try_again = 再試行
+
+# Services: folders that cannot be shown
+folder_no_permission = このフォルダーを開くアクセス許可がありません。
+folder_is_gone = このフォルダーはもう存在しません。
+folder_is_unreadable = このフォルダーを読み取れませんでした。

@@ -32,7 +32,7 @@ struct DriveCache {
 lazy_static::lazy_static! {
     static ref DRIVE_CACHE: Arc<Mutex<Option<DriveCache>>> = Arc::new(Mutex::new(None));
 }
-static DRIVE_LIST_DIRTY: AtomicBool = AtomicBool::new(true);
+static DRIVE_LIST_DIRTY: AtomicBool = AtomicBool::new(false);
 
 // Cache duration - refresh drives every 30 seconds or when explicitly requested
 const CACHE_DURATION: Duration = Duration::from_secs(30);

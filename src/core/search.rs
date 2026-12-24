@@ -48,7 +48,8 @@ pub fn start_search(
         let mut folders = VecDeque::from([request.folder]);
         while let Some(folder) = folders.pop_front() {
             let mut found = false;
-            list_directory(
+            /* A folder that cannot be read holds nothing that could be shown. */
+            let _ = list_directory(
                 &folder,
                 date_style,
                 time_format_24h,
@@ -62,7 +63,7 @@ pub fn start_search(
                     {
                         folders.push_back(folder.join(name));
                     }
-                    query.matches(name)
+                    query.matches(&name.to_string_lossy())
                 },
                 |item| {
                     found = true;

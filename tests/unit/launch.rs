@@ -170,3 +170,15 @@ fn a_typed_file_is_opened_and_a_typed_folder_is_browsed() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn folders_with_names_that_are_no_text_can_be_opened() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let name = OsStr::from_bytes(b"/tmp/caf\xe9");
+    let select = OsStr::from_bytes(b"--select=/tmp/caf\xe9");
+    let options = super::parse_args([OsStr::new("SExplorer"), select, name]).unwrap();
+    assert_eq!(options.paths, [std::path::Path::new(name)]);
+    assert_eq!(options.select.as_deref(), Some(std::path::Path::new(name)));
+}

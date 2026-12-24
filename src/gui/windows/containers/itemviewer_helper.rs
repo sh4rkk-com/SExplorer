@@ -3017,15 +3017,14 @@ pub fn draw_background_context_menu(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn empty_text(dir: &Path, i18n: &I18n) -> String {
+    use std::io::ErrorKind;
     let is_network = dir.to_str() == Some(crate::core::fs::NETWORK_PATH);
-    i18n.tr(if is_network && cfg!(not(windows)) {
-        "network_is_empty"
-    } else if std::fs::read_dir(dir)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
-    {
-        "folder_not_readable"
-    } else {
-        "folder_is_empty"
+    i18n.tr(match crate::core::fs::listing_failure(dir) {
+        Some(ErrorKind::PermissionDenied) => "folder_no_permission",
+        Some(ErrorKind::NotFound) => "folder_is_gone",
+        Some(_) => "folder_is_unreadable",
+        None if is_network && cfg!(not(windows)) => "network_is_empty",
+        None => "folder_is_empty",
     })
 }
 

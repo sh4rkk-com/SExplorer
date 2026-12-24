@@ -291,7 +291,6 @@ item_info_folders = 文件夹
 item_info_files = 文件
 
 # File list
-folder_not_readable = 你没有权限打开此文件夹。
 
 # Settings, theme, about, updates, properties and questions
 settings_folder_app_failed = 无法更改默认文件管理器
@@ -303,3 +302,8 @@ hotkeys_needs_modifier = 请同时按住 Ctrl 或 Alt。
 theme_file_failed = 无法使用该主题文件
 about_based_on = 基于
 update_try_again = 重试
+
+# Services: folders that cannot be shown
+folder_no_permission = 你没有权限打开此文件夹。
+folder_is_gone = 此文件夹已不存在。
+folder_is_unreadable = 无法读取此文件夹。

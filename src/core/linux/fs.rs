@@ -1,4 +1,5 @@
 use super::*;
+use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
 
 const PROC_MAGIC: i64 = 0x9fa0;
@@ -79,18 +80,16 @@ pub fn list_directory(
     path: &Path,
     date_style: DateStyle,
     time_format_24h: bool,
-    mut wanted: impl FnMut(&str, u32) -> bool,
+    mut wanted: impl FnMut(&OsStr, u32) -> bool,
     mut found: impl FnMut(FileItem),
     cancelled: impl Fn() -> bool,
-) {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return;
-    };
-    for entry in entries.flatten() {
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(path)?.flatten() {
         if cancelled() {
-            return;
+            break;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy().into_owned();
         let Ok(kind) = entry.file_type() else {
             continue;
         };
@@ -102,7 +101,7 @@ pub fn list_directory(
             .flatten();
         let is_dir = target.as_ref().map_or(kind.is_dir(), |meta| meta.is_dir());
         let attributes = attributes_of(&name, is_dir, kind.is_symlink());
-        if !wanted(&name, attributes) {
+        if !wanted(&raw_name, attributes) {
             continue;
         }
         let Some(meta) = target.or_else(|| entry.metadata().ok()) else {
@@ -117,6 +116,15 @@ pub fn list_directory(
             time_format_24h,
         ));
     }
+    Ok(())
+}
+
+/* The folders in which drives get theirs: nothing to see there but what is plugged in. */
+pub fn holds_only_drives(path: &Path) -> bool {
+    ["/media", "/run/media"]
+        .iter()
+        .filter_map(|place| path.strip_prefix(place).ok())
+        .any(|user| user.components().count() <= 1)
 }
 
 pub fn item_from_metadata(

@@ -259,7 +259,11 @@ impl FolderLooks {
 static FOLDER_LOOKS: LazyLock<Mutex<FolderLooks>> = LazyLock::new(Mutex::default);
 
 fn is_filled(path: &Path) -> bool {
-    std::fs::read_dir(path).is_ok_and(|mut dir| dir.next().is_some())
+    match std::fs::read_dir(path) {
+        Ok(mut dir) => dir.next().is_some(),
+        /* Nobody can say it is empty. */
+        Err(err) => err.kind() == std::io::ErrorKind::PermissionDenied,
+    }
 }
 
 /* For the thread that lists a folder: its subfolders are known before they are drawn. */

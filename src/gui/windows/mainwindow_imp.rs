@@ -3,8 +3,8 @@ use crate::core::fs::FileItem;
 use crate::core::fs::{MY_RECYCLE_BIN_PATH, parallel_directory_scan, scan_dir_async};
 use crate::core::i18n::I18n;
 use crate::core::indexer::{
-    DirectorySettingsSnapshot, WindowSizeMode, load_directory_settings, save_app_settings,
-    save_favorites, save_tags, save_theme_settings,
+    DirectorySettingsSnapshot, WindowSizeMode, load_directory_settings, load_tags,
+    save_app_settings, save_favorites, save_tags, save_theme_settings,
 };
 use crate::core::utils::files::resolve_shortcut_target;
 use crate::core::utils::paths::same_path;
@@ -484,6 +484,9 @@ impl MainWindow {
         );
         self.saved_directory_settings = on_disk;
         crate::gui::windows::containers::grouping::reload_group_choices();
+        if let Some(tags) = load_tags() {
+            self.tags_state.adopt(tags);
+        }
     }
 
     pub(crate) fn save_app_settings_to_disk(&mut self) {
@@ -955,25 +958,21 @@ impl MainWindow {
             return;
         }
 
-        // Async directory listing
-        let (tx, rx) = unbounded();
-        scan_dir_async(
-            current_path.clone(),
-            tx,
-            self.settings_window.current_settings.date_style,
-            self.settings_window.current_settings.time_format_24h,
-        );
         let folder_scanning_enabled = self
             .settings_window
             .current_settings
             .folder_scanning_enabled;
         let shutdown = Arc::clone(&self.shutdown);
+        let (date_style, time_format_24h) = {
+            let settings = &self.settings_window.current_settings;
+            (settings.date_style, settings.time_format_24h)
+        };
         let view = self.active_tab_mut().view_mut(side);
         let (directory_change_tx, directory_change_rx) = unbounded();
         view.directory_watcher = match crate::core::fs::watch_directory(
             &current_path,
             directory_change_tx,
-            crate::gui::windows::windowsoverrides::request_repaint,
+            crate::gui::windows::windowsoverrides::request_animation_frame,
         ) {
             Ok(watcher) => Some(watcher),
             /* Home and the like are no folders. */
@@ -987,6 +986,9 @@ impl MainWindow {
             }
         };
         view.directory_change_rx = Some(directory_change_rx);
+        /* Listed only once it is watched, or a change in between would go unnoticed. */
+        let (tx, rx) = unbounded();
+        scan_dir_async(current_path, tx, date_style, time_format_24h);
         view.rx = Some(rx);
         view.is_loading = true;
 
@@ -1016,8 +1018,18 @@ impl MainWindow {
     pub(crate) fn refresh_changed_directories(&mut self, ctx: &egui::Context) {
         let now = std::time::Instant::now();
         let mut changed_sides = Vec::new();
+        /* A drive that comes or goes covers or uncovers folders without another word. */
+        let drives_changed = crate::core::drives::consume_drive_list_dirty();
         for side in [SplitSide::Primary, SplitSide::Secondary] {
+            if side == SplitSide::Secondary && self.active_tab().split_view.is_none() {
+                continue;
+            }
             let view = self.active_tab_mut().view_mut(side);
+            let is_place = crate::core::launch::is_virtual_path(&view.nav.current);
+            if drives_changed && view.loaded_path.is_some() && (view.nav.is_root() || !is_place) {
+                changed_sides.push(side);
+                continue;
+            }
             if let Some(rx) = view.directory_change_rx.as_ref() {
                 // Drain the whole burst; each event only restarts the quiet period.
                 if rx.try_iter().count() > 0 {
@@ -1032,6 +1044,16 @@ impl MainWindow {
         }
 
         for side in changed_sides {
+            let view = self.active_tab_mut().view_mut(side);
+            if let Some(place) = crate::core::fs::way_out(&view.nav.current) {
+                while view.nav.back.last() == Some(&place) {
+                    view.nav.back.pop();
+                }
+                view.nav.current = place;
+                view.search = None;
+                view.item_viewer_filter_state.query.clear();
+                self.mark_tab_infos_dirty();
+            }
             self.load_view(side);
         }
     }
@@ -1263,8 +1285,9 @@ impl MainWindow {
         save_favorites('C', &items);
     }
 
-    pub fn persist_tags(&self) {
-        save_tags(&self.tags_state.to_snapshot());
+    pub fn persist_tags(&mut self) {
+        let saved = save_tags(self.tags_state.to_snapshot());
+        self.tags_state.adopt(saved);
     }
 
     fn finish_rename(&mut self, original: PathBuf, current: PathBuf) {

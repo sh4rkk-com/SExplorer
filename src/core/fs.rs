@@ -4,6 +4,7 @@ use crossbeam_channel::Sender;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,20 +36,31 @@ pub const MY_RECYCLE_BIN_PATH: &str = "::RECYCLE_BIN::";
 
 // Watch a directory for changes to its immediate children. The watcher is
 // returned to the caller and must be kept alive for notifications to arrive.
-// `on_event` runs on the watcher thread for every event (used to wake the UI).
+// `on_event` runs on the watcher thread whenever an event is waiting that was not
+// waiting before (used to wake the UI), so a burst of events wakes it once.
 pub fn watch_directory(
     path: &Path,
     changed_tx: Sender<()>,
     on_event: impl Fn() + Send + 'static,
 ) -> notify::Result<RecommendedWatcher> {
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if event.is_ok() {
+        if event.is_ok_and(|event| is_change(&event.kind)) && changed_tx.is_empty() {
             let _ = changed_tx.try_send(());
             on_event();
         }
     })?;
     watcher.watch(path, RecursiveMode::NonRecursive)?;
     Ok(watcher)
+}
+
+/* Linux also reports who merely opens or reads something. Listing a folder does that, so
+taking it for a change would list the folder again and again for ever. */
+fn is_change(kind: &notify::EventKind) -> bool {
+    use notify::event::{AccessKind, AccessMode};
+    match kind {
+        notify::EventKind::Access(access) => *access == AccessKind::Close(AccessMode::Write),
+        _ => true,
+    }
 }
 
 // Quiet period after the last filesystem event before a rescan is allowed.
@@ -173,23 +185,70 @@ pub fn scan_dir_async(
 
         #[cfg(not(windows))]
         let begun = std::time::Instant::now();
+        /* The view went on to another folder. */
+        let nobody_waits = std::cell::Cell::new(false);
         let found = |item: FileItem| {
             /* A slow drive must not keep the list waiting; the rest is looked up later. */
             #[cfg(not(windows))]
             if item.is_dir && begun.elapsed() < Duration::from_millis(150) {
                 crate::core::icons::learn_folder(&item.path);
             }
-            let _ = tx.send(item);
+            nobody_waits.set(tx.send(item).is_err());
         };
-        list_directory(
+        let listed = list_directory(
             &path,
             date_style,
             time_format_24h,
             |_, _| true,
             found,
-            || false,
+            || nobody_waits.get(),
         );
+        remember_outcome(&path, listed.err().map(|err| err.kind()));
     });
+}
+
+/* Folders whose last listing failed, and why: an empty list alone would read as an empty
+folder. */
+static UNREADABLE: Mutex<Vec<(PathBuf, std::io::ErrorKind)>> = Mutex::new(Vec::new());
+
+fn remember_outcome(path: &Path, failure: Option<std::io::ErrorKind>) {
+    const MOST: usize = 64;
+    if let Ok(mut unreadable) = UNREADABLE.lock() {
+        unreadable.retain(|(other, _)| other != path);
+        if let Some(kind) = failure {
+            unreadable.push((path.to_path_buf(), kind));
+            let too_many = unreadable.len().saturating_sub(MOST);
+            unreadable.drain(..too_many);
+        }
+    }
+}
+
+pub fn listing_failure(path: &Path) -> Option<std::io::ErrorKind> {
+    let unreadable = UNREADABLE.lock().ok()?;
+    let (_, kind) = unreadable.iter().find(|(other, _)| other == path)?;
+    Some(*kind)
+}
+
+/* Where to go when the open folder was deleted, renamed or unplugged: the nearest folder
+above that is still there. None: the folder exists, or nobody can tell. */
+pub fn way_out(path: &Path) -> Option<PathBuf> {
+    let gone = |path: &Path| {
+        std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    };
+    if crate::core::launch::is_virtual_path(path) || portable::is_portable_path(&path.into()) {
+        return None;
+    }
+    if !gone(path) {
+        return None;
+    }
+    let above = path
+        .ancestors()
+        .skip(1)
+        .find(|above| above.is_dir() || holds_only_drives(above));
+    Some(match above {
+        Some(above) if !holds_only_drives(above) => above.to_path_buf(),
+        _ => PathBuf::from(MY_PC_PATH),
+    })
 }
 
 #[cfg(not(windows))]
@@ -291,61 +350,5 @@ impl FileItem {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn debouncer_is_idle_without_events() {
-        let mut d = ChangeDebouncer::default();
-        let t0 = Instant::now();
-        assert!(!d.is_pending());
-        assert_eq!(d.time_until_due(t0), None);
-        assert!(!d.take_due(t0 + Duration::from_secs(10)));
-    }
-
-    #[test]
-    fn debouncer_waits_for_quiet_period_then_fires_once() {
-        let mut d = ChangeDebouncer::default();
-        let t0 = Instant::now();
-        d.record_event(t0);
-        assert!(!d.take_due(t0 + Duration::from_millis(100)));
-        assert!(d.take_due(t0 + WATCH_DEBOUNCE));
-        assert!(!d.is_pending());
-        assert!(!d.take_due(t0 + Duration::from_secs(5)));
-    }
-
-    #[test]
-    fn debouncer_burst_coalesces_into_one_rescan() {
-        let mut d = ChangeDebouncer::default();
-        let t0 = Instant::now();
-        for i in 0..10 {
-            d.record_event(t0 + Duration::from_millis(i * 100));
-        }
-        // Last event at +900ms; not due until 300ms after it.
-        assert!(!d.take_due(t0 + Duration::from_millis(1100)));
-        assert!(d.take_due(t0 + Duration::from_millis(1200)));
-        assert!(!d.take_due(t0 + Duration::from_millis(1300)));
-    }
-
-    #[test]
-    fn debouncer_continuous_burst_is_capped_by_max_wait() {
-        let mut d = ChangeDebouncer::default();
-        let t0 = Instant::now();
-        for i in 0..30 {
-            d.record_event(t0 + Duration::from_millis(i * 100));
-        }
-        assert!(d.take_due(t0 + WATCH_MAX_WAIT));
-    }
-
-    #[test]
-    fn debouncer_reports_remaining_time() {
-        let mut d = ChangeDebouncer::default();
-        let t0 = Instant::now();
-        d.record_event(t0);
-        assert_eq!(
-            d.time_until_due(t0 + Duration::from_millis(100)),
-            Some(WATCH_DEBOUNCE - Duration::from_millis(100))
-        );
-    }
-}
+#[path = "../../tests/unit/fs.rs"]
+mod tests;
