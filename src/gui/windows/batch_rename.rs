@@ -4,27 +4,22 @@ names the items would get, so nothing is a surprise. */
 use crate::core::batch_rename::{Change, Item, LetterCase, Problem, Recipe, plan};
 use crate::core::i18n::I18n;
 use crate::core::utils::files::name_taken;
-use crate::core::utils::widgets::{
-    apply_eden_visual_overrides, draw_checkbox, eden_button, eden_text_label, eden_toggle_button,
-};
+use crate::core::utils::widgets::{draw_checkbox, eden_text_label, page_button, show_page};
 use crate::gui::explorer_style::{colors, glyph, paint_glyph};
 use crate::gui::theme::{ThemePalette, error_color};
 use crate::gui::windows::native_ops;
-use crate::gui::windows::windowsoverrides::clamp_dialog_size;
 use eframe::egui;
-use egui::{Align, Align2, Id, Key, Layout, RichText, vec2};
+use egui::{Align, Key, Layout, RichText, vec2};
 use std::path::{Path, PathBuf};
 
-const WINDOW_SIZE: [f32; 2] = [640.0, 520.0];
+const WINDOW_SIZE: [f32; 2] = [660.0, 560.0];
 const LABEL_WIDTH: f32 = 110.0;
-const FIELD_HEIGHT: f32 = 26.0;
+const FIELD_HEIGHT: f32 = 28.0;
 const ROW_HEIGHT: f32 = 22.0;
 const ARROW_WIDTH: f32 = 28.0;
 const FOOTER_HEIGHT: f32 = 36.0;
 const GAP: f32 = 8.0;
-const MARGIN: i8 = 14;
 const CHECKBOX_WIDTH: f32 = 14.0;
-const BUTTON_MIN_WIDTH: f32 = 88.0;
 
 pub struct BatchRename {
     items: Vec<Item>,
@@ -134,18 +129,6 @@ fn text_field(ui: &mut egui::Ui, text: &mut String, width: f32, hint: &str) -> e
     )
 }
 
-fn button(ui: &mut egui::Ui, palette: &ThemePalette, text: &str) -> egui::Response {
-    ui.scope(|ui| {
-        apply_eden_visual_overrides(ui, palette);
-        ui.spacing_mut().button_padding.x = GAP;
-        let text = RichText::new(text)
-            .size(palette.text_size)
-            .color(palette.text_normal);
-        ui.add(egui::Button::new(text).min_size(vec2(BUTTON_MIN_WIDTH, FIELD_HEIGHT)))
-    })
-    .inner
-}
-
 fn option(ui: &mut egui::Ui, palette: &ThemePalette, on: &mut bool, label: &str) -> bool {
     let before = *on;
     ui.allocate_ui_with_layout(
@@ -177,53 +160,28 @@ pub fn draw_batch_rename(
     dark: bool,
 ) -> Option<BatchRenameAction> {
     let mut action = None;
-    egui::Area::new(Id::new("batch_rename_back"))
-        .order(egui::Order::Middle)
-        .show(ctx, |ui| {
-            let rect = ctx.content_rect();
-            ui.painter()
-                .rect_filled(rect, 0.0, palette.modal_background_effect_color);
-            ui.interact(rect, ui.id().with("back"), egui::Sense::click_and_drag());
-        });
-    if ctx.input(|input| input.key_pressed(Key::Escape)) && !egui::Popup::is_any_open(ctx) {
-        action = Some(BatchRenameAction::Cancel);
-    }
-
-    let mut open = true;
-    egui::Window::new(i18n.tr("batch_rename"))
-        .collapsible(false)
-        .resizable(false)
-        .fixed_size(clamp_dialog_size(WINDOW_SIZE, ctx.content_rect().size()))
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .open(&mut open)
-        .frame(
-            egui::Frame::popup(&ctx.style_of(ctx.theme()))
-                .inner_margin(egui::Margin::same(MARGIN))
-                .corner_radius(egui::CornerRadius::same(palette.large_radius)),
-        )
-        .show(ctx, |ui| {
+    let title = i18n.tr("batch_rename");
+    let [width, height] = WINDOW_SIZE;
+    let closed = show_page(
+        ctx,
+        palette,
+        &title,
+        ("batch_rename", width, Some(height)),
+        |ui| {
             ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-            let font = egui::FontId::proportional(palette.text_size);
-            /* A field must stand out from the window, whatever the theme. */
-            let edge = egui::Stroke::new(1.0, palette.text_normal.gamma_multiply(0.25));
-            ui.visuals_mut().widgets.inactive.bg_stroke = edge;
             ui.visuals_mut().selection.stroke = egui::Stroke::new(1.5, palette.primary);
-            for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
-                ui.style_mut().text_styles.insert(style, font.clone());
-            }
             if draw_fields(ui, window, i18n, palette) {
                 window.update();
             }
             ui.separator();
-            let list_height = (ui.available_height() - FOOTER_HEIGHT).max(ROW_HEIGHT);
+            let list_height = (ui.available_height() - FOOTER_HEIGHT - GAP).max(ROW_HEIGHT);
             ui.allocate_ui(vec2(ui.available_width(), list_height), |ui| {
                 draw_names(ui, window, i18n, palette, dark);
             });
-            if let Some(chosen) = draw_footer(ui, window, i18n, palette, dark) {
-                action = Some(chosen);
-            }
-        });
-    if !open {
+            action = draw_footer(ui, window, i18n, palette, dark);
+        },
+    );
+    if closed && action.is_none() {
         action = Some(BatchRenameAction::Cancel);
     }
     action
@@ -258,7 +216,7 @@ fn draw_fields(
             ("batch_rename_number", "{nn}"),
             ("batch_rename_date", "{date}"),
         ] {
-            if eden_button(ui, palette, &i18n.tr(label))
+            if page_button(ui, palette, &i18n.tr(label), false)
                 .on_hover_text(tag)
                 .clicked()
             {
@@ -294,7 +252,7 @@ fn draw_fields(
             ("batch_rename_case_upper", LetterCase::Upper),
             ("batch_rename_case_title", LetterCase::Title),
         ] {
-            if eden_toggle_button(ui, palette, recipe.case == case, &i18n.tr(label)).clicked() {
+            if page_button(ui, palette, &i18n.tr(label), recipe.case == case).clicked() {
                 recipe.case = case;
                 changed = true;
             }
@@ -390,10 +348,12 @@ fn draw_footer(
     let ready = window.ready();
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.set_min_height(FOOTER_HEIGHT);
-        if button(ui, palette, &i18n.tr("cancel")).clicked() {
+        if page_button(ui, palette, &i18n.tr("cancel"), false).clicked() {
             action = Some(BatchRenameAction::Cancel);
         }
-        let go = ui.add_enabled_ui(ready, |ui| button(ui, palette, &i18n.tr("batch_rename_go")));
+        let go = ui.add_enabled_ui(ready, |ui| {
+            page_button(ui, palette, &i18n.tr("batch_rename_go"), true)
+        });
         let entered = ready && ui.input(|input| input.key_pressed(Key::Enter));
         if go.inner.clicked() || entered {
             let changes = window.changes.iter().filter(|change| change.is_new());
