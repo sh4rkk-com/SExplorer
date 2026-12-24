@@ -135,10 +135,6 @@ fn another_drive_has_a_bin_of_its_own_that_is_listed() {
     if device(shared).is_none() || device(shared) == device(&std::env::temp_dir()) {
         return;
     }
-    let had_bin = std::fs::read_dir(shared)
-        .unwrap()
-        .flatten()
-        .any(|entry| entry.file_name().as_bytes().starts_with(b".Trash"));
     let file = shared.join(format!("sexplorer-test-{}.txt", std::process::id()));
     std::fs::write(&file, "x").unwrap();
     let item = recycle(&file).unwrap();
@@ -147,12 +143,7 @@ fn another_drive_has_a_bin_of_its_own_that_is_listed() {
     restore(&newest_for(&file).unwrap(), Choice::Cancel);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
     std::fs::remove_file(&file).unwrap();
-    if !had_bin {
-        let bin = item.stored.parent().and_then(Path::parent).unwrap();
-        for dir in [&bin.join("files"), &bin.join("info"), bin] {
-            let _ = std::fs::remove_dir(dir);
-        }
-    }
+    common::remove_empty_bin(shared);
 }
 
 #[test]

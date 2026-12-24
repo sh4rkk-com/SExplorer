@@ -606,6 +606,7 @@ fn undo_takes_back_only_what_was_done() {
                 }
             }
             fs::remove_dir_all(&to).unwrap();
+            common::remove_empty_bin(Path::new("/dev/shm"));
         }
     }
 }

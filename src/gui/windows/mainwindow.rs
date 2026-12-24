@@ -665,6 +665,7 @@ impl eframe::App for MainWindow {
         #[cfg(not(windows))]
         {
             native::filter_input(_ctx, raw_input);
+            crate::gui::windows::dragdrop::tell_pointer(raw_input);
             crate::gui::windows::containers::itemviewer_helper::add_paste_press(raw_input);
         }
         if crate::gui::windows::windowsoverrides::take_paste_press() {
@@ -1353,7 +1354,8 @@ impl eframe::App for MainWindow {
             backend.update_drop_targets(drop_targets.clone());
         }
 
-        if !native_drag_active && self.ole_drag_countdown.is_none() {
+        let returned = dragdrop_returned(self.dragdrop.as_deref());
+        if (!native_drag_active || returned) && self.ole_drag_countdown.is_none() {
             self.draw_internal_drag_image(
                 ui.ctx(),
                 &icon_cache,
@@ -1497,11 +1499,24 @@ impl eframe::App for MainWindow {
             }
         }
 
-        let primary_drag_active = self.tabs[self.active_tab].primary_view.drag_state.active;
-        if !primary_drag_active {
+        let dragged_side = {
+            let tab = &self.tabs[self.active_tab];
+            if tab.primary_view.drag_state.active {
+                Some(SplitSide::Primary)
+            } else {
+                tab.split_view
+                    .as_ref()
+                    .is_some_and(|view| view.drag_state.active)
+                    .then_some(SplitSide::Secondary)
+            }
+        };
+        if dragged_side.is_none() {
             self.ole_drag_countdown = None;
         }
-        if pending_action.is_none() && primary_drag_active && !native_drag_active {
+        if let Some(side) = dragged_side
+            && pending_action.is_none()
+            && !native_drag_active
+        {
             let pointer_inside = if let Some(hwnd) = self.hwnd {
                 native::cursor_is_inside(hwnd)
             } else {
@@ -1523,11 +1538,11 @@ impl eframe::App for MainWindow {
                 if let Some(backend) = self.dragdrop.as_ref() {
                     if backend.begin_file_drag(
                         &self.tabs[self.active_tab]
-                            .primary_view
+                            .view(side)
                             .drag_state
                             .source_items,
                     ) {
-                        let view = &mut self.tabs[self.active_tab].primary_view;
+                        let view = self.tabs[self.active_tab].view_mut(side);
                         view.drag_state.active = false;
                         view.drag_state.start_pos = None;
                         view.drag_state.source_items.clear();
@@ -1717,6 +1732,10 @@ impl eframe::App for MainWindow {
 
         self.icon_cache = Some(icon_cache);
     }
+}
+
+fn dragdrop_returned(backend: Option<&dyn DragDropBackend>) -> bool {
+    backend.is_some_and(|backend| backend.returned_files().is_some())
 }
 
 // SExplorer: copies the command bar's requests into the navigation row's action.

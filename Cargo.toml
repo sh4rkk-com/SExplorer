@@ -91,7 +91,7 @@ memchr = "2"
 rayon = "1.11"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 resvg = "0.45"
-x11rb = { version = "0.13", features = ["randr", "xfixes"] }
+x11rb = { version = "0.13", features = ["cursor", "randr", "xfixes"] }
 
 [profile.release]
 opt-level = "z"

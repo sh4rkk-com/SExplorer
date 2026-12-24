@@ -1442,6 +1442,7 @@ impl MainWindow {
             .chain(tab.split_view.as_ref())
             .find(|view| view.drag_state.active && !view.drag_state.source_items.is_empty())
             .map(|view| view.drag_state.source_items.clone())
+            .or_else(|| self.dragdrop.as_ref()?.returned_files())
         else {
             return;
         };

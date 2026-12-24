@@ -1078,7 +1078,7 @@ fn file_system_at(path: &Path) -> Option<i64> {
     let path = c_path(path).ok()?;
     let mut found = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     (unsafe { libc::statfs(path.as_ptr(), found.as_mut_ptr()) } == 0)
-        .then(|| unsafe { found.assume_init() }.f_type as i64)
+        .then(|| unsafe { found.assume_init() }.f_type)
 }
 
 /* Before four gigabytes have been written in vain. */

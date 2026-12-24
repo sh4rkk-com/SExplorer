@@ -63,3 +63,16 @@ impl Drop for Scratch {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+/* A bin that a test left empty on a drive; one with something in it stays. */
+#[cfg(not(windows))]
+pub fn remove_empty_bin(top: &std::path::Path) {
+    for entry in std::fs::read_dir(top).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".Trash-") {
+            let bin = entry.path();
+            for dir in [&bin.join("files"), &bin.join("info"), &bin] {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+}
