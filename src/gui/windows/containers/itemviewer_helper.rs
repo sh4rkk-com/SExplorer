@@ -218,7 +218,7 @@ pub fn handle_context_menu_actions(
         ];
         for (i, (g, tip, enabled)) in icons.iter().enumerate() {
             let r = egui::Rect::from_min_size(
-                egui::pos2(row.left() + 4.0 + i as f32 * 40.0, row.top() + 2.0),
+                egui::pos2(row.left() + i as f32 * 40.0, row.top() + 2.0),
                 egui::vec2(36.0, 36.0),
             );
             let resp = ui
@@ -337,29 +337,30 @@ pub fn handle_context_menu_actions(
                     ui.close();
                 }
             } else {
-                ui.scope(|ui| {
-                    ui.style_mut().spacing.button_padding = egui::vec2(46.0, 7.0);
-                    let row = ui.menu_button("Open with", |ui| {
-                        draw_shell_menu_items(
-                            ui,
-                            &open_with.children,
-                            &cache.menu,
-                            hwnd,
-                            all_shortcuts,
-                        );
-                    });
-                    let row = row.response.rect;
-                    crate::gui::explorer_style::paint_glyph(
-                        ui.painter(),
-                        egui::Rect::from_center_size(
-                            egui::pos2(row.left() + 22.0, row.center().y),
-                            egui::vec2(16.0, 16.0),
-                        ),
-                        glyph::OPEN_WITH,
-                        16.0,
-                        xc.text,
+                let enabled = !open_with.disabled;
+                let icon = Some(glyph::OPEN_WITH);
+                let row = win11_menu_row(ui, &xc, icon, "Open with", None, enabled);
+                crate::gui::explorer_style::paint_glyph(
+                    ui.painter(),
+                    egui::Rect::from_center_size(
+                        egui::pos2(row.rect.right() - 16.0, row.rect.center().y),
+                        egui::Vec2::splat(12.0),
+                    ),
+                    glyph::CHEVRON_RIGHT,
+                    10.0,
+                    if enabled { xc.text } else { xc.text_disabled },
+                );
+                if enabled {
+                    crate::gui::windows::containers::explorer_chrome::submenu(
+                        ui,
+                        &row,
+                        &xc,
+                        "sx_open_with",
+                        |ui| {
+                            draw_open_with_items(ui, &xc, &open_with.children, &cache.menu, hwnd);
+                        },
                     );
-                });
+                }
             }
         }
     }
@@ -440,6 +441,12 @@ pub fn handle_context_menu_actions(
 }
 
 /// SExplorer: one Windows 11 context menu row (glyph, label, optional shortcut).
+/* Shift+Delete. On Windows egui reports it as the old shortcut for Cut. */
+fn deletes_for_good(input: &egui::InputState) -> bool {
+    let pressed = input.key_pressed(egui::Key::Delete) || input.events.contains(&egui::Event::Cut);
+    pressed && input.modifiers.shift && !input.modifiers.command
+}
+
 fn win11_menu_item(
     ui: &mut egui::Ui,
     c: &crate::gui::explorer_style::ExplorerColors,
@@ -448,25 +455,36 @@ fn win11_menu_item(
     shortcut: Option<&str>,
     enabled: bool,
 ) -> bool {
+    win11_menu_row(ui, c, g, label, shortcut, enabled).clicked() && enabled
+}
+
+/* On the same grid as the rows of apps below it, which `draw_app_commands` draws. */
+fn win11_menu_row(
+    ui: &mut egui::Ui,
+    c: &crate::gui::explorer_style::ExplorerColors,
+    g: Option<char>,
+    label: &str,
+    shortcut: Option<&str>,
+    enabled: bool,
+) -> egui::Response {
     use crate::gui::explorer_style as xs;
     let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(260.0, 32.0),
+        egui::vec2(260.0_f32.min(ui.available_width()), 32.0),
         if enabled {
             egui::Sense::click()
         } else {
             egui::Sense::hover()
         },
     );
-    let inner = rect.shrink2(egui::vec2(4.0, 1.0));
-    if enabled && resp.hovered() {
-        ui.painter().rect_filled(inner, 4.0, c.hover_on(c.nav_row));
+    if enabled && (resp.hovered() || resp.has_focus()) {
+        ui.painter().rect_filled(rect, 4.0, c.hover_on(c.nav_row));
     }
     let color = if enabled { c.text } else { c.text_disabled };
     if let Some(g) = g {
         xs::paint_glyph(
             ui.painter(),
             egui::Rect::from_center_size(
-                egui::pos2(inner.left() + 18.0, inner.center().y),
+                egui::pos2(rect.left() + 18.0, rect.center().y),
                 egui::vec2(16.0, 16.0),
             ),
             g,
@@ -474,23 +492,19 @@ fn win11_menu_item(
             color,
         );
     }
-    ui.painter().text(
-        egui::pos2(inner.left() + 42.0, inner.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        xs::text_font(),
-        color,
-    );
+    let label = xs::fitted_text(ui, label, xs::text_font(), color, rect.width() - 52.0);
+    let at = egui::pos2(rect.left() + 40.0, rect.center().y - label.size().y / 2.0);
+    ui.painter().galley(at, label, color);
     if let Some(sc) = shortcut {
         ui.painter().text(
-            egui::pos2(inner.right() - 10.0, inner.center().y),
+            egui::pos2(rect.right() - 12.0, rect.center().y),
             egui::Align2::RIGHT_CENTER,
             sc,
             xs::text_font(),
             c.text_secondary,
         );
     }
-    enabled && resp.clicked()
+    resp
 }
 
 fn win11_menu_separator(ui: &mut egui::Ui, c: &crate::gui::explorer_style::ExplorerColors) {
@@ -500,6 +514,27 @@ fn win11_menu_separator(ui: &mut egui::Ui, c: &crate::gui::explorer_style::Explo
         rect.center().y,
         egui::Stroke::new(1.0, c.divider),
     );
+}
+
+fn draw_open_with_items(
+    ui: &mut egui::Ui,
+    c: &crate::gui::explorer_style::ExplorerColors,
+    items: &[crate::gui::windows::shell_context_menu::ShellContextMenuItem],
+    menu: &ShellContextMenu,
+    hwnd: Option<HWND>,
+) {
+    let room = (ui.ctx().content_rect().height() - 48.0).max(64.0);
+    egui::ScrollArea::vertical()
+        .max_height(room)
+        .show(ui, |ui| {
+            for item in items.iter().filter(|item| !item.label.trim().is_empty()) {
+                let label = item.label.replace('&', "");
+                if win11_menu_item(ui, c, None, &label, None, !item.disabled) {
+                    invoke_shell_menu_item(menu, hwnd, item);
+                    ui.close();
+                }
+            }
+        });
 }
 
 fn draw_shell_menu_items(
@@ -1524,7 +1559,7 @@ pub fn handle_global_actions(
         let (delete, permanent) = ui.input(|input| {
             (
                 input.key_pressed(egui::Key::Delete),
-                input.modifiers.shift && input.events.contains(&egui::Event::Cut),
+                deletes_for_good(input),
             )
         });
         if (delete || permanent) && !is_drive_view {
@@ -1640,7 +1675,7 @@ pub fn handle_global_actions(
 
             action = Some(ItemViewerAction::Context(ItemViewerContextAction::Delete {
                 paths,
-                permanent: false,
+                permanent: deletes_for_good(i),
             }));
         }
     });

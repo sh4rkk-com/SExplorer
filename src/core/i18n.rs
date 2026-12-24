@@ -1,6 +1,5 @@
 use fluent_bundle::{FluentBundle, FluentResource};
 use rust_embed::RustEmbed;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use unic_langid::LanguageIdentifier;
 
@@ -47,10 +46,7 @@ impl I18n {
             }
         };
 
-        let source = match file.data {
-            Cow::Borrowed(bytes) => std::str::from_utf8(bytes).unwrap().to_string(),
-            Cow::Owned(bytes) => String::from_utf8(bytes).unwrap(),
-        };
+        let source = String::from_utf8_lossy(&file.data).into_owned();
 
         let resource = match FluentResource::try_new(source) {
             Ok(r) => r,

@@ -4,6 +4,7 @@ Every size and color here was measured from a real Explorer window
 (Windows 11, 100% scale, compact view) so the two can sit side by side.
 Dark values are pixel samples; light values follow the same structure. */
 
+use crate::gui::theme::{OwnLook, contrast, own_look, own_look_in_use, readable_on};
 use eframe::egui::{self, Color32, FontFamily, FontId};
 
 // ---- Layout (logical pixels at 100% scale) ----
@@ -102,7 +103,49 @@ pub const DENSITY_NORMAL: Density = Density {
 };
 
 pub fn density() -> Density {
-    density_for(compact_view())
+    density_with(density_for(compact_view()), &own_look_in_use())
+}
+
+/* Larger letters and icons need higher rows. */
+fn density_with(mut density: Density, look: &OwnLook) -> Density {
+    let letters = look
+        .text_size
+        .map_or(0.0, |size| (1.34 * (size - TEXT_SIZE)).max(0.0));
+    density.details_row = (density.details_row + letters + look.more_row_height).round();
+    density.nav_row = (density.nav_row + letters + look.more_sidebar_spacing)
+        .max(nav_icon_size(look) + 4.0)
+        .round();
+    density
+}
+
+pub fn nav_icon_size(look: &OwnLook) -> f32 {
+    look.sidebar_icon_size.unwrap_or(ICON_SIZE)
+}
+
+/* Around the open tab, but not between it and the navigation row it belongs to. */
+pub fn paint_tab_outline(painter: &egui::Painter, tab: egui::Rect) {
+    let Some(color) = own_look_in_use().tab_outline else {
+        return;
+    };
+    let radius = f32::from(TAB_RADIUS);
+    let tab = tab.shrink(0.5);
+    let arc = |x: f32, from: f32| {
+        (0..=6).map(move |step| {
+            let angle = from + step as f32 / 6.0 * std::f32::consts::FRAC_PI_2;
+            egui::pos2(x, tab.top() + radius) + radius * egui::Vec2::angled(angle)
+        })
+    };
+    let mut line = vec![tab.left_bottom()];
+    line.extend(arc(tab.left() + radius, std::f32::consts::PI));
+    line.extend(arc(tab.right() - radius, 1.5 * std::f32::consts::PI));
+    line.push(tab.right_bottom());
+    painter.add(egui::Shape::line(line, egui::Stroke::new(1.0, color)));
+}
+
+pub fn tab_icon_size(look: &OwnLook) -> f32 {
+    look.tab_icon_size
+        .unwrap_or(ICON_SIZE)
+        .min(TAB_HEIGHT - 10.0)
 }
 
 pub fn density_for(compact: bool) -> Density {
@@ -243,7 +286,13 @@ pub const SHEET_COLORS: (Color32, Color32) = (
 );
 
 pub fn text_font() -> FontId {
-    FontId::new(TEXT_SIZE, FontFamily::Proportional)
+    let size = own_look_in_use().text_size.unwrap_or(TEXT_SIZE);
+    FontId::new(size, FontFamily::Proportional)
+}
+
+pub fn tooltip_text(text: impl Into<String>) -> egui::RichText {
+    let size = own_look_in_use().tooltip_text_size.unwrap_or(TEXT_SIZE);
+    egui::RichText::new(text).size(size)
 }
 
 /* The address bar and search box use a larger size than the rest of the chrome:
@@ -447,19 +496,114 @@ pub struct ExplorerColors {
     pub pane_button_border: [Color32; 2],
 }
 
+/* The chrome in the colours the user chose, readable whatever they are. */
+fn colors_with(mut c: ExplorerColors, look: &OwnLook) -> ExplorerColors {
+    if let Some(background) = look.background {
+        /* The other surfaces keep their distance to the main one. */
+        let (from, to) = (c.content, background);
+        let moved = |old: Color32| {
+            let channel = |i: usize| {
+                let [old, from, to] = [old, from, to].map(|color| i16::from(color.to_array()[i]));
+                (old + to - from).clamp(0, 255) as u8
+            };
+            Color32::from_rgb(channel(0), channel(1), channel(2))
+        };
+        for surface in [
+            &mut c.tab_strip,
+            &mut c.tab_strip_line,
+            &mut c.nav_row,
+            &mut c.tab_hover,
+            &mut c.input,
+            &mut c.input_hover,
+            &mut c.divider,
+            &mut c.content,
+            &mut c.status_bar,
+            &mut c.header_divider,
+            &mut c.hover,
+            &mut c.pressed,
+            &mut c.nav_selected,
+            &mut c.row_selected,
+            &mut c.row_selected_hover,
+            &mut c.command_separator,
+            &mut c.nav_divider,
+            &mut c.nav_track,
+            &mut c.pane_header,
+            &mut c.pane_button,
+        ]
+        .into_iter()
+        .chain(&mut c.nav_split)
+        .chain(&mut c.pane_split)
+        .chain(&mut c.pane_button_border)
+        {
+            *surface = moved(*surface);
+        }
+    }
+    let (content, text) = (c.content, c.text);
+    let readable = |fill: Color32| {
+        let mut fill = content.blend(fill);
+        for _ in 0..20 {
+            if contrast(fill, text) >= 4.5 {
+                break;
+            }
+            fill = fill.lerp_to_gamma(content, 0.1);
+        }
+        fill
+    };
+    if let Some(primary) = look.primary {
+        let primary = content.blend(primary);
+        c.accent = primary;
+        c.icon_accent = primary;
+        c.command_icon_accent = primary;
+        c.input_focus_line = primary;
+    }
+    if let Some(hover) = look.hover {
+        c.hover = readable(hover);
+    }
+    if let Some(selected) = look.selected {
+        c.row_selected = readable(selected);
+        c.row_selected_hover = readable(c.row_selected.lerp_to_gamma(text, 0.06));
+        c.nav_selected = c.row_selected;
+        c.pressed = c.row_selected;
+    }
+    if let Some(border) = look.border {
+        let border = content.blend(border);
+        for line in [
+            &mut c.tab_strip_line,
+            &mut c.divider,
+            &mut c.header_divider,
+            &mut c.command_separator,
+            &mut c.nav_divider,
+        ] {
+            *line = border;
+        }
+    }
+    if let Some(border) = look.active_border {
+        c.input_focus_line = content.blend(border);
+    }
+    c
+}
+
 pub fn colors(dark: bool) -> ExplorerColors {
+    let mut look = own_look(dark);
     let mut c = base_colors(dark);
+    if let Some(background) = &mut look.background {
+        *background = c.content.blend(*background);
+        /* A light background needs the dark letters of the light theme, and the other way round. */
+        c = base_colors(readable_on(*background) == Color32::WHITE);
+    }
+    let own_background = look.background.is_some();
     /* Over Mica Explorer deepens its navigation row and inputs while the window is active.
     On the plain strip that would leave the open tab the colour of what is behind it. */
-    if dark && window_focused() && mica_active() {
+    if dark && !own_background && window_focused() && mica_active() {
         c.nav_row = Color32::from_rgb(0x1F, 0x1F, 0x1F);
         c.input = Color32::from_rgb(0x2C, 0x2C, 0x2C);
         c.input_hover = Color32::from_rgb(0x32, 0x32, 0x32);
     }
+    c = colors_with(c, &look);
     c.nav_row_surface = c.nav_row;
     c.input_surface = c.input;
     c.input_hover_surface = c.input_hover;
-    if mica_active() {
+    if mica_active() && !own_background {
         c.tab_strip = Color32::TRANSPARENT;
         c.tab_strip_line = Color32::TRANSPARENT;
         c.tab_hover = c.hover_on(Color32::TRANSPARENT);
@@ -813,6 +957,18 @@ pub fn paint_glyph_two_tone(
         painter.rect_filled(clip, 0.0, surface);
         paint_glyph(&painter, rect, glyph, size, accent);
     }
+}
+
+pub fn fitted_text(
+    ui: &egui::Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    room: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
+    ui.painter().layout_job(job)
 }
 
 /* A flat Explorer toolbar button: transparent until hovered, rounded 4px.

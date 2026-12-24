@@ -523,3 +523,33 @@ fn a_rename_ends_when_its_item_is_gone() {
     end_rename_of_missing(&mut gone, &files(3));
     assert!(gone.is_none());
 }
+
+#[test]
+fn shift_delete_deletes_for_good_however_it_is_reported() {
+    let delete = egui::Event::Key {
+        key: egui::Key::Delete,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    };
+    let for_good = |modifiers, event: &egui::Event| {
+        let mut answer = false;
+        let input = egui::RawInput {
+            modifiers,
+            events: vec![event.clone()],
+            ..Default::default()
+        };
+        let _ = egui::Context::default().run_ui(input, |ui| {
+            answer = ui.input(super::deletes_for_good);
+        });
+        answer
+    };
+    assert!(for_good(egui::Modifiers::SHIFT, &delete));
+    assert!(for_good(egui::Modifiers::SHIFT, &egui::Event::Cut));
+    assert!(!for_good(egui::Modifiers::NONE, &delete));
+    assert!(!for_good(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        &egui::Event::Cut
+    ));
+}

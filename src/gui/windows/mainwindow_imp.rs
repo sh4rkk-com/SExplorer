@@ -1652,6 +1652,37 @@ impl MainWindow {
         }
     }
 
+    /* Folders with a view of their own keep it. */
+    fn use_default_columns(&mut self) {
+        let settings = &self.settings_window.current_settings;
+        for tab in &mut self.tabs {
+            for view in std::iter::once(&mut tab.primary_view).chain(tab.split_view.iter_mut()) {
+                let own = settings
+                    .directory_settings
+                    .iter()
+                    .any(|entry| same_path(&entry.directory, &view.nav.current));
+                if !own {
+                    view.column_state = default_column_state(settings);
+                }
+            }
+        }
+    }
+
+    fn save_full_path_choice(&self) {
+        let options = crate::core::indexer::ViewOptions {
+            full_path: xs::full_path_shown(),
+            ..crate::core::indexer::load_view_options().unwrap_or_else(|| {
+                crate::core::indexer::ViewOptions {
+                    compact: xs::compact_view(),
+                    ..Default::default()
+                }
+            })
+        };
+        if let Err(err) = crate::core::indexer::save_view_options(options) {
+            eprintln!("Could not save view options: {err}");
+        }
+    }
+
     pub fn handle_draw_settings_window(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
             self.settings_window.open = true;
@@ -1677,20 +1708,8 @@ impl MainWindow {
                     self.save_app_settings_to_disk();
                     self.mark_tab_infos_dirty();
 
+                    self.use_default_columns();
                     let settings = self.settings_window.current_settings.clone();
-                    for tab in &mut self.tabs {
-                        for view in
-                            std::iter::once(&mut tab.primary_view).chain(tab.split_view.iter_mut())
-                        {
-                            if !settings
-                                .directory_settings
-                                .iter()
-                                .any(|entry| same_path(&entry.directory, &view.nav.current))
-                            {
-                                view.column_state = default_column_state(&settings);
-                            }
-                        }
-                    }
 
                     if shown_with(&settings) != list_before {
                         self.reload_shown_views();
@@ -1724,7 +1743,10 @@ impl MainWindow {
                     let language = self.settings_window.current_settings.language.clone();
                     self.i18n.set_locale(&language);
                     self.save_app_settings_to_disk();
+                    xs::set_full_path_shown(false);
+                    self.save_full_path_choice();
                     self.mark_tab_infos_dirty();
+                    self.use_default_columns();
                     self.reload_shown_views();
                     if let Some(hwnd) = self.hwnd {
                         crate::gui::windows::windowsoverrides::set_window_mode(
@@ -1733,30 +1755,17 @@ impl MainWindow {
                         );
                     }
                 }
-                SettingsAction::SaveViewOptions => {
-                    let options = crate::core::indexer::ViewOptions {
-                        full_path: xs::full_path_shown(),
-                        ..crate::core::indexer::load_view_options().unwrap_or_else(|| {
-                            crate::core::indexer::ViewOptions {
-                                compact: xs::compact_view(),
-                                ..Default::default()
-                            }
-                        })
-                    };
-                    if let Err(err) = crate::core::indexer::save_view_options(options) {
-                        eprintln!("Could not save view options: {err}");
-                    }
-                }
+                SettingsAction::SaveViewOptions => self.save_full_path_choice(),
                 SettingsAction::CustomizeTheme => {
-                    self.settings_window.open = false;
-                    self.theme_customizer.open = true;
+                    self.settings_window.close();
+                    self.theme_customizer.open_on(self.theme);
                 }
                 SettingsAction::CheckForUpdates => {
-                    self.settings_window.open = false;
+                    self.settings_window.close();
                     start_update_check(&mut self.update_window);
                 }
                 SettingsAction::ShowAbout => {
-                    self.settings_window.open = false;
+                    self.settings_window.close();
                     self.about_window.open = true;
                 }
                 SettingsAction::ResetFavourites => {
@@ -1785,8 +1794,9 @@ impl MainWindow {
     }
 
     pub fn handle_draw_about_window(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
-        // TODO: Implement about window
-        draw_about_window(&mut self.i18n, ctx, &mut self.about_window, palette);
+        if let Some(url) = draw_about_window(&self.i18n, ctx, &mut self.about_window, palette) {
+            native_ops::open_url(url);
+        }
     }
 
     pub fn handle_draw_batch_rename(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
@@ -2372,7 +2382,7 @@ impl MainWindow {
             }
 
             if action.customize_theme {
-                self.theme_customizer.open = true;
+                self.theme_customizer.open_on(self.theme);
             }
 
             if action.open_settings {
@@ -2449,6 +2459,17 @@ impl MainWindow {
                 .unwrap_or(false)
             || topbar_menu_open
             || !self.display_file_explorer
+    }
+
+    /* No text is being typed, and no menu or question lies over the window. */
+    pub(crate) fn takes_shortcuts(&self, ctx: &egui::Context) -> bool {
+        #[cfg(not(windows))]
+        if crate::core::file_dialogs::current().is_some() {
+            return false;
+        }
+        !(self.global_shortcuts_disabled(ctx)
+            || ctx.egui_wants_keyboard_input()
+            || egui::Popup::is_any_open(ctx))
     }
 
     fn enter_address_bar_edit_mode(&mut self) {
@@ -3532,51 +3553,6 @@ pub fn handle_draw_customizetheme_window(
 
                 if mode == current_mode {
                     *theme_dirty = true;
-                }
-            }
-            ThemeCustomizerAction::ExportTheme(mode) => {
-                let palette_to_export = match mode {
-                    ThemeMode::Dark => &theme_customizer.dark_palette,
-                    ThemeMode::Light => &theme_customizer.light_palette,
-                };
-
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Theme JSON", &["json"])
-                    .set_file_name(match mode {
-                        ThemeMode::Dark => "eden_theme_dark.json",
-                        ThemeMode::Light => "eden_theme_light.json",
-                    })
-                    .save_file()
-                {
-                    if let Ok(json) = serde_json::to_string_pretty(palette_to_export) {
-                        let _ = std::fs::write(path, json);
-                    }
-                }
-            }
-            ThemeCustomizerAction::ImportTheme(mode) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Theme JSON", &["json"])
-                    .pick_file()
-                {
-                    if let Ok(json) = std::fs::read_to_string(path) {
-                        if let Ok(imported) = serde_json::from_str::<ThemePalette>(&json) {
-                            match mode {
-                                ThemeMode::Dark => theme_customizer.dark_palette = imported.clone(),
-                                ThemeMode::Light => {
-                                    theme_customizer.light_palette = imported.clone()
-                                }
-                            }
-                            set_palette(mode, imported);
-                            save_theme_settings(
-                                &theme_customizer.light_palette,
-                                &theme_customizer.dark_palette,
-                            );
-
-                            if mode == current_mode {
-                                *theme_dirty = true;
-                            }
-                        }
-                    }
                 }
             }
         }

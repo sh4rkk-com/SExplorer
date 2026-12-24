@@ -171,7 +171,7 @@ pub(crate) fn paint_texture(painter: &egui::Painter, texture: &egui::TextureHand
 }
 
 fn tooltip(resp: egui::Response, text: &str) -> egui::Response {
-    resp.on_hover_text(text)
+    resp.on_hover_text(xs::tooltip_text(text))
 }
 
 /* Explorer-style popup menu frame. */
@@ -584,7 +584,7 @@ fn submenu_open(ui: &egui::Ui, row: egui::Id) -> bool {
 }
 
 /* Shows `content` beside `row` while the row or the submenu itself is hovered. */
-fn submenu(
+pub(crate) fn submenu(
     ui: &mut egui::Ui,
     row: &egui::Response,
     c: &ExplorerColors,
@@ -785,7 +785,12 @@ pub fn draw_tab_strip(
         }
 
         // Icon
-        let icon_rect = Rect::from_center_size(pos2(r.left() + 20.0, center_y), Vec2::splat(16.0));
+        if is_active {
+            xs::paint_tab_outline(&painter, r);
+        }
+        let icon_size = xs::tab_icon_size(&crate::gui::theme::own_look_in_use());
+        let icon_rect =
+            Rect::from_center_size(pos2(r.left() + 20.0, center_y), Vec2::splat(icon_size));
         icon_image(&painter, icon_cache, &tab.full_path, true, icon_rect);
 
         // Close button (active or hovered tab)
@@ -3108,7 +3113,8 @@ fn draw_settings_button(ui: &mut egui::Ui, rect: Rect, c: &ExplorerColors) -> bo
 
 fn nav_icon_rect(row: Rect, indent: f32) -> Rect {
     let left = row.left() + xs::density().nav_icon_x + indent;
-    Rect::from_min_size(pos2(left, row.center().y - 8.0), Vec2::splat(16.0))
+    let size = xs::nav_icon_size(&crate::gui::theme::own_look_in_use());
+    Rect::from_min_size(pos2(left, row.center().y - size / 2.0), Vec2::splat(size))
 }
 
 enum NavEntry<'a> {
