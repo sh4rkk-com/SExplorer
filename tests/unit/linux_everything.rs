@@ -461,3 +461,39 @@ fn a_share_that_does_not_answer_keeps_its_files() {
     roots[0].is_silent = false;
     assert_eq!(check(&roots), 0);
 }
+
+#[test]
+fn a_change_outside_the_list_draws_nothing() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::SeqCst;
+    let told = Arc::new(AtomicUsize::new(0));
+    let tell = Arc::clone(&told);
+    let engine = Arc::new(Engine::new(move || {
+        tell.fetch_add(1, SeqCst);
+    }));
+    engine.replace_index(sample());
+    let search = Arc::clone(&engine);
+    std::thread::spawn(move || search.search_loop());
+    engine.search(ask("ext:mp3"));
+    let settle = |times: usize| {
+        let until = Instant::now() + super::CALM * 2;
+        while told.load(SeqCst) < times && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(told.load(SeqCst), times);
+    };
+    settle(1);
+    let change = |path: &str, date: i64| {
+        let shared = engine.index();
+        let mut index = shared.write().unwrap();
+        let id = index.find_path(Path::new(path)).unwrap();
+        index.update(id, &entry("", false, 9 << 20, date));
+        drop(index);
+        engine.index_changed();
+    };
+    change("/Home/report.txt", 5);
+    std::thread::sleep(super::CALM + Duration::from_millis(500));
+    settle(1);
+    change("/Home/Music/song.mp3", 5);
+    settle(2);
+}

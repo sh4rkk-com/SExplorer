@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 /* The least time between two updates of a list that nobody asked for. */
 const CALM: Duration = Duration::from_secs(2);
+const LONGEST_CALM: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortBy {
@@ -53,11 +54,22 @@ pub type SharedIndex = Arc<RwLock<Index>>;
 pub struct Results {
     pub ids: Vec<u32>,
     pub total_size: u64,
+    /* All dates added up: tells whether any of them changed. */
+    pub dates: i64,
     /* What is wrong with the search text, such as an unfinished regular expression. */
     pub error: Option<String>,
     /* The one the ids belong to. A rebuild makes another, and until that has been searched
     this list can still be shown whole. */
     pub index: SharedIndex,
+}
+
+impl Results {
+    fn shows_the_same_as(&self, other: &Results) -> bool {
+        Arc::ptr_eq(&self.index, &other.index)
+            && (self.total_size, self.dates) == (other.total_size, other.dates)
+            && self.error == other.error
+            && self.ids == other.ids
+    }
 }
 
 #[derive(Default)]
@@ -237,6 +249,7 @@ impl Engine {
             done = number;
             let Some(request) = request else { continue };
             let shared = self.index();
+            let began = Instant::now();
             let results = {
                 let Ok(index) = shared.read() else {
                     return;
@@ -248,13 +261,18 @@ impl Engine {
                 results.index = Arc::clone(&shared);
                 results
             };
-            answered = asked;
-            if let Ok(mut current) = self.results.write() {
-                *current = Arc::new(results);
+            let was_asked = std::mem::replace(&mut answered, asked) != asked;
+            /* Every processor takes part in a search, so a large index rests longer. */
+            let calm = (began.elapsed() * 200).clamp(CALM, LONGEST_CALM);
+            /* Most changes concern files that are not in the list: nothing to draw then. */
+            if was_asked || !results.shows_the_same_as(&self.results()) {
+                if let Ok(mut current) = self.results.write() {
+                    *current = Arc::new(results);
+                }
+                (self.notify)();
             }
-            (self.notify)();
             if shared.read().is_ok_and(|index| index.len() > 0) {
-                calm_until = Instant::now() + CALM;
+                calm_until = Instant::now() + calm;
             }
         }
     }
@@ -302,10 +320,15 @@ fn find_unless(
         .par_iter()
         .map(|id| index.entry(*id).size().unwrap_or(0))
         .sum();
+    let dates = ids
+        .par_iter()
+        .map(|id| index.entry(*id).modified().unwrap_or(0))
+        .reduce(|| 0, i64::wrapping_add);
     sort(index, &mut ids, request.sort, request.ascending);
     Some(Results {
         ids,
         total_size,
+        dates,
         error: None,
         index: Arc::default(),
     })

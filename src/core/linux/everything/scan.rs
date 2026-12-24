@@ -697,6 +697,7 @@ pub fn keep_current(engine: &Arc<Engine>) {
             if engine.progress.scanning.swap(false, Ordering::AcqRel) {
                 engine.repaint();
             }
+            give_back_memory();
             must_check = false;
             checked = Instant::now();
         }
@@ -704,6 +705,15 @@ pub fn keep_current(engine: &Arc<Engine>) {
             engine.index_changed();
         }
         tidy_up(engine, &mut watches);
+    }
+}
+
+/* A check of every folder needs a lot of memory for a moment, which the allocator would
+otherwise keep. */
+fn give_back_memory() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
