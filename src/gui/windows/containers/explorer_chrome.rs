@@ -562,7 +562,7 @@ fn submenu_row(
 }
 
 /* Shows `content` beside `row` while the row or the submenu itself is hovered. */
-fn submenu(
+pub(crate) fn submenu(
     ui: &mut egui::Ui,
     row: &egui::Response,
     c: &ExplorerColors,

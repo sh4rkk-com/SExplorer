@@ -59,8 +59,10 @@ pub fn open(paths: &[PathBuf]) {
     let counting = Arc::clone(&totals);
     let all = paths.to_vec();
     std::thread::spawn(move || {
+        /* A folder does not contain itself, but several items do count among themselves. */
+        let single = all.len() == 1;
         for path in &all {
-            count(path, &counting, true);
+            count(path, &counting, single);
         }
         counting.done.store(true, Ordering::Release);
         crate::gui::windows::windowsoverrides::request_repaint();
@@ -358,6 +360,17 @@ fn draw_permissions(
     is_dir: bool,
 ) {
     let before = *mode;
+    /* Without an edge nobody sees a box that is not ticked. */
+    let widgets = &mut ui.visuals_mut().widgets;
+    for state in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+    ] {
+        state.bg_fill = c.input;
+        state.bg_stroke = egui::Stroke::new(1.0, c.text_secondary);
+        state.fg_stroke.color = c.text;
+    }
     let last = if is_dir { "Enter" } else { "Run" };
     for (who, shift) in [("Owner may:", 6), ("Group may:", 3), ("Others may:", 0)] {
         ui.horizontal(|ui| {
@@ -400,3 +413,7 @@ fn draw_permissions(
         dialogs::tell("Could not change the permissions", reason);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/linux_properties.rs"]
+mod tests;

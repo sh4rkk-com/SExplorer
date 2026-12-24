@@ -340,8 +340,10 @@ pub fn draw_item_viewer(
         ui.scope_builder(egui::UiBuilder::new().max_rect(table_rect), |ui| {
             // SExplorer: no column lines in the list body (the header draws its own).
             ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
-            /* Selected rows are Explorer's flat gray; the accent is for text selection. */
-            ui.visuals_mut().selection.bg_fill = palette.row_selected_bg;
+            /* Selected rows have a colour of their own; the accent is for text selection. */
+            let row_selected =
+                crate::gui::explorer_style::colors(ui.visuals().dark_mode).row_selected;
+            ui.visuals_mut().selection.bg_fill = row_selected;
             // Explorer's columns sit edge to edge; the cells pad their own text.
             ui.spacing_mut().item_spacing.x = 0.0;
             let _ = palette.borders_default;
@@ -852,7 +854,7 @@ pub fn draw_item_viewer(
                                     row_rect.expand2(row_hover_expand),
                                 ),
                                 egui::CornerRadius::ZERO,
-                                palette.row_selected_bg,
+                                row_selected,
                             ),
                         );
                     }
