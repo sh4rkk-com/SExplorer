@@ -249,3 +249,6 @@ hotkey_settings = 打开设置
 settings_full_path = 始终在地址栏显示完整路径
 tooltip_settings_full_path = 显示实际路径（如 /home/me/Pictures）来代替面包屑导航。其中的每个文件夹都可以点击。
 network_is_empty = 未找到网络位置。可在地址栏中输入地址打开，例如 smb://server/share 或 sftp://host。
+
+# File list
+folder_not_readable = 你没有权限打开此文件夹。

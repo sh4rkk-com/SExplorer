@@ -249,3 +249,6 @@ hotkey_settings = Buka pengaturan
 settings_full_path = Selalu tampilkan path lengkap di bilah alamat
 tooltip_settings_full_path = Menampilkan path sebenarnya, seperti /home/me/Pictures, sebagai ganti breadcrumb. Setiap folder di dalamnya dapat diklik.
 network_is_empty = Tidak ada tempat jaringan yang ditemukan. Ketik alamatnya di bilah alamat, misalnya smb://server/share atau sftp://host.
+
+# File list
+folder_not_readable = Anda tidak memiliki izin untuk membuka folder ini.

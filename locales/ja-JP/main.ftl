@@ -249,3 +249,6 @@ hotkey_settings = 設定を開く
 settings_full_path = アドレスバーに常に完全なパスを表示する
 tooltip_settings_full_path = パンくずリストの代わりに /home/me/Pictures のような実際のパスを表示します。各フォルダーはクリックできます。
 network_is_empty = ネットワークの場所が見つかりません。アドレスバーに smb://server/share や sftp://host のように入力すると開けます。
+
+# File list
+folder_not_readable = このフォルダーを開くアクセス許可がありません。
