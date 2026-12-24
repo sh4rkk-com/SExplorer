@@ -83,8 +83,12 @@ pub fn shell_display_name(path: &Path) -> String {
 // ------------------------------------------------------------------
 
 fn text_width(ui: &egui::Ui, text: &str) -> f32 {
+    width_in(ui, text, xs::text_font())
+}
+
+fn width_in(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
     ui.fonts_mut(|f| {
-        f.layout_no_wrap(text.to_string(), xs::text_font(), Color32::WHITE)
+        f.layout_no_wrap(text.to_string(), font, Color32::WHITE)
             .size()
             .x
     })
@@ -1001,22 +1005,41 @@ fn draw_tab_menu(
 }
 
 pub(crate) fn elide(ui: &egui::Ui, text: &str, max_w: f32) -> String {
-    if text_width(ui, text) <= max_w {
+    shortened(text, max_w, |text| text_width(ui, text))
+}
+
+/* The longest beginning of `text` that fits with dots after it. */
+fn shortened(text: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
+    if width(text) <= max_w {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
-    let mut lo = 0usize;
-    let mut hi = chars.len();
+    let kept = most(chars.len(), |kept| {
+        let candidate: String = chars[..kept].iter().collect::<String>() + "...";
+        width(&candidate) <= max_w
+    });
+    chars[..kept].iter().collect::<String>() + "..."
+}
+
+/* The longest end of `text` that fits. */
+fn end_that_fits(text: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let end = |kept: usize| chars[chars.len() - kept..].iter().collect::<String>();
+    end(most(chars.len(), |kept| width(&end(kept)) <= max_w))
+}
+
+/* The largest number up to `limit` that fits, when every smaller one does too. */
+fn most(limit: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, limit);
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        let candidate: String = chars[..mid].iter().collect::<String>() + "...";
-        if text_width(ui, &candidate) <= max_w {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(mid) {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    chars[..lo].iter().collect::<String>() + "..."
+    lo
 }
 
 /* Minimize / maximize / close, 46 px wide like Windows 11 and as tall as the title bar. */
@@ -1638,7 +1661,7 @@ fn draw_address_bar(
         pos2(rect.left() + 12.0, rect.center().y - 8.0),
         vec2(16.0, 16.0),
     );
-    let crumbs = build_crumbs(&view.nav.current);
+    let mut crumbs = build_crumbs(&view.nav.current);
     let is_home = view.nav.current == Path::new(MY_HOME_PATH);
     if view.nav.is_recycle_bin() {
         icon_image(
@@ -1659,7 +1682,7 @@ fn draw_address_bar(
     if xs::full_path_shown() {
         let line = Rect::from_min_max(
             pos2(icon_rect.right() + 8.0, rect.top() + 4.0),
-            pos2(rect.right() - 8.0, rect.bottom() - 4.0),
+            pos2(rect.right() - ADDRESS_EDIT_ROOM, rect.bottom() - 4.0),
         );
         let end = draw_full_path(ui, line, &view.nav.current, tab_id, c, action);
         address_edit_area(ui, rect, end, view, tab_id);
@@ -1667,31 +1690,28 @@ fn draw_address_bar(
     }
 
     // Fit crumbs: drop leading ones until they fit.
-    /* Explorer's crumb chevrons are 20 px cells; a label has 13 px before it and 9 after. */
+    /* Explorer's crumb chevrons are 20 px cells; the label between two sits in the middle
+    of its own, which is what lights up under the pointer. */
     const CHEVRON_W: f32 = 20.0;
-    const PAD: f32 = 13.0;
-    const PAD_AFTER: f32 = 9.0;
-    let crumb_width = |label: &str| {
-        ui.fonts_mut(|f| {
-            f.layout_no_wrap(label.to_string(), xs::address_font(), Color32::WHITE)
-                .size()
-                .x
-        })
-    };
-    let widths: Vec<f32> = crumbs
+    const PAD: f32 = 11.0;
+    let crumb_width = |label: &str| width_in(ui, label, xs::address_font());
+    let mut widths: Vec<f32> = crumbs
         .iter()
-        .map(|cr| crumb_width(&cr.label) + PAD + PAD_AFTER)
+        .map(|cr| crumb_width(&cr.label) + 2.0 * PAD)
         .collect();
-    let avail = rect.right() - 8.0 - (icon_rect.right() + 11.0);
+    let avail = rect.right() - ADDRESS_EDIT_ROOM - (icon_rect.right() + 11.0);
     let mut first = 0usize;
-    let total = |from: usize| -> f32 {
-        (from..crumbs.len())
-            .map(|i| widths[i] + CHEVRON_W)
-            .sum::<f32>()
-            + CHEVRON_W
-    };
-    while first + 1 < crumbs.len() && total(first) > avail {
+    let total = |widths: &[f32]| widths.iter().map(|w| w + CHEVRON_W).sum::<f32>() + CHEVRON_W;
+    while first + 1 < crumbs.len() && total(&widths[first..]) > avail {
         first += 1;
+    }
+    /* The open folder alone can be too long as well. */
+    let last = crumbs.len().saturating_sub(1);
+    let cut = first == last && !widths.is_empty() && total(&widths[last..]) > avail;
+    if cut {
+        let room = avail - 2.0 * CHEVRON_W - 2.0 * PAD;
+        crumbs[last].label = shortened(&crumbs[last].label, room, crumb_width);
+        widths[last] = crumb_width(&crumbs[last].label) + 2.0 * PAD;
     }
 
     let mut x = icon_rect.right() + 11.0;
@@ -1742,11 +1762,13 @@ fn draw_address_bar(
             xs::address_font(),
             c.text,
         );
+        let resp = if cut {
+            tooltip(resp, &cr.path.to_string_lossy())
+        } else {
+            resp
+        };
         if resp.clicked() {
             action.nav_to = Some(cr.path.clone());
-        }
-        if resp.middle_clicked() {
-            action.nav_to = None;
         }
         x += widths[i];
         /* Nothing lies below these, so there is nothing to list. */
@@ -1814,7 +1836,7 @@ fn path_pieces(path: &Path) -> Vec<Crumb> {
 
 /* The path as it is written, each folder in it a link. Returns where it ends. */
 fn draw_full_path(
-    ui: &mut egui::Ui,
+    ui: &egui::Ui,
     rect: Rect,
     path: &Path,
     tab_id: u64,
@@ -1822,26 +1844,26 @@ fn draw_full_path(
     action: &mut ItemViewerNavBarAction,
 ) -> f32 {
     const CUT: &str = "\u{2026}";
-    let width = |ui: &egui::Ui, text: &str| {
-        ui.fonts_mut(|f| {
-            f.layout_no_wrap(text.to_string(), xs::address_font(), Color32::WHITE)
-                .size()
-                .x
-        })
-    };
-    let pieces = path_pieces(path);
-    let widths: Vec<f32> = pieces.iter().map(|p| width(ui, &p.label)).collect();
+    let width = |text: &str| width_in(ui, text, xs::address_font());
+    let mut pieces = path_pieces(path);
+    let mut widths: Vec<f32> = pieces.iter().map(|p| width(&p.label)).collect();
     /* The folder that is open matters most, so a path too long loses its start. */
-    let cut = width(ui, CUT);
+    let cut = width(CUT);
     let mut first = 0;
-    let mut room = rect.width();
-    while first + 1 < pieces.len() && widths[first..].iter().sum::<f32>() > room {
-        first += 1;
-        room = rect.width() - cut;
+    let shortened = widths.iter().sum::<f32>() > rect.width();
+    if shortened {
+        let mut room = rect.width() - cut;
+        first = pieces.len() - 1;
+        while first > 0 && widths[first] <= room {
+            room -= widths[first];
+            first -= 1;
+        }
+        pieces[first].label = end_that_fits(&pieces[first].label, room, width);
+        widths[first] = width(&pieces[first].label);
     }
     let painter = ui.painter_at(rect);
     let mut x = rect.left();
-    if first > 0 {
+    if shortened {
         let mark = pos2(x, rect.center().y - 1.0);
         painter.text(
             mark,
@@ -1870,7 +1892,7 @@ fn draw_full_path(
             xs::address_font(),
             c.text,
         );
-        let resp = if first > 0 {
+        let resp = if shortened {
             tooltip(resp, &path.to_string_lossy())
         } else {
             resp
@@ -1883,7 +1905,10 @@ fn draw_full_path(
     x
 }
 
-/* What is left of the address bar after the path: a click there is for typing one. */
+/* What is left of the address bar after the path: a click there is for typing one. However
+long the path is, this much is. */
+const ADDRESS_EDIT_ROOM: f32 = 32.0;
+
 fn address_edit_area(ui: &egui::Ui, rect: Rect, x: f32, view: &mut TabView, tab_id: u64) {
     let empty = Rect::from_min_max(pos2(x, rect.top()), rect.right_bottom());
     if empty.width() > 4.0 {
@@ -1937,13 +1962,7 @@ fn chevron_with_menu(
     } else {
         g
     };
-    paint_glyph(
-        ui.painter(),
-        rect.translate(vec2(1.0, 0.0)),
-        shown,
-        10.0,
-        c.text,
-    );
+    paint_glyph(ui.painter(), rect, shown, 10.0, c.text);
 
     egui::Popup::menu(&resp)
         .frame(menu_frame(c))
