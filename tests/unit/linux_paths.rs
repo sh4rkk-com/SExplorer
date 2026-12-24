@@ -1,5 +1,9 @@
+#[path = "../common/mod.rs"]
+mod common;
+
 use super::{path_key, path_within, same_path};
 use crate::core::utils::files::{DropEffect, drop_effect, sources_outside};
+use common::Scratch;
 use std::path::{Path, PathBuf};
 
 #[test]
@@ -33,4 +37,16 @@ fn drops_follow_the_rules_of_explorer() {
         sources_outside(&["/x/a".into(), "/X/b".into()], Path::new("/x")),
         [PathBuf::from("/X/b")]
     );
+}
+
+#[test]
+fn a_folder_reached_through_a_link_lies_on_the_drive_it_leads_to() {
+    let test = Scratch::new("volume-link");
+    let source = test.file("source.txt", "text");
+    let proc_link = test.0.join("elsewhere");
+    std::os::unix::fs::symlink("/proc", &proc_link).unwrap();
+
+    assert!(super::same_volume(&source, &test.0));
+    assert!(!super::same_volume(&source, &proc_link));
+    assert!(super::same_volume(&proc_link, &test.0));
 }
