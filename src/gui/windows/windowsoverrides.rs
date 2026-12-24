@@ -47,7 +47,7 @@ const RESIZE_BORDER_FALLBACK: i32 = 8;
 // the drawing code, the layouts that reserve room for the buttons, and the
 // `WM_NCHITTEST` handling so they can never drift apart.
 pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
-pub const CAPTION_BUTTON_HEIGHT: f32 = 30.0;
+pub const CAPTION_BUTTON_HEIGHT: f32 = crate::gui::explorer_style::TAB_STRIP_HEIGHT;
 pub const CAPTION_BUTTON_COUNT: f32 = 3.0;
 pub const CAPTION_CONTROLS_WIDTH: f32 = CAPTION_BUTTON_WIDTH * CAPTION_BUTTON_COUNT;
 pub const TITLE_BAR_HEIGHT: f32 = 32.0;
@@ -1363,6 +1363,10 @@ pub fn handle_draw_windows_buttons(
         }
     }
     ui.spacing_mut().item_spacing.x = old_item_spacing_x;
+}
+
+pub fn toggle_full_screen(hwnd: HWND) {
+    toggle_window_fullscreen(hwnd);
 }
 
 pub fn toggle_window_fullscreen(hwnd: HWND) {

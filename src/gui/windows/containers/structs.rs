@@ -21,17 +21,23 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver as StdReceiver;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct ExplorerState {
     pub selected_paths: HashSet<PathBuf>,
     pub selection_anchor: Option<usize>,
     pub selection_focus: Option<usize>,
+    /* What stands at the two rows above, to find them again in a changed list. */
+    pub anchor_item: Option<(usize, PathBuf)>,
+    pub focus_item: Option<(usize, PathBuf)>,
+    /* Shown around the row with the focus while Ctrl moves it apart from the selection. */
+    pub focus_ring: bool,
     pub pending_selection_paths: Option<Vec<PathBuf>>, // select after refresh
     pub non_ntfs_popup_path: Option<PathBuf>,
     pub windows_context_menu_cache: Option<WindowsContextMenuCache>,
     pub navigation_history: HashMap<PathBuf, PathBuf>, // parent_dir -> last_visited_child
-    pub navigation_selection: Option<PathBuf>,         // path to select after navigation loads
+    pub left_selections: HashMap<PathBuf, Vec<PathBuf>>, // folder -> what was selected in it
     pub box_select: Option<crate::gui::windows::containers::box_select::BoxSelect>,
     /* The selected item whose name was clicked again, and when: it is renamed unless a
     double-click follows. */
@@ -55,6 +61,10 @@ pub struct TabInfo {
 pub struct TabsAction {
     pub activate: Option<u64>,
     pub close: Option<u64>,
+    pub close_many: Vec<u64>,
+    pub duplicate: Option<u64>,
+    pub to_new_window: Option<u64>,
+    pub reopen_closed: bool,
     pub open_new: bool,
     pub toggle_pin: Option<PathBuf>,
     pub move_files_to_tab_dir: Option<PathBuf>,
@@ -70,6 +80,57 @@ pub struct TabsAction {
 pub enum SplitSide {
     Primary,
     Secondary,
+}
+
+/* What a folder's reader has found and the list does not show yet. A list that is new shows
+what there is after a moment and then grows in steps, so its rows are not reshuffled with
+every item; one that replaces an older list of the same folder waits until it is complete. */
+pub struct Arrivals {
+    items: Vec<FileItem>,
+    replaces: bool,
+    begun: Instant,
+    due: Instant,
+}
+
+impl Arrivals {
+    const FIRST_LOOK: Duration = Duration::from_millis(120);
+    const STEP: Duration = Duration::from_millis(300);
+    const SLOW: Duration = Duration::from_millis(400);
+
+    pub fn begin(replaces: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            items: Vec::new(),
+            replaces,
+            begun: now,
+            due: now + Self::FIRST_LOOK,
+        }
+    }
+
+    pub fn replaces(&self) -> bool {
+        self.replaces
+    }
+
+    /* Whether the wait is long enough to be worth a sign of it. */
+    pub fn is_slow(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.begun) >= Self::SLOW
+    }
+
+    /* Adds what was found and gives back everything the list should take in now. */
+    pub fn take_due(
+        &mut self,
+        found: Vec<FileItem>,
+        finished: bool,
+        now: Instant,
+    ) -> Option<Vec<FileItem>> {
+        self.items.extend(found);
+        let step = !self.replaces && !self.items.is_empty() && now >= self.due;
+        if !finished && !step {
+            return None;
+        }
+        self.due = now + Self::STEP;
+        Some(std::mem::take(&mut self.items))
+    }
 }
 
 // One directory view: its own navigation, sort/selection/filter, listing, and
@@ -96,10 +157,10 @@ pub struct TabView {
     pub drag_state: DragState,
     pub is_loading: bool,
     /* The folder `files` was listed from. Reloading that same folder (after a drop,
-    a rename, a change on disk) collects the new listing in `staged_files` and swaps
+    a rename, a change on disk) collects the new listing in `arrivals` and swaps
     it in once complete, so the view never empties and icons never flash. */
     pub loaded_path: Option<PathBuf>,
-    pub staged_files: Option<Vec<FileItem>>,
+    pub arrivals: Arrivals,
     pub rx: Option<Receiver<FileItem>>,
     /* Set while `files` holds search results from below the folder. */
     pub search: Option<crate::core::search::FolderSearch>,
@@ -143,7 +204,7 @@ impl TabView {
             drag_state: DragState::default(),
             is_loading: false,
             loaded_path: None,
-            staged_files: None,
+            arrivals: Arrivals::begin(false),
             search: None,
             rx: None,
             directory_change_rx: None,
@@ -155,6 +216,20 @@ impl TabView {
             pending_size_set: HashSet::new(),
             size_threads: Vec::new(),
         }
+    }
+
+    /* The rows on screen, in their order. */
+    pub fn shown_files(&self) -> impl Iterator<Item = &FileItem> {
+        self.item_viewer_filter_state
+            .cached_indices
+            .iter()
+            .filter_map(|index| self.files.get(*index))
+    }
+
+    /* The folder is read to its end and what was found is on screen. */
+    pub fn is_settled(&self) -> bool {
+        let shown = &self.item_viewer_filter_state;
+        !self.is_loading && !shown.dirty && shown.last_files_len == self.files.len()
     }
 
     // Used when opening a split: a fresh view pointed at the same directory
@@ -636,30 +711,9 @@ impl ItemViewerColumnState {
         column: ItemViewerHeaderColumn,
         offset: isize,
     ) -> bool {
-        if column == ItemViewerHeaderColumn::Name || offset == 0 {
-            return false;
-        }
-
-        let order = self.order_mut(is_drive_view, is_recycle_bin_view);
-        let Some(index) = order.iter().position(|c| *c == column) else {
-            return false;
-        };
-
-        let len = order.len() as isize;
-        let mut new_index = index as isize + offset;
-        if new_index < 0 {
-            new_index = 0;
-        } else if new_index >= len {
-            new_index = len - 1;
-        }
-
-        if new_index as usize == index {
-            return false;
-        }
-
-        let item = order.remove(index);
-        order.insert(new_index as usize, item);
-        true
+        self.place_column(is_drive_view, is_recycle_bin_view, column, |at| {
+            at.saturating_add_signed(offset)
+        })
     }
 
     pub fn move_column_to_edge(
@@ -669,26 +723,33 @@ impl ItemViewerColumnState {
         column: ItemViewerHeaderColumn,
         to_start: bool,
     ) -> bool {
-        if column == ItemViewerHeaderColumn::Name {
-            return false;
-        }
+        let edge = if to_start { 0 } else { usize::MAX };
+        self.place_column(is_drive_view, is_recycle_bin_view, column, |_| edge)
+    }
 
+    /* Places count the columns on screen, where Name always comes first. */
+    fn place_column(
+        &mut self,
+        is_drive_view: bool,
+        is_recycle_bin_view: bool,
+        column: ItemViewerHeaderColumn,
+        place: impl FnOnce(usize) -> usize,
+    ) -> bool {
+        let shown = self.visible_order(is_drive_view, is_recycle_bin_view);
+        let Some(from) = shown.iter().position(|c| *c == column).filter(|at| *at > 0) else {
+            return false;
+        };
+        let to = place(from).clamp(1, shown.len() - 1);
         let order = self.order_mut(is_drive_view, is_recycle_bin_view);
-        let Some(index) = order.iter().position(|c| *c == column) else {
+        let at = |wanted| order.iter().position(|c| *c == wanted);
+        let (Some(old), Some(new)) = (at(column), at(shown[to])) else {
             return false;
         };
-
-        let edge_index = if to_start {
-            0
-        } else {
-            order.len().saturating_sub(1)
-        };
-        if index == edge_index {
+        if old == new {
             return false;
         }
-
-        let item = order.remove(index);
-        order.insert(edge_index, item);
+        let item = order.remove(old);
+        order.insert(new, item);
         true
     }
 
@@ -938,6 +999,8 @@ pub struct SidebarAction {
     pub context: Option<crate::gui::windows::containers::enums::ItemViewerContextAction>,
     pub open_new_window: Option<PathBuf>,
     pub show_more_options: Option<PathBuf>,
+    pub open_settings: bool,
+    pub empty_recycle_bin: bool,
     pub drop_hover: Option<crate::gui::windows::containers::explorer_chrome::NavDropHover>,
 }
 
@@ -1020,6 +1083,8 @@ pub struct FilterState {
     pub groups: Vec<crate::gui::windows::containers::grouping::GroupSpan>,
     pub collapsed_groups: HashSet<String>,
     pub last_group_by: Option<crate::gui::windows::containers::grouping::GroupBy>,
+    /* Counts the changes to the visible items, for what is worked out from them. */
+    pub generation: u64,
 }
 
 impl Default for FilterState {
@@ -1037,6 +1102,7 @@ impl Default for FilterState {
             groups: Vec::new(),
             collapsed_groups: HashSet::new(),
             last_group_by: None,
+            generation: 0,
         }
     }
 }
@@ -1071,6 +1137,17 @@ pub enum FileOpCompletion {
         before_entries: HashSet<PathBuf>,
         is_cut: bool,
     },
+    /* Several items renamed at once: all of them were, or none. */
+    RenameAll {
+        changes: Vec<crate::core::batch_rename::Change>,
+        steps: Vec<crate::core::batch_rename::Step>,
+    },
+    /* A rename that waited for an answer first. */
+    #[cfg_attr(windows, allow(dead_code))]
+    Rename {
+        original: PathBuf,
+        current: PathBuf,
+    },
     /* Undo or redo: records the step back the other way once its effect is known. */
     Undo {
         op: crate::core::undo::UndoOp,
@@ -1085,6 +1162,43 @@ pub struct FileOpState {
     pub total: u32,
     pub done: u32,
     pub current_item: String,
+    /* What was really done, where the platform reports it. */
+    pub did: Option<crate::core::undo::UndoOp>,
+}
+
+impl FileOpState {
+    pub fn new(rx: Receiver<FileOpProgress>, completion: FileOpCompletion) -> Self {
+        Self {
+            rx,
+            completion,
+            total: 0,
+            done: 0,
+            current_item: String::new(),
+            did: None,
+        }
+    }
+
+    /* Takes in what the worker has reported: whether it was cancelled and what went wrong,
+    once it is over. A worker that is gone without a word counts as over. */
+    pub fn poll(&mut self) -> Option<(bool, Option<String>)> {
+        use crossbeam_channel::TryRecvError;
+        loop {
+            match self.rx.try_recv() {
+                Ok(FileOpProgress::Started) => {}
+                Ok(FileOpProgress::Progress { total, done }) => {
+                    self.total = total;
+                    self.done = done;
+                }
+                Ok(FileOpProgress::Item { name }) => self.current_item = name,
+                Ok(FileOpProgress::Did(op)) => self.did = Some(op),
+                Ok(FileOpProgress::Finished { cancelled, error }) => {
+                    return Some((cancelled, error));
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => return Some((false, None)),
+            }
+        }
+    }
 }
 
 pub struct TagPickerState {
@@ -1170,6 +1284,13 @@ impl TagsState {
             delete_confirmation: None,
             pending_action: None,
         }
+    }
+
+    /* Takes over the tags on disk, with what other windows changed. */
+    pub fn adopt(&mut self, snapshot: TagsSnapshot) {
+        let on_disk = Self::from_snapshot(snapshot);
+        self.groups = on_disk.groups;
+        self.next_group_id = self.next_group_id.max(on_disk.next_group_id);
     }
 
     pub fn to_snapshot(&self) -> TagsSnapshot {
@@ -1400,3 +1521,11 @@ pub struct ItemViewerColumnWidths {
 #[cfg(test)]
 #[path = "../../../../tests/unit/tags.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/columns.rs"]
+mod column_tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/arrivals.rs"]
+mod arrival_tests;

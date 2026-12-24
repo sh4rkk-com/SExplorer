@@ -1,14 +1,21 @@
 #[cfg_attr(not(windows), path = "linux/app_commands.rs")]
 pub mod app_commands;
-#[cfg_attr(not(windows), path = "linux/default_app.rs")]
+#[cfg(target_os = "macos")]
+#[path = "macos/apple.rs"]
+pub mod apple;
+pub mod batch_rename;
+#[cfg_attr(target_os = "linux", path = "linux/default_app.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/default_app.rs")]
 pub mod default_app;
 #[cfg_attr(not(windows), path = "linux/drives.rs")]
 pub mod drives;
 pub mod fs;
+pub mod fuzzy;
 pub mod i18n;
 #[cfg_attr(not(windows), path = "linux/icons.rs")]
 pub mod icons;
 pub mod indexer;
+pub mod item_info;
 pub mod launch;
 #[cfg(windows)]
 pub mod nvidia_profile;
@@ -39,6 +46,12 @@ pub mod file_dialogs;
 #[cfg(not(windows))]
 #[path = "linux/icon_art.rs"]
 pub mod icon_art;
+#[cfg(not(windows))]
+#[path = "linux/kept.rs"]
+pub mod kept;
+#[cfg(not(windows))]
+#[path = "linux/network.rs"]
+pub mod network;
 #[cfg(not(windows))]
 #[path = "linux/trash.rs"]
 pub mod trash;

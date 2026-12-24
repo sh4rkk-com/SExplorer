@@ -70,6 +70,7 @@ pub fn draw_item_viewer(
     let explorer_state = &mut view.explorer_state;
     let current_dir = view.nav.current.clone();
     let is_loading = view.is_loading;
+    let shows_waiting = is_loading && view.arrivals.is_slow(std::time::Instant::now());
     let font_id = FontId::new(palette.text_size, FontFamily::Proportional);
     let mut hovered_drop_target: Option<PathBuf> = None;
     let mut hovered_drop_target_rect: Option<egui::Rect> = None;
@@ -145,18 +146,17 @@ pub fn draw_item_viewer(
 
     let visible_items_empty =
         filter_state.cached_indices.is_empty() && filter_state.groups.is_empty();
-    if filter_changed
-        && explorer_state.selected_paths.iter().any(|selected| {
-            !filter_state
-                .cached_indices
-                .iter()
-                .any(|&i| &files[i].path == selected)
-        })
-    {
-        explorer_state.selected_paths.clear();
-        explorer_state.selection_anchor = None;
-        explorer_state.selection_focus = None;
+    if filter_changed {
+        filter_state.generation = filter_state.generation.wrapping_add(1);
+        keep_visible_selection(explorer_state, files, &filter_state.cached_indices);
+        restore_rows(explorer_state, files, &filter_state.cached_indices);
+        end_rename_of_missing(rename_state, files);
     }
+    remember_rows(explorer_state, files, &filter_state.cached_indices);
+    let takes_keys = !modal_input_blocked
+        && is_focused
+        && rename_state.is_none()
+        && !ui.ctx().text_edit_focused();
 
     if !modal_input_blocked && is_focused && !is_drive_view && !is_recycle_bin_view {
         if let Some(rename) = due_name_click(ui.ctx(), explorer_state) {
@@ -201,6 +201,7 @@ pub fn draw_item_viewer(
             files,
             &filter_state.cached_indices,
             &filter_state.groups,
+            filter_state.generation,
             &mut toggle_group,
             explorer_state,
             rename_state,
@@ -223,8 +224,10 @@ pub fn draw_item_viewer(
             settings_window,
             hwnd,
             sort_keys.first().map(|k| (k.column, k.ascending)),
+            is_loading.then_some(shows_waiting),
             modal_input_blocked,
             is_focused,
+            takes_keys,
             active_tab_id,
             current_dir,
         )
@@ -236,9 +239,9 @@ pub fn draw_item_viewer(
         return gallery_action;
     }
 
-    /* Details keeps its header for an empty folder, as Explorer does; only the
-    first load and drive lists use the full-area empty state. */
-    let loading_empty = is_loading && files.is_empty();
+    /* Details keeps its header for an empty folder, as Explorer does; only a folder that
+    takes long and drive lists use the full-area empty state. */
+    let loading_empty = shows_waiting && files.is_empty();
     if visible_items_empty && (loading_empty || is_drive_view) {
         let empty_action = draw_empty_item_viewer_area(
             ui,
@@ -250,7 +253,7 @@ pub fn draw_item_viewer(
             &current_dir,
             drag_state,
             modal_input_blocked,
-            loading_empty,
+            is_loading.then_some(shows_waiting),
         )
         .or(action);
         if filter_state.active {
@@ -278,14 +281,6 @@ pub fn draw_item_viewer(
 
     {
         let modifiers = ui.ctx().input(|i| i.modifiers);
-        let arrow_nav = ui.ctx().input(|i| {
-            i.key_pressed(egui::Key::ArrowDown)
-                || i.key_pressed(egui::Key::ArrowUp)
-                || i.key_pressed(egui::Key::Home)
-                || i.key_pressed(egui::Key::End)
-                || i.key_pressed(egui::Key::PageUp)
-                || i.key_pressed(egui::Key::PageDown)
-        });
 
         let column_layout = compute_item_viewer_column_layout(
             ui,
@@ -311,19 +306,31 @@ pub fn draw_item_viewer(
         }
 
         let available_height = ui.available_height();
-        let page_size = (available_height / layout.row_height).floor().max(1.0) as usize;
-
-        if !modal_input_blocked && is_focused {
-            if let Some(a) = handle_keyboard_navigation(
+        let list_height = available_height - layout.header_height;
+        let mut reveal = None;
+        if takes_keys {
+            let count = filter_state.cached_indices.len();
+            /* Explorer keeps one row of the page before in view. */
+            let page = ((list_height / layout.row_height) as usize).saturating_sub(1);
+            let moved = handle_keyboard_navigation(
                 ui.ctx(),
                 &filter_state.cached_indices,
                 files,
                 layout.is_drive_view,
-                page_size,
+                |key, from| list_step(key, from, count, page),
                 explorer_state,
-            ) {
-                action = Some(a);
-            }
+            );
+            action = moved.action.or(action);
+            reveal = moved.reveal;
+        }
+        if let Some(row) = take_wanted_selection(
+            explorer_state,
+            files,
+            &filter_state.cached_indices,
+            is_loading,
+        ) {
+            /* Only as far as needed: a folder come back to keeps its place. */
+            reveal = Some(row);
         }
         // IMPORTANT: register background interaction before TableBuilder.
         let bg_response = table_background_response(ui);
@@ -340,8 +347,13 @@ pub fn draw_item_viewer(
         ui.scope_builder(egui::UiBuilder::new().max_rect(table_rect), |ui| {
             // SExplorer: no column lines in the list body (the header draws its own).
             ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
-            /* Selected rows are Explorer's flat gray; the accent is for text selection. */
-            ui.visuals_mut().selection.bg_fill = palette.row_selected_bg;
+            let divider = crate::gui::explorer_style::colors(ui.visuals().dark_mode).divider;
+            ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::new(1.0, divider);
+            ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::new(1.0, divider);
+            /* Selected rows have a colour of their own; the accent is for text selection. */
+            let row_selected =
+                crate::gui::explorer_style::colors(ui.visuals().dark_mode).row_selected;
+            ui.visuals_mut().selection.bg_fill = row_selected;
             // Explorer's columns sit edge to edge; the cells pad their own text.
             ui.spacing_mut().item_spacing.x = 0.0;
             let _ = palette.borders_default;
@@ -353,19 +365,17 @@ pub fn draw_item_viewer(
                 is_recycle_bin_view,
                 column_state.layout_generation,
             ));
-            let table_state_id = ui.id().with(table_id_salt);
+            /* The same ids as egui's table and its scroll area give themselves. */
+            let table_state_id = ui.id().with(egui::IdSalt::new(table_id_salt));
+            let scroll_id = ui.make_persistent_id(egui::IdSalt::new(
+                table_state_id.with("__scroll_area"),
+            ));
             let checkbox_column_count =
                 if layout.is_drive_view || !crate::gui::explorer_style::SHOW_CHECKBOX_COLUMN {
                     0
                 } else {
                     1
                 };
-            let resize_handle_count = column_layout.ordered_columns.len() + checkbox_column_count;
-            let column_resize_active = (0..resize_handle_count).any(|index| {
-                ui.ctx()
-                    .is_being_dragged(table_state_id.with("resize_column").with(index))
-            });
-            set_item_viewer_column_resize_active(ui, column_resize_active);
 
             /* Explorer grabs a column divider only in the header: a press, or a hover,
             below it leaves the columns fixed for that frame. */
@@ -379,6 +389,12 @@ pub fn draw_item_viewer(
                 pointer.is_none_or(|pos| pos.y <= header_bottom)
             });
 
+            let scroll_to = reveal.and_then(|row| {
+                let offset = egui::scroll_area::State::load(ui.ctx(), scroll_id)
+                    .map_or(0.0, |state| state.offset.y);
+                let span = grouping::row_span(&filter_state.groups, row, layout.row_height);
+                scroll_to_show(span, offset, list_height)
+            });
             let mut table = TableBuilder::new(ui)
                 .vscroll(true)
                 .max_scroll_height(available_height)
@@ -391,68 +407,11 @@ pub fn draw_item_viewer(
                 } else {
                     egui::Sense::click_and_drag()
                 })
-                .animate_scrolling(true)
-                .resizable(true)
+                                .resizable(true)
                 .id_salt(table_id_salt);
 
-            // If we have a pending selection from a refresh, scroll to it and select it
-            if let Some(pending_paths) = explorer_state.pending_selection_paths.clone() {
-                let mut selected_indices = Vec::with_capacity(pending_paths.len());
-                let mut all_found = true;
-
-                for path in &pending_paths {
-                    if let Some(idx) = filter_state
-                        .cached_indices
-                        .iter()
-                        .position(|&i| &files[i].path == path)
-                    {
-                        selected_indices.push(idx);
-                    } else {
-                        all_found = false;
-                        break;
-                    }
-                }
-
-                if all_found && !selected_indices.is_empty() {
-                    selected_indices.sort_unstable();
-                    table = table.scroll_to_row(grouping::display_index(&filter_state.groups, selected_indices[0]), Some(egui::Align::Center));
-
-                    explorer_state.selected_paths.clear();
-                    for path in pending_paths {
-                        explorer_state.selected_paths.insert(path);
-                    }
-                    explorer_state.selection_anchor = Some(selected_indices[0]);
-                    explorer_state.selection_focus = Some(*selected_indices.last().unwrap());
-                    explorer_state.pending_selection_paths = None;
-                }
-            }
-
-            // If we have a navigation selection, scroll to it and select it
-            if let Some(nav_path) = &explorer_state.navigation_selection {
-                if let Some(idx) = filter_state
-                    .cached_indices
-                    .iter()
-                    .position(|&i| &files[i].path == nav_path)
-                {
-                    table = table.scroll_to_row(grouping::display_index(&filter_state.groups, idx), Some(egui::Align::Center));
-
-                    // Auto-select the navigation item
-                    explorer_state.selected_paths.clear();
-                    explorer_state.selected_paths.insert(nav_path.clone());
-                    explorer_state.selection_anchor = Some(idx);
-                    explorer_state.selection_focus = Some(idx);
-
-                    explorer_state.navigation_selection = None;
-                }
-            }
-
-            // If selection changed via keyboard, keep it in view
-            if arrow_nav {
-                if let Some(focus_idx) = explorer_state.selection_focus {
-                    if focus_idx < filter_state.cached_indices.len() {
-                        table = table.scroll_to_row(grouping::display_index(&filter_state.groups, focus_idx), Some(egui::Align::Center));
-                    }
-                }
+            if let Some(offset) = scroll_to {
+                table = table.vertical_scroll_offset(offset);
             }
 
             if checkbox_column_count == 1 {
@@ -462,7 +421,7 @@ pub fn draw_item_viewer(
             for &column in &column_layout.ordered_columns {
                 let column = match column {
                     ItemViewerHeaderColumn::Name => Column::initial(column_layout.name_width)
-                        .at_least(180.0)
+                        .at_least(100.0)
                         .resizable(resize_from_header),
 
                     ItemViewerHeaderColumn::OriginalDirectory => {
@@ -559,7 +518,7 @@ pub fn draw_item_viewer(
                             grouping::DisplayRow::Header(g) => {
                                 let span = &filter_state.groups[g];
                                 for column in 0..column_count {
-                                    row.col(|ui| {
+                                    row_cell(&mut row, |ui| {
                                         if column == 0 {
                                             let cell = ui.max_rect();
                                             let rect = egui::Rect::from_min_max(
@@ -591,7 +550,7 @@ pub fn draw_item_viewer(
                         let is_cut = is_cut_mode && clipboard_set.contains(&file.path);
 
                         if checkbox_column_count == 1 {
-                            row.col(|ui| {
+                            row_cell(&mut row, |ui| {
                                 let mut checked = is_selected;
 
                                 if draw_checkbox(ui, palette, &mut checked, &file.path).clicked() {
@@ -607,7 +566,7 @@ pub fn draw_item_viewer(
 
                         let mut name_cell = None;
                         for &column in &column_layout.ordered_columns {
-                            let (cell, _) = row.col(|ui| {
+                            let cell = row_cell(&mut row, |ui| {
                                 draw_item_viewer_row_column(
                                     ui,
                                     column,
@@ -636,6 +595,11 @@ pub fn draw_item_viewer(
                         }
 
                         let row_resp = row.response();
+                        if !drag_state.active && !is_drive_view && rename_state.is_none() {
+                            crate::gui::windows::containers::item_tooltip::show_item_tooltip(
+                                &row_resp, file, None, i18n,
+                            );
+                        }
                         let name_rect = |ctx: &egui::Context, cell| {
                             name_text_rect(
                                 ctx,
@@ -661,9 +625,19 @@ pub fn draw_item_viewer(
                             box_began = box_press;
                         }
 
+                        if is_focused
+                            && explorer_state.focus_ring
+                            && explorer_state.selection_focus == Some(idx)
+                        {
+                            row_hover_painter.rect_stroke(
+                                row_resp.rect,
+                                egui::CornerRadius::ZERO,
+                                egui::Stroke::new(1.0, header_colors.input_focus_line),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+
                         if row_resp.hovered() && !is_selected {
-                            // The row response can be taller than the row, so cap it at
-                            // the row height (same as the drop target rect below).
                             let row_rect = egui::Rect::from_min_size(
                                 row_resp.rect.min,
                                 egui::vec2(row_resp.rect.width(), layout.row_height),
@@ -852,7 +826,7 @@ pub fn draw_item_viewer(
                                     row_rect.expand2(row_hover_expand),
                                 ),
                                 egui::CornerRadius::ZERO,
-                                palette.row_selected_bg,
+                                row_selected,
                             ),
                         );
                     }
@@ -929,7 +903,7 @@ pub fn draw_item_viewer(
                         });
                 }
             }
-            if visible_items_empty {
+            if visible_items_empty && (!is_loading || filter_state.active) {
                 ui.painter().text(
                     egui::pos2(
                         table_rect.center().x,
@@ -937,7 +911,7 @@ pub fn draw_item_viewer(
                     ),
                     egui::Align2::CENTER_CENTER,
                     if !filter_state.active {
-                        i18n.tr("folder_is_empty")
+                        empty_text(&current_dir, i18n)
                     } else if is_loading {
                         "Searching...".into()
                     } else {
@@ -1035,25 +1009,6 @@ pub fn draw_item_viewer(
             *hovered_drop_target_out = hovered_drop_target.clone();
             *hovered_drop_target_rect_out = hovered_drop_target_rect;
             toggle_collapsed_group(filter_state, toggle_group.take(), ui.ctx());
-
-            if !modal_input_blocked
-                && is_focused
-                && rename_state.is_none()
-                && !ui.ctx().egui_wants_keyboard_input()
-            {
-                if let Some(a) = handle_keyboard_navigation(
-                    ui.ctx(),
-                    &filter_state.cached_indices,
-                    files,
-                    layout.is_drive_view,
-                    page_size,
-                    explorer_state,
-                ) {
-                    if action.is_none() {
-                        action = Some(a);
-                    }
-                }
-            }
 
             // --- Drag and Drop Detection ---
             *external_drag_to_internal_hover = native_drag_active || external_file_hover;

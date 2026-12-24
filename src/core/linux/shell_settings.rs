@@ -1,12 +1,21 @@
 use super::*;
-use crate::core::desktop_entries::{self as desktop, gsetting};
+use crate::core::desktop_entries as desktop;
+#[cfg(target_os = "linux")]
+use crate::core::desktop_entries::gsetting;
 
 /* Explorer keeps these in the registry; without one every setting has its default. */
 pub fn explorer_dword(_name: &str) -> Option<u32> {
     None
 }
 
+/* System Settings > Appearance. */
+#[cfg(target_os = "macos")]
+pub fn windows_app_mode_is_light() -> bool {
+    app_mode_is_light(Some(u32::from(!crate::core::apple::is_dark_mode())))
+}
+
 /* The desktop's light or dark choice, else what the name of its theme says. */
+#[cfg(target_os = "linux")]
 pub fn windows_app_mode_is_light() -> bool {
     let schemas = [
         ("org.x.apps.portal", "color-scheme"),

@@ -2,6 +2,7 @@ use crate::core::fs::{MY_HOME_PATH, MY_PC_PATH, MY_RECYCLE_BIN_PATH};
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
 use rust_embed::RustEmbed;
 use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use unic_langid::LanguageIdentifier;
@@ -35,6 +36,8 @@ pub struct LaunchOptions {
     pub select: Option<PathBuf>,
     /* Some(true) makes SExplorer the default for folders, Some(false) undoes it. */
     pub set_default: Option<bool>,
+    /* Where to write the app icon as a PNG; tools/install-macos.sh makes the bundle's from it. */
+    pub app_icon: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -120,13 +123,14 @@ impl LaunchI18n {
 pub fn parse_args<I, S>(args: I) -> Result<LaunchOptions, LaunchError>
 where
     I: IntoIterator<Item = S>,
-    S: Into<String>,
+    S: Into<OsString>,
 {
     let mut options = LaunchOptions::default();
     let mut after_double_dash = false;
 
     for raw in args.into_iter().skip(1) {
-        let arg = raw.into();
+        let raw: OsString = raw.into();
+        let arg = raw.to_string_lossy().into_owned();
         if options.everything {
             if !options.search.is_empty() {
                 options.search.push(' ');
@@ -144,14 +148,19 @@ where
             options.everything = true;
         } else if cfg!(not(windows))
             && !after_double_dash
-            && let Some(file) = arg.strip_prefix("--float=")
+            && let Some(file) = value_of(&raw, "--float=")
         {
-            options.float = Some(PathBuf::from(file));
+            options.float = Some(file);
         } else if cfg!(not(windows))
             && !after_double_dash
-            && let Some(item) = arg.strip_prefix("--select=")
+            && let Some(item) = value_of(&raw, "--select=")
         {
-            options.select = Some(PathBuf::from(item));
+            options.select = Some(item);
+        } else if cfg!(target_os = "macos")
+            && !after_double_dash
+            && let Some(file) = value_of(&raw, "--app-icon=")
+        {
+            options.app_icon = Some(file);
         } else if !after_double_dash && arg == "--make-default" {
             options.set_default = Some(true);
         } else if !after_double_dash && arg == "--undo-default" {
@@ -159,16 +168,29 @@ where
         } else if !after_double_dash && arg.starts_with('-') {
             return Err(LaunchError::UnknownOption(arg));
         } else if !arg.is_empty() {
-            options.paths.push(path_from_argument(&arg));
+            options.paths.push(path_from_argument(&raw));
         }
     }
 
     Ok(options)
 }
 
+fn value_of(raw: &OsStr, option: &str) -> Option<PathBuf> {
+    let value = raw.as_encoded_bytes().strip_prefix(option.as_bytes())?;
+    /* What is left after text that is valid by itself is whole again. */
+    Some(PathBuf::from(unsafe {
+        OsStr::from_encoded_bytes_unchecked(value)
+    }))
+}
+
 /* Other programs may hand over a file URI, and a relative path counts from where the
 command was given. */
-fn path_from_argument(arg: &str) -> PathBuf {
+fn path_from_argument(raw: &OsStr) -> PathBuf {
+    /* A name in an old encoding is no text, but it is still a path. */
+    let Some(arg) = raw.to_str() else {
+        let path = PathBuf::from(raw);
+        return std::path::absolute(&path).unwrap_or(path);
+    };
     #[cfg(not(windows))]
     if let Some(path) = crate::core::utils::clipboard::parse_uris(arg)
         .into_iter()
@@ -298,7 +320,7 @@ pub fn is_virtual_path(path: &Path) -> bool {
     matches!(
         path.to_string_lossy().as_ref(),
         MY_PC_PATH | MY_RECYCLE_BIN_PATH | MY_HOME_PATH
-    )
+    ) || is_own_place(path)
 }
 
 #[cfg(test)]

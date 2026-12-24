@@ -1,4 +1,5 @@
 use super::*;
+use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
 
 const PROC_MAGIC: i64 = 0x9fa0;
@@ -21,10 +22,34 @@ fn statvfs(path: &Path) -> Option<libc::statvfs> {
     (unsafe { libc::statvfs(path.as_ptr(), &mut info) } == 0).then_some(info)
 }
 
+/* FSEvents also hands over what happened shortly before the watch began. Those reports are
+told by the item itself: it last changed before then. What is gone counts as new. */
+pub fn is_replayed(paths: &[PathBuf], since: std::time::SystemTime) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let changed_before = |path: &PathBuf| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                let changed = std::time::UNIX_EPOCH
+                    + Duration::new(meta.ctime().max(0) as u64, meta.ctime_nsec().max(0) as u32);
+                changed < since
+            })
+        };
+        !paths.is_empty() && paths.iter().all(changed_before)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (paths, since);
+        false
+    }
+}
+
 /* Total and free bytes. */
 pub fn get_drive_space(path: &Path) -> Option<(u64, u64)> {
     let info = statvfs(path)?;
-    Some((info.f_blocks * info.f_frsize, info.f_bavail * info.f_frsize))
+    /* Plain u64 on Linux; macOS counts blocks in 32 bits. */
+    #[allow(clippy::unnecessary_cast)]
+    let frame = info.f_frsize as u64;
+    Some((info.f_blocks as u64 * frame, info.f_bavail as u64 * frame))
 }
 
 /* Folders that are only a view into the kernel; their sizes mean nothing. */
@@ -79,18 +104,16 @@ pub fn list_directory(
     path: &Path,
     date_style: DateStyle,
     time_format_24h: bool,
-    mut wanted: impl FnMut(&str, u32) -> bool,
+    mut wanted: impl FnMut(&OsStr, u32) -> bool,
     mut found: impl FnMut(FileItem),
     cancelled: impl Fn() -> bool,
-) {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return;
-    };
-    for entry in entries.flatten() {
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(path)?.flatten() {
         if cancelled() {
-            return;
+            break;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy().into_owned();
         let Ok(kind) = entry.file_type() else {
             continue;
         };
@@ -102,7 +125,7 @@ pub fn list_directory(
             .flatten();
         let is_dir = target.as_ref().map_or(kind.is_dir(), |meta| meta.is_dir());
         let attributes = attributes_of(&name, is_dir, kind.is_symlink());
-        if !wanted(&name, attributes) {
+        if !wanted(&raw_name, attributes) {
             continue;
         }
         let Some(meta) = target.or_else(|| entry.metadata().ok()) else {
@@ -117,6 +140,15 @@ pub fn list_directory(
             time_format_24h,
         ));
     }
+    Ok(())
+}
+
+/* The folders in which drives get theirs: nothing to see there but what is plugged in. */
+pub fn holds_only_drives(path: &Path) -> bool {
+    ["/media", "/run/media"]
+        .iter()
+        .filter_map(|place| path.strip_prefix(place).ok())
+        .any(|user| user.components().count() <= 1)
 }
 
 pub fn item_from_metadata(

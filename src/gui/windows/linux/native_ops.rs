@@ -1,6 +1,9 @@
 use crate::core::desktop_entries as desktop;
 use crate::core::file_dialogs as dialogs;
 use crate::core::fs::{DateStyle, FileItem};
+use crate::core::undo::UndoOp;
+use crate::core::utils::files::FileOpProgress;
+use crossbeam_channel::Sender;
 use std::path::{Path, PathBuf};
 
 pub fn show_properties(paths: &[PathBuf]) {
@@ -30,23 +33,48 @@ pub fn rename_item(source: &Path, new_name: &str) -> std::io::Result<()> {
     })
 }
 
+/* Whether another program would open the file under its new name. */
+pub fn changes_type(source: &Path, target: &Path) -> bool {
+    let extension = |path: &Path| path.extension().map(|e| e.to_ascii_lowercase());
+    extension(source).is_some() && extension(source) != extension(target) && !source.is_dir()
+}
+
+/* Asks as Explorer does before a file gets another extension. */
+pub fn rename_when_agreed(source: PathBuf, target: PathBuf, tx: Sender<FileOpProgress>) {
+    use dialogs::{Choice, Question};
+    std::thread::spawn(move || {
+        let question = Question::ChangeExtension {
+            path: source.clone(),
+        };
+        let agreed = dialogs::ask(question).choice == Choice::Yes;
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        if agreed && rename_item(&source, &name).is_ok() {
+            let _ = tx.send(FileOpProgress::Did(UndoOp::Renamed {
+                original: source,
+                current: target.clone(),
+            }));
+        }
+        let _ = tx.send(FileOpProgress::Finished {
+            cancelled: !agreed,
+            error: None,
+        });
+        crate::gui::windows::windowsoverrides::request_repaint();
+    });
+}
+
 pub fn recycle_bin_items(date_style: DateStyle, time_format_24h: bool) -> Vec<FileItem> {
     crate::core::fs::read_recycle_bin(date_style, time_format_24h)
 }
 
 pub fn display_name(path: &Path) -> Option<String> {
-    crate::core::drives::drive_label(path)
+    crate::core::launch::own_place_name(path).or_else(|| crate::core::drives::drive_label(path))
 }
 
-/* Places beyond the file system, such as the network, belong to the desktop. */
+/* Places SExplorer has no page for belong to the desktop. */
 pub fn open_shell_place(target: &str) {
-    use crate::gui::windows::containers::explorer_chrome::{
-        EVERYTHING, SHELL_NETWORK, SHELL_RECYCLE_BIN, SHELL_THIS_PC,
-    };
+    use crate::gui::windows::containers::explorer_chrome::{SHELL_RECYCLE_BIN, SHELL_THIS_PC};
     let place = target.strip_prefix("shell:").unwrap_or(target);
     let url = match place {
-        EVERYTHING => return crate::core::window_family::open_everything(),
-        SHELL_NETWORK | "NetworkPlacesFolder" => "network:///",
         SHELL_RECYCLE_BIN => "trash:///",
         SHELL_THIS_PC => "computer:///",
         place => place,

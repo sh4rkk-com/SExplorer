@@ -19,7 +19,7 @@ use eframe::{NativeOptions, egui};
 fn main() -> eframe::Result<()> {
     #[cfg(not(windows))]
     crate::gui::windows::windowsoverrides::prefer_x11();
-    let launch_options = match parse_args(std::env::args()) {
+    let launch_options = match parse_args(std::env::args_os()) {
         Ok(options) => options,
         Err(error) => {
             show_launch_error(&error);
@@ -33,6 +33,14 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     };
+    /* macOS hands over the folders to open as an Apple Event, not on the command line. */
+    #[cfg(target_os = "macos")]
+    crate::gui::windows::windowsoverrides::listen_for_open_documents(!launch_paths.is_empty());
+
+    #[cfg(target_os = "macos")]
+    if let Some(file) = &launch_options.app_icon {
+        std::process::exit(write_app_icon(file));
+    }
 
     if let Some(on) = launch_options.set_default {
         std::process::exit(apply_default(on));
@@ -94,6 +102,8 @@ fn main() -> eframe::Result<()> {
     let should_maximize = was_maximized || matches!(window_size_mode, WindowSizeMode::FullScreen);
 
     let (screen_w, screen_h) = screen_size();
+    /* Places are kept in pixels; the window is opened in points. */
+    let scale = startup_scale();
 
     let window_size = match window_size_mode {
         WindowSizeMode::FullScreen => egui::Vec2::new(screen_w, screen_h),
@@ -107,7 +117,7 @@ fn main() -> eframe::Result<()> {
 
     let saved_position = load_window_position_on_start();
     let initial_position = saved_position
-        .map(|(x, y)| egui::pos2(x as f32, y as f32))
+        .map(|(x, y)| egui::pos2(x as f32 / scale, y as f32 / scale))
         .unwrap_or_else(|| egui::pos2(pos_x, pos_y));
 
     #[cfg(not(windows))]
@@ -130,7 +140,8 @@ fn main() -> eframe::Result<()> {
 
     // Supplying normal-window geometry alongside a maximized viewport can
     // make Windows briefly realize the restore rectangle before maximizing.
-    if !should_maximize {
+    // Linux needs it as the place to go back to.
+    if !should_maximize || cfg!(not(windows)) {
         viewport = viewport
             .with_inner_size(window_size)
             .with_position(initial_position);
@@ -147,8 +158,8 @@ fn main() -> eframe::Result<()> {
                 .with_maximized(false)
                 .with_active(false)
                 .with_always_on_top()
-                .with_inner_size([bounds.width as f32, bounds.height as f32])
-                .with_position([bounds.x as f32, bounds.y as f32]);
+                .with_inner_size([bounds.width as f32 / scale, bounds.height as f32 / scale])
+                .with_position([bounds.x as f32 / scale, bounds.y as f32 / scale]);
         }
     }
 
@@ -196,6 +207,16 @@ fn screen_size() -> (f32, f32) {
             GetSystemMetrics(SM_CYSCREEN) as f32,
         )
     }
+}
+
+#[cfg(windows)]
+fn startup_scale() -> f32 {
+    1.0
+}
+
+#[cfg(not(windows))]
+fn startup_scale() -> f32 {
+    crate::gui::windows::windowsoverrides::startup_scale()
 }
 
 #[cfg(not(windows))]
@@ -248,9 +269,14 @@ fn low_latency_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         11 PC has a DX12 adapter, if only the WARP software one. */
         setup.instance_descriptor.backends = wgpu::Backends::DX12;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
         setup.instance_descriptor.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+    }
+    /* Metal is the only graphics a Mac has; Vulkan and GL there are translations of it. */
+    #[cfg(target_os = "macos")]
+    {
+        setup.instance_descriptor.backends = wgpu::Backends::METAL;
     }
     setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
         adapters
@@ -340,6 +366,22 @@ fn show_launch_error(error: &LaunchError) {
     eprintln!("{message}");
 }
 
+#[cfg(target_os = "macos")]
+fn write_app_icon(file: &std::path::Path) -> i32 {
+    const SIZE: u32 = 1024;
+    let written = crate::core::icon_art::app_icon(SIZE)
+        .and_then(|rgba| image::RgbaImage::from_raw(SIZE, SIZE, rgba))
+        .map(|picture| picture.save(file));
+    match written {
+        Some(Ok(())) => 0,
+        Some(Err(error)) => {
+            eprintln!("Could not write {}: {error}", file.display());
+            1
+        }
+        None => 1,
+    }
+}
+
 static ICON_BYTES: &[u8] = include_bytes!("assets/icon.ico");
 
 fn load_icon() -> egui::IconData {
@@ -357,7 +399,24 @@ fn load_icon() -> egui::IconData {
             };
         }
     }
-    #[cfg(not(windows))]
+    /* In SExplorer.app the bundle's icon is the one; setting another would show in the Dock
+    only while SExplorer runs. An empty icon leaves it alone. */
+    #[cfg(target_os = "macos")]
+    if objc2_foundation::NSBundle::mainBundle()
+        .bundleIdentifier()
+        .is_some()
+    {
+        return egui::IconData::default();
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(rgba) = crate::core::icon_art::app_icon(256) {
+        return egui::IconData {
+            rgba,
+            width: 256,
+            height: 256,
+        };
+    }
+    #[cfg(target_os = "linux")]
     if let Some(rgba) = crate::core::icon_art::rgba(crate::core::icon_art::Art::FolderFull, 256) {
         return egui::IconData {
             rgba,

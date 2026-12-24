@@ -1,4 +1,6 @@
 use super::*;
+use crate::core::fs::{EVERYTHING_PATH, NETWORK_PATH};
+use crate::core::network::{is_address, share_name, share_root};
 
 /* Nothing waits in memory on Linux, so there is nothing to guard. */
 pub struct InstanceGuard;
@@ -36,3 +38,44 @@ pub fn resident_is_running() -> bool {
 }
 
 pub fn trim_working_set() {}
+
+/* The places only this system has: they are pages of the window, not folders. */
+pub fn is_own_place(path: &Path) -> bool {
+    path == Path::new(NETWORK_PATH) || path == Path::new(EVERYTHING_PATH) || is_address(path)
+}
+
+/* What other programs and the address bar call them. */
+pub fn own_place_named(name: &str) -> Option<PathBuf> {
+    let place = match name.trim_end_matches('/').to_lowercase().as_str() {
+        "network" | "network:" => NETWORK_PATH,
+        "everything" => EVERYTHING_PATH,
+        _ => return is_address(Path::new(name)).then(|| PathBuf::from(name)),
+    };
+    Some(PathBuf::from(place))
+}
+
+/* The path a "file:" address stands for. */
+pub fn path_of_url(url: &str) -> Option<PathBuf> {
+    crate::core::utils::clipboard::parse_uris(url).pop()
+}
+
+/* Up from a share or a computer is the Network page rather than the folder it hangs in. */
+pub fn own_place_above(path: &Path) -> Option<PathBuf> {
+    let on_network = is_address(path) || share_root(path).is_some_and(|root| root == path);
+    on_network.then(|| PathBuf::from(NETWORK_PATH))
+}
+
+pub fn own_place_name(path: &Path) -> Option<String> {
+    if path == Path::new(NETWORK_PATH) {
+        return Some("Network".to_string());
+    }
+    if path == Path::new(EVERYTHING_PATH) {
+        return Some("Everything".to_string());
+    }
+    if is_address(path) {
+        return Some(path.to_string_lossy().into_owned());
+    }
+    share_root(path)
+        .filter(|root| root == path)
+        .and_then(|root| share_name(&root.file_name()?.to_string_lossy()))
+}

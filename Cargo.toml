@@ -41,6 +41,7 @@ rand = "0.9"
 notify = "8.2"
 semver = "1.0"
 ureq = { version = "2.12", features = ["json"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 
 [target.'cfg(windows)'.dependencies]
 ntapi = "0.4.3"
@@ -89,9 +90,14 @@ windows-collections = "0.3.2"
 libc = "0.2"
 memchr = "2"
 rayon = "1.11"
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 resvg = "0.45"
-x11rb = { version = "0.13", features = ["randr", "xfixes"] }
+x11rb = { version = "0.13", features = ["cursor", "randr", "xfixes"] }
+
+# The translation layer to AppKit; the same versions winit is built with.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
 
 [profile.release]
 opt-level = "z"

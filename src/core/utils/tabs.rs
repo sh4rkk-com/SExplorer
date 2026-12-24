@@ -54,6 +54,10 @@ fn tab_title_for(nav: &Navigation, i18n: &I18n) -> String {
         return "Home".to_string();
     }
 
+    if let Some(name) = crate::core::launch::own_place_name(&nav.current) {
+        return name;
+    }
+
     nav.current
         .file_name()
         .map(|n| n.to_string_lossy().to_string())

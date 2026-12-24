@@ -52,12 +52,14 @@ pub fn same_volume(a: &Path, b: &Path) -> bool {
     volume(a).is_some_and(|volume_a| volume(b) == Some(volume_a))
 }
 
-/* A mounted drive is a folder like any other, so the file system says where one ends. */
+/* A mounted drive is a folder like any other, so the file system says where one ends. What is
+taken is the link itself, but a folder reached through a link lies where the link leads. */
 #[cfg(not(windows))]
-pub fn same_volume(a: &Path, b: &Path) -> bool {
+pub fn same_volume(source: &Path, target_dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let device = |path: &Path| std::fs::symlink_metadata(path).map(|m| m.dev()).ok();
-    device(a).is_some_and(|device_a| device(b) == Some(device_a))
+    let from = std::fs::symlink_metadata(source).map(|meta| meta.dev());
+    let to = std::fs::metadata(target_dir).map(|meta| meta.dev());
+    matches!((from, to), (Ok(from), Ok(to)) if from == to)
 }
 
 #[cfg(all(test, not(windows)))]

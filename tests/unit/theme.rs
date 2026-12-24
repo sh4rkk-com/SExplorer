@@ -113,9 +113,33 @@ fn test_active_tab_text_color_follows_mode() {
 }
 
 #[test]
-fn test_default_active_tab_outline_is_enabled() {
-    assert!(DEFAULT_PALETTE_DARK.active_tab_outline);
-    assert!(DEFAULT_PALETTE_LIGHT.active_tab_outline);
+fn the_default_look_changes_nothing_in_the_chrome() {
+    for palette in [&*DEFAULT_PALETTE_DARK, &*DEFAULT_PALETTE_LIGHT] {
+        assert_eq!(OwnLook::of(palette, palette), OwnLook::default());
+    }
+}
+
+#[test]
+fn a_new_primary_color_keeps_the_text_on_rows_readable() {
+    for base in [
+        Color32::RED,
+        Color32::YELLOW,
+        Color32::BLACK,
+        Color32::WHITE,
+        Color32::from_rgb(0, 120, 212),
+    ] {
+        for (default, dark) in [
+            (&*DEFAULT_PALETTE_DARK, true),
+            (&*DEFAULT_PALETTE_LIGHT, false),
+        ] {
+            let mut p = default.clone();
+            p.primary = base;
+            regenerate_base_derived_colors(&mut p, dark);
+            let text = if dark { Color32::WHITE } else { Color32::BLACK };
+            assert!(contrast(text, p.primary_hover) >= 4.5, "{base:?} {dark}");
+            assert!(contrast(text, p.primary_active) >= 3.0, "{base:?} {dark}");
+        }
+    }
 }
 
 #[test]

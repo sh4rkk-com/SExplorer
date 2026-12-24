@@ -5,6 +5,7 @@ pub mod explorer_chrome;
 pub mod explorer_details;
 pub mod explorer_preview;
 pub mod grouping;
+pub mod item_tooltip;
 pub mod itemviewer;
 pub mod itemviewer_gallery;
 pub mod itemviewer_helper;

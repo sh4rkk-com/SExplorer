@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::{LazyLock, RwLock};
 
-pub const THEME_VERSION: u32 = 11;
+pub const THEME_VERSION: u32 = 12;
+/* Before 12 the tab outline was saved as on, while nothing drew one. The rest is the same. */
+pub const THEME_VERSION_WITHOUT_OUTLINE: u32 = 11;
 
 fn default_itemviewer_row_height() -> f32 {
     16.0
@@ -137,6 +139,90 @@ pub fn error_color(dark_mode: bool) -> Color32 {
     }
 }
 
+pub fn readable_on(surface: Color32) -> Color32 {
+    let [r, g, b, _] = surface.to_array().map(f32::from);
+    if 0.299 * r + 0.587 * g + 0.114 * b > 150.0 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
+/* The WCAG contrast of two opaque colours, from 1 to 21. */
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let luminance = |color: Color32| {
+        let linear = |channel: u8| {
+            let value = f32::from(channel) / 255.0;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/* What the user chose in place of the default look. The chrome has measured colours and sizes
+of its own, which only these replace. */
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OwnLook {
+    pub text_size: Option<f32>,
+    pub tooltip_text_size: Option<f32>,
+    pub sidebar_icon_size: Option<f32>,
+    pub tab_icon_size: Option<f32>,
+    pub more_row_height: f32,
+    pub more_sidebar_spacing: f32,
+    pub primary: Option<Color32>,
+    pub hover: Option<Color32>,
+    pub selected: Option<Color32>,
+    pub border: Option<Color32>,
+    pub active_border: Option<Color32>,
+    pub background: Option<Color32>,
+    pub tab_outline: Option<Color32>,
+}
+
+impl OwnLook {
+    pub fn of(palette: &ThemePalette, default: &ThemePalette) -> Self {
+        fn changed<T: Copy + PartialEq>(value: T, default: T) -> Option<T> {
+            (value != default).then_some(value)
+        }
+        Self {
+            text_size: changed(palette.text_size, default.text_size),
+            tooltip_text_size: changed(palette.tooltip_text_size, default.tooltip_text_size),
+            sidebar_icon_size: changed(palette.sidebar_icon_size, default.sidebar_icon_size),
+            tab_icon_size: changed(palette.tab_icon_size, default.tab_icon_size),
+            more_row_height: palette.row_height - default.row_height,
+            more_sidebar_spacing: palette.sidebar_item_spacing_y - default.sidebar_item_spacing_y,
+            primary: changed(palette.primary, default.primary),
+            hover: changed(palette.primary_hover, default.primary_hover),
+            selected: changed(palette.primary_active, default.primary_active),
+            border: changed(palette.borders_default, default.borders_default),
+            active_border: changed(palette.borders_active, default.borders_active),
+            background: changed(palette.application_bg_color, default.application_bg_color),
+            tab_outline: palette.active_tab_outline.then_some(palette.borders_active),
+        }
+    }
+}
+
+/* Light, then dark. */
+static OWN_LOOKS: RwLock<[Option<OwnLook>; 2]> = RwLock::new([None; 2]);
+static DARK_IN_USE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn own_look(dark: bool) -> OwnLook {
+    OWN_LOOKS
+        .read()
+        .ok()
+        .and_then(|looks| looks[usize::from(dark)])
+        .unwrap_or_default()
+}
+
+pub fn own_look_in_use() -> OwnLook {
+    own_look(DARK_IN_USE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 pub fn active_tab_text_color(palette: &ThemePalette, dark_mode: bool) -> Color32 {
     if dark_mode {
         palette.tab_text_selected
@@ -220,7 +306,7 @@ pub static DEFAULT_PALETTE_DARK: LazyLock<ThemePalette> = LazyLock::new(|| {
         tab_close_normal: Color32::from_rgb(160, 170, 180),
         tab_add_hover: Color32::from_rgb(54, 168, 82),
         pinned_tab_color: Color32::from_rgb(242, 201, 76),
-        active_tab_outline: true,
+        active_tab_outline: false,
 
         // 🎯 Drive usage colors
         drive_usage_critical: Color32::from_rgb(220, 60, 60),
@@ -310,7 +396,7 @@ pub static DEFAULT_PALETTE_LIGHT: LazyLock<ThemePalette> = LazyLock::new(|| {
         tab_close_normal: Color32::from_rgb(40, 40, 40),
         tab_add_hover: Color32::from_rgb(54, 168, 82),
         pinned_tab_color: Color32::from_rgb(242, 201, 76),
-        active_tab_outline: true,
+        active_tab_outline: false,
 
         // 🎯 Drive usage colors
         drive_usage_critical: Color32::from_rgb(200, 52, 52),
@@ -379,6 +465,10 @@ pub fn get_default_palette(mode: ThemeMode) -> ThemePalette {
 }
 
 pub fn set_palette(mode: ThemeMode, palette: ThemePalette) {
+    if let Ok(mut looks) = OWN_LOOKS.write() {
+        let look = OwnLook::of(&palette, &get_default_palette(mode));
+        looks[usize::from(mode == ThemeMode::Dark)] = Some(look);
+    }
     let target = match mode {
         ThemeMode::Dark => &PALETTE_DARK,
         ThemeMode::Light => &PALETTE_LIGHT,
@@ -390,6 +480,10 @@ pub fn set_palette(mode: ThemeMode, palette: ThemePalette) {
 }
 
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
+    DARK_IN_USE.store(
+        mode == ThemeMode::Dark,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let theme = match mode {
         ThemeMode::Dark => egui::Theme::Dark,
         ThemeMode::Light => egui::Theme::Light,
@@ -407,6 +501,10 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     style.spacing.item_spacing = egui::vec2(10.0, 8.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
     style.spacing.window_margin = egui::Margin::same(10);
+
+    /* The handle takes the colour of the text, which is too strong for so large a shape. */
+    style.spacing.scroll.active_handle_opacity = 0.4;
+    style.spacing.scroll.interact_handle_opacity = 0.55;
 
     // 🔤 Typography
     style.text_styles.insert(
@@ -444,8 +542,8 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
 
             /* Text selection: white text on the Windows accent, as in every Windows
             text box. List rows paint their own gray selection. */
-            style.visuals.selection.bg_fill = crate::gui::explorer_style::system_accent();
-            style.visuals.selection.stroke.color = Color32::WHITE;
+            style.visuals.selection.bg_fill = palette.primary;
+            style.visuals.selection.stroke.color = readable_on(palette.primary);
 
             // 🔤 Text
             style.visuals.widgets.inactive.fg_stroke.color = Color32::WHITE;
@@ -468,8 +566,8 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
 
             style.visuals.widgets.active.bg_fill = palette.primary_active;
 
-            style.visuals.selection.bg_fill = crate::gui::explorer_style::system_accent();
-            style.visuals.selection.stroke.color = Color32::WHITE;
+            style.visuals.selection.bg_fill = palette.primary;
+            style.visuals.selection.stroke.color = readable_on(palette.primary);
 
             // 🔤 Text
             style.visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(35, 41, 47);
@@ -478,6 +576,13 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
 
             style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(70, 78, 86);
         }
+    }
+
+    /* Debug builds would outline in red, for one frame, whatever takes the place of something
+    else. The bars do that on purpose whenever another tab comes to the front. */
+    #[cfg(debug_assertions)]
+    {
+        style.debug.warn_if_rect_changes_id = false;
     }
 
     ctx.set_style_of(theme, style);
@@ -520,25 +625,18 @@ pub fn apply_checkbox_colors(ui: &mut egui::Ui, palette: &ThemePalette, checked:
 
 pub fn regenerate_base_derived_colors(palette: &mut ThemePalette, is_dark: bool) {
     let base = palette.primary;
+    let surface = palette.application_bg_color;
+    let tint = |amount: f32| surface.lerp_to_gamma(base, amount);
 
-    if is_dark {
-        palette.primary_hover = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 128);
-        palette.primary_active = Color32::from_rgb(
-            ((base.r() as u16 * 7) / 10) as u8, // 70% of red
-            ((base.g() as u16 * 7) / 10) as u8, // 70% of green
-            ((base.b() as u16 * 7) / 10) as u8, // 70% of blue
-        );
-        palette.borders_default = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 60);
+    /* Rows are filled with these, so their text has to stay readable on them. */
+    let (hover, active, border) = if is_dark {
+        (0.18, 0.42, 60)
     } else {
-        palette.primary_hover = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 90);
-        palette.primary_active = Color32::from_rgb(
-            ((base.r() as u16 * 14) / 10).min(255) as u8, // 140% of red
-            ((base.g() as u16 * 14) / 10).min(255) as u8, // 140% of green
-            ((base.b() as u16 * 14) / 10).min(255) as u8, // 140% of blue
-        );
-        palette.borders_default = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 40);
-    }
-
+        (0.10, 0.25, 40)
+    };
+    palette.primary_hover = tint(hover);
+    palette.primary_active = tint(active);
+    palette.borders_default = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), border);
     palette.borders_active = base;
     palette.checkbox_bg_hover = base;
     palette.checkbox_bg_active = base;

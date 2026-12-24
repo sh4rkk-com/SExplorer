@@ -3,7 +3,7 @@ use crate::core::fs::FileItem;
 use crate::core::i18n::I18n;
 use crate::core::icons::IconCache;
 use crate::core::utils::files::filename_has_valid_characters_realtime;
-use crate::core::utils::text::{apply_eden_text_overrides, paint_truncated_text};
+use crate::core::utils::text::apply_eden_text_overrides;
 use crate::core::utils::widgets::{
     apply_eden_visual_overrides, clickable_icon, draw_checkbox, loading_spinner,
 };
@@ -31,21 +31,14 @@ use egui::{FontFamily, FontId};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const ITEM_VIEWER_COLUMN_RESIZE_ACTIVE_ID: &str = "item_viewer_column_resize_active";
-
-pub fn set_item_viewer_column_resize_active(ui: &mut egui::Ui, active: bool) {
-    ui.memory_mut(|mem| {
-        mem.data
-            .insert_temp(egui::Id::new(ITEM_VIEWER_COLUMN_RESIZE_ACTIVE_ID), active);
-    });
-}
-
-fn item_viewer_column_resize_active(ui: &egui::Ui) -> bool {
-    ui.memory(|mem| {
-        mem.data
-            .get_temp::<bool>(egui::Id::new(ITEM_VIEWER_COLUMN_RESIZE_ACTIVE_ID))
-            .unwrap_or(false)
-    })
+/* Some(true) is a deletion for good, by Shift+Delete. egui reads that on Windows as the old
+shortcut for Cut and sends no key; on Linux the key arrives as it is. */
+fn asked_to_delete(input: &egui::InputState) -> Option<bool> {
+    let shift = input.modifiers.shift;
+    if input.key_pressed(egui::Key::Delete) {
+        return Some(shift);
+    }
+    (shift && !input.modifiers.command && input.events.contains(&egui::Event::Cut)).then_some(true)
 }
 
 pub fn draw_external_to_internal_drag_overlay(
@@ -235,7 +228,7 @@ pub fn handle_context_menu_actions(
         ];
         for (i, (g, tip, enabled)) in icons.iter().enumerate() {
             let r = egui::Rect::from_min_size(
-                egui::pos2(row.left() + 4.0 + i as f32 * 40.0, row.top() + 2.0),
+                egui::pos2(row.left() + i as f32 * 40.0, row.top() + 2.0),
                 egui::vec2(36.0, 36.0),
             );
             let resp = ui
@@ -270,7 +263,7 @@ pub fn handle_context_menu_actions(
                     2 => ItemViewerAction::StartEdit(file.path.clone()),
                     _ => ItemViewerAction::Context(ItemViewerContextAction::Delete {
                         paths: context_paths.clone(),
-                        permanent: false,
+                        permanent: ui.input(|input| input.modifiers.shift),
                     }),
                 });
                 ui.close();
@@ -354,29 +347,30 @@ pub fn handle_context_menu_actions(
                     ui.close();
                 }
             } else {
-                ui.scope(|ui| {
-                    ui.style_mut().spacing.button_padding = egui::vec2(46.0, 7.0);
-                    let row = ui.menu_button("Open with", |ui| {
-                        draw_shell_menu_items(
-                            ui,
-                            &open_with.children,
-                            &cache.menu,
-                            hwnd,
-                            all_shortcuts,
-                        );
-                    });
-                    let row = row.response.rect;
-                    crate::gui::explorer_style::paint_glyph(
-                        ui.painter(),
-                        egui::Rect::from_center_size(
-                            egui::pos2(row.left() + 22.0, row.center().y),
-                            egui::vec2(16.0, 16.0),
-                        ),
-                        glyph::OPEN_WITH,
-                        16.0,
-                        xc.text,
+                let enabled = !open_with.disabled;
+                let icon = Some(glyph::OPEN_WITH);
+                let row = win11_menu_row(ui, &xc, icon, "Open with", None, enabled);
+                crate::gui::explorer_style::paint_glyph(
+                    ui.painter(),
+                    egui::Rect::from_center_size(
+                        egui::pos2(row.rect.right() - 16.0, row.rect.center().y),
+                        egui::Vec2::splat(12.0),
+                    ),
+                    glyph::CHEVRON_RIGHT,
+                    10.0,
+                    if enabled { xc.text } else { xc.text_disabled },
+                );
+                if enabled {
+                    crate::gui::windows::containers::explorer_chrome::submenu(
+                        ui,
+                        &row,
+                        &xc,
+                        "sx_open_with",
+                        |ui| {
+                            draw_open_with_items(ui, &xc, &open_with.children, &cache.menu, hwnd);
+                        },
                     );
-                });
+                }
             }
         }
     }
@@ -465,25 +459,36 @@ fn win11_menu_item(
     shortcut: Option<&str>,
     enabled: bool,
 ) -> bool {
+    win11_menu_row(ui, c, g, label, shortcut, enabled).clicked() && enabled
+}
+
+/* On the same grid as the rows of apps below it, which `draw_app_commands` draws. */
+fn win11_menu_row(
+    ui: &mut egui::Ui,
+    c: &crate::gui::explorer_style::ExplorerColors,
+    g: Option<char>,
+    label: &str,
+    shortcut: Option<&str>,
+    enabled: bool,
+) -> egui::Response {
     use crate::gui::explorer_style as xs;
     let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(260.0, 32.0),
+        egui::vec2(260.0_f32.min(ui.available_width()), 32.0),
         if enabled {
             egui::Sense::click()
         } else {
             egui::Sense::hover()
         },
     );
-    let inner = rect.shrink2(egui::vec2(4.0, 1.0));
-    if enabled && resp.hovered() {
-        ui.painter().rect_filled(inner, 4.0, c.hover_on(c.nav_row));
+    if enabled && (resp.hovered() || resp.has_focus()) {
+        ui.painter().rect_filled(rect, 4.0, c.hover_on(c.nav_row));
     }
     let color = if enabled { c.text } else { c.text_disabled };
     if let Some(g) = g {
         xs::paint_glyph(
             ui.painter(),
             egui::Rect::from_center_size(
-                egui::pos2(inner.left() + 18.0, inner.center().y),
+                egui::pos2(rect.left() + 18.0, rect.center().y),
                 egui::vec2(16.0, 16.0),
             ),
             g,
@@ -491,23 +496,19 @@ fn win11_menu_item(
             color,
         );
     }
-    ui.painter().text(
-        egui::pos2(inner.left() + 42.0, inner.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        xs::text_font(),
-        color,
-    );
+    let label = xs::fitted_text(ui, label, xs::text_font(), color, rect.width() - 52.0);
+    let at = egui::pos2(rect.left() + 40.0, rect.center().y - label.size().y / 2.0);
+    ui.painter().galley(at, label, color);
     if let Some(sc) = shortcut {
         ui.painter().text(
-            egui::pos2(inner.right() - 10.0, inner.center().y),
+            egui::pos2(rect.right() - 12.0, rect.center().y),
             egui::Align2::RIGHT_CENTER,
             sc,
             xs::text_font(),
             c.text_secondary,
         );
     }
-    enabled && resp.clicked()
+    resp
 }
 
 fn win11_menu_separator(ui: &mut egui::Ui, c: &crate::gui::explorer_style::ExplorerColors) {
@@ -517,6 +518,27 @@ fn win11_menu_separator(ui: &mut egui::Ui, c: &crate::gui::explorer_style::Explo
         rect.center().y,
         egui::Stroke::new(1.0, c.divider),
     );
+}
+
+fn draw_open_with_items(
+    ui: &mut egui::Ui,
+    c: &crate::gui::explorer_style::ExplorerColors,
+    items: &[crate::gui::windows::shell_context_menu::ShellContextMenuItem],
+    menu: &ShellContextMenu,
+    hwnd: Option<HWND>,
+) {
+    let room = (ui.ctx().content_rect().height() - 48.0).max(64.0);
+    egui::ScrollArea::vertical()
+        .max_height(room)
+        .show(ui, |ui| {
+            for item in items.iter().filter(|item| !item.label.trim().is_empty()) {
+                let label = item.label.replace('&', "");
+                if win11_menu_item(ui, c, None, &label, None, !item.disabled) {
+                    invoke_shell_menu_item(menu, hwnd, item);
+                    ui.close();
+                }
+            }
+        });
 }
 
 fn draw_shell_menu_items(
@@ -573,6 +595,8 @@ fn invoke_shell_menu_item(
     }
 }
 
+/* Between the edge of a column and its text, the same for headers and rows. */
+const CELL_PADDING: f32 = 7.0;
 const TEXT_LEFT_PADDING: f32 = 2.0;
 const ICON_HORIZONTAL_PADDING: f32 = 2.0;
 // SExplorer: Explorer puts the icon 8 px into the Name column and the text at 27 px.
@@ -587,6 +611,21 @@ fn name_text_offset(layout: &ItemViewerLayout, show_icon: bool) -> f32 {
 }
 
 /* The part of a Name cell its text fills. The icon lies to its left. */
+/* Adds a cell of exactly its own size. A table cell also counts what its content takes up,
+so a cell that is filled gets twice the height and the row answers for the one below it. */
+pub fn row_cell(
+    row: &mut egui_extras::TableRow<'_, '_>,
+    add_content: impl FnOnce(&mut egui::Ui),
+) -> egui::Rect {
+    let mut cell = egui::Rect::NOTHING;
+    row.col(|ui| {
+        cell = ui.max_rect();
+        let content = egui::UiBuilder::new().max_rect(cell).layout(*ui.layout());
+        add_content(&mut ui.new_child(content));
+    });
+    cell
+}
+
 pub fn name_text_rect(
     ctx: &egui::Context,
     cell: egui::Rect,
@@ -617,6 +656,14 @@ pub fn note_name_click(
     name: egui::Rect,
     explorer_state: &mut ExplorerState,
 ) {
+    /* The second click of a double-click opens the item. */
+    if ctx.input(|i| {
+        i.pointer
+            .button_double_clicked(egui::PointerButton::Primary)
+    }) {
+        explorer_state.name_click = None;
+        return;
+    }
     let (time, pressed_at, pointer, modified) = ctx.input(|i| {
         (
             i.time,
@@ -671,7 +718,8 @@ pub fn due_name_click(
         ctx.request_repaint();
         return Some(ItemViewerAction::StartEdit(path));
     }
-    ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait - (time - clicked)));
+    let left = (wait - (time - clicked)).max(0.0);
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
     explorer_state.name_click = Some((path, clicked));
     None
 }
@@ -813,27 +861,22 @@ pub fn handle_draw_col_name(
         }
     }
 
-    let text_width = available_width - text_offset_x;
+    let text_width = available_width - text_offset_x - CELL_PADDING;
     let color = get_text_color(is_selected, is_cut, palette);
-    let resizing_column = item_viewer_column_resize_active(ui);
     let text_rect = egui::Rect::from_min_max(
         egui::pos2(rect.min.x + text_offset_x, rect.min.y),
         egui::pos2(rect.min.x + text_offset_x + text_width.max(0.0), rect.max.y),
     );
 
     let shown_name = crate::core::shell_settings::display_name(&file.name, &file.path, file.is_dir);
-    if resizing_column {
-        paint_truncated_text(ui, text_rect, &shown_name, font_id, color, false);
-    } else {
-        let (display_name, _) = truncate_item_text(ui, &shown_name, text_width, font_id, color);
-        ui.painter().text(
-            egui::pos2(text_rect.left(), text_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            display_name,
-            font_id.clone(),
-            color,
-        );
-    }
+    let (display_name, _) = truncate_item_text(ui, &shown_name, text_width, font_id, color);
+    ui.painter().text(
+        egui::pos2(text_rect.left(), text_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        display_name,
+        font_id.clone(),
+        color,
+    );
 
     None
 }
@@ -1078,6 +1121,12 @@ fn get_row_color(
     }
 }
 
+pub(crate) fn rename_box_width(text: f32, room: f32) -> f32 {
+    const PADDING: f32 = 12.0;
+    const NARROWEST: f32 = 40.0;
+    (text + PADDING).max(NARROWEST).min(room.max(0.0))
+}
+
 pub fn handle_editing_file_name(
     ui: &mut egui::Ui,
     i18n: &I18n,
@@ -1101,12 +1150,20 @@ pub fn handle_editing_file_name(
     let text_rect = {
         let font = FontId::new(palette.text_size, FontFamily::Proportional);
         let text_w = measure_text_width(ui, &rename_state.new_name, &font, palette.text_normal);
-        let width = (text_w + 12.0).clamp(40.0, text_rect.width());
-        if centered {
-            egui::Rect::from_center_size(text_rect.center(), egui::vec2(width, text_rect.height()))
+        let width = rename_box_width(text_w, text_rect.width());
+        /* As high as the field will be, so that its text stays where the name was. */
+        /* egui's own margin above and below the text of a field. */
+        const FIELD_MARGIN: f32 = 2.0;
+        let height = ui.fonts_mut(|fonts| fonts.row_height(&font)) + FIELD_MARGIN * 2.0;
+        let left = if centered {
+            text_rect.center().x - width / 2.0
         } else {
-            egui::Rect::from_min_size(text_rect.min, egui::vec2(width, text_rect.height()))
-        }
+            text_rect.left()
+        };
+        egui::Rect::from_min_size(
+            egui::pos2(left, text_rect.center().y - height / 2.0),
+            egui::vec2(width, height),
+        )
     };
 
     let mut action: Option<ItemViewerAction> = None;
@@ -1422,6 +1479,10 @@ pub fn handle_global_actions(
     if rename_state.is_some() || is_text_edit_active || ui.ctx().text_edit_focused() {
         return None;
     }
+    /* Enter and Escape are the open menu's own. */
+    if Popup::is_any_open(ui.ctx()) {
+        return None;
+    }
 
     if is_cut_mode {
         let cancel_called = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1503,13 +1564,10 @@ pub fn handle_global_actions(
             )));
         }
 
-        let (delete, permanent) = ui.input(|input| {
-            (
-                input.key_pressed(egui::Key::Delete),
-                input.modifiers.shift && input.events.contains(&egui::Event::Cut),
-            )
-        });
-        if (delete || permanent) && !is_drive_view {
+        let delete = ui.input(asked_to_delete);
+        if let Some(permanent) = delete
+            && !is_drive_view
+        {
             let paths: Vec<PathBuf> = explorer_state.selected_paths.iter().cloned().collect();
 
             if !paths.is_empty() {
@@ -1526,6 +1584,20 @@ pub fn handle_global_actions(
     ui.input(|i| {
         for event in &i.events {
             match event {
+                /* egui calls Ctrl+Shift+C a copy too; the press itself never arrives. */
+                egui::Event::Copy if i.modifiers.shift => {
+                    if !is_recycle_bin_view
+                        && !is_drive_view
+                        && !explorer_state.selected_paths.is_empty()
+                    {
+                        let mut paths: Vec<PathBuf> =
+                            explorer_state.selected_paths.iter().cloned().collect();
+                        paths.sort();
+                        action = Some(ItemViewerAction::Context(
+                            ItemViewerContextAction::CopyPath(paths),
+                        ));
+                    }
+                }
                 egui::Event::Copy => {
                     if !is_recycle_bin_view
                         && !is_drive_view
@@ -1536,16 +1608,7 @@ pub fn handle_global_actions(
                         )));
                     }
                 }
-                /* egui reads Shift+Delete as the old shortcut for Cut. On files it deletes
-                them for good, after Windows has asked. */
-                egui::Event::Cut if i.modifiers.shift && !i.modifiers.command => {
-                    if !is_drive_view && !explorer_state.selected_paths.is_empty() {
-                        action = Some(ItemViewerAction::Context(ItemViewerContextAction::Delete {
-                            paths: explorer_state.selected_paths.iter().cloned().collect(),
-                            permanent: true,
-                        }));
-                    }
-                }
+                egui::Event::Cut if asked_to_delete(i).is_some() => {}
                 egui::Event::Cut => {
                     if !is_drive_view && !explorer_state.selected_paths.is_empty() {
                         action = Some(ItemViewerAction::Context(ItemViewerContextAction::Cut(
@@ -1610,7 +1673,7 @@ pub fn handle_global_actions(
                 ));
             }
         }
-        if i.key_pressed(egui::Key::Delete) {
+        if let Some(permanent) = asked_to_delete(i) {
             if is_drive_view {
                 return;
             }
@@ -1620,9 +1683,10 @@ pub fn handle_global_actions(
                 return;
             }
 
+            /* With Shift the press only arrives where egui does not make a Cut of it. */
             action = Some(ItemViewerAction::Context(ItemViewerContextAction::Delete {
                 paths,
-                permanent: false,
+                permanent,
             }));
         }
     });
@@ -1660,43 +1724,43 @@ pub fn handle_global_actions(
 
     if !start_filter.is_empty() {
         if crate::gui::explorer_style::EXPLORER_SEARCH_BOX {
-            // Explorer type-ahead: typing selects the next item whose name starts
-            // with what was typed in the last second.
+            /* What was typed less than a second ago still counts. */
             let now = ui.input(|i| i.time);
             let id = egui::Id::new("sx_type_ahead");
-            let (mut buffer, last): (String, f64) =
+            let (mut typed, last): (String, f64) =
                 ui.ctx().data_mut(|d| d.get_temp(id)).unwrap_or_default();
             if now - last > 1.0 {
-                buffer.clear();
+                typed.clear();
             }
-            buffer.push_str(&start_filter.to_lowercase());
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(id, (buffer.clone(), now)));
-
-            let order: Vec<usize> = if filter_state.cached_indices.is_empty() {
-                (0..files.len()).collect()
-            } else {
-                filter_state.cached_indices.clone()
-            };
-            let current = explorer_state.selected_paths.iter().next().cloned();
-            let start = current
-                .as_ref()
-                .and_then(|p| order.iter().position(|&i| &files[i].path == p))
-                .map(|pos| {
-                    if buffer.chars().count() == 1 {
-                        pos + 1
-                    } else {
-                        pos
+            let visible = &filter_state.cached_indices;
+            let focus = explorer_state.selection_focus;
+            /* A space that begins nothing selects what has the focus. */
+            if typed.is_empty() && start_filter == " " {
+                return match focus.and_then(|row| files.get(*visible.get(row)?)) {
+                    Some(file) if !explorer_state.selected_paths.contains(&file.path) => {
+                        Some(ItemViewerAction::Select(file.path.clone()))
                     }
-                })
-                .unwrap_or(0);
-            let n = order.len();
-            for k in 0..n {
-                let idx = order[(start + k) % n];
-                if files[idx].name.to_lowercase().starts_with(&buffer) {
-                    explorer_state.pending_selection_paths = Some(vec![files[idx].path.clone()]);
-                    break;
-                }
+                    _ => action,
+                };
+            }
+            typed.push_str(&start_filter);
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(id, (typed.clone(), now)));
+            let names: Vec<&str> = visible
+                .iter()
+                .filter_map(|&i| files.get(i))
+                .map(|file| file.name.as_str())
+                .collect();
+            let current = focus.filter(|&row| {
+                visible
+                    .get(row)
+                    .and_then(|&i| files.get(i))
+                    .is_some_and(|file| explorer_state.selected_paths.contains(&file.path))
+            });
+            if let Some(row) = type_ahead_target(&typed, &names, current)
+                && let Some(file) = visible.get(row).and_then(|&i| files.get(i))
+            {
+                explorer_state.pending_selection_paths = Some(vec![file.path.clone()]);
             }
             return action;
         }
@@ -1837,7 +1901,7 @@ fn draw_header_cell(
                 _ => 0.0,
             };
             ui.painter().text(
-                egui::pos2(cell.left() + 6.0 + inset, cell.top() + 12.0),
+                egui::pos2(cell.left() + CELL_PADDING + inset, cell.top() + 12.0),
                 egui::Align2::LEFT_CENTER,
                 &label,
                 crate::gui::explorer_style::text_font(),
@@ -1984,9 +2048,9 @@ pub(crate) fn draw_header_context_menu(
     let Some(column) = clicked_column.filter(|c| *c != Col::Name) else {
         return;
     };
-    let order = column_state.order(is_drive_view, is_recycle_bin_view);
+    let order = column_state.visible_order(is_drive_view, is_recycle_bin_view);
     let index = order.iter().position(|c| *c == column);
-    let can_left = index.is_some_and(|i| i > 0);
+    let can_left = index.is_some_and(|i| i > 1);
     let can_right = index.is_some_and(|i| i + 1 < order.len());
     win11_menu_separator(ui, &xc);
     let moves = [
@@ -2019,6 +2083,74 @@ pub(crate) fn draw_header_context_menu(
     }
 }
 
+/* What is hidden, filtered out or gone must not stay selected, or Delete would reach it. */
+pub fn keep_visible_selection(state: &mut ExplorerState, files: &[FileItem], visible: &[usize]) {
+    if state.selected_paths.is_empty() {
+        return;
+    }
+    let mut left = std::mem::take(&mut state.selected_paths);
+    for file in visible.iter().filter_map(|&i| files.get(i)) {
+        if left.is_empty() {
+            break;
+        }
+        if let Some(path) = left.take(&file.path) {
+            state.selected_paths.insert(path);
+        }
+    }
+}
+
+/* An open rename box keeps the keys to itself, also when its item is gone and nothing shows
+it any more. An item that was just made may exist before it is listed. */
+pub fn end_rename_of_missing(rename_state: &mut Option<RenameState>, files: &[FileItem]) {
+    if rename_state.as_ref().is_some_and(|rename| {
+        !files.iter().any(|file| file.path == rename.path)
+            && rename.path.symlink_metadata().is_err()
+    }) {
+        *rename_state = None;
+    }
+}
+
+/* The rows Shift and the arrow keys go on from are kept as positions. Before the visible
+items change, these remember what stood there; afterwards they find it again. */
+pub fn remember_rows(state: &mut ExplorerState, files: &[FileItem], visible: &[usize]) {
+    let known = |row: Option<usize>, old: Option<(usize, PathBuf)>| {
+        let row = row?;
+        match old {
+            Some(old) if old.0 == row => Some(old),
+            _ => Some((row, files.get(*visible.get(row)?)?.path.clone())),
+        }
+    };
+    state.anchor_item = known(state.selection_anchor, state.anchor_item.take());
+    state.focus_item = known(state.selection_focus, state.focus_item.take());
+}
+
+/* An item that is gone leaves its place to the one that follows, as in Explorer. */
+pub fn restore_rows(state: &mut ExplorerState, files: &[FileItem], visible: &[usize]) {
+    let anchor = state.anchor_item.take();
+    let focus = state.focus_item.take();
+    let mut found = [None, None];
+    if anchor.is_some() || focus.is_some() {
+        for (row, file) in visible.iter().filter_map(|&i| files.get(i)).enumerate() {
+            for (item, slot) in [&anchor, &focus].into_iter().zip(&mut found) {
+                if slot.is_none() && item.as_ref().is_some_and(|(_, path)| *path == file.path) {
+                    *slot = Some(row);
+                }
+            }
+            if found.iter().all(Option::is_some) {
+                break;
+            }
+        }
+    }
+    let settled = |row: Option<usize>, item: Option<(usize, PathBuf)>, now: Option<usize>| {
+        let row = row?;
+        let same = item.is_some_and(|(old, _)| old == row);
+        let row = now.filter(|_| same).unwrap_or(row);
+        Some(row.min(visible.len().checked_sub(1)?))
+    };
+    state.selection_anchor = settled(state.selection_anchor, anchor, found[0]);
+    state.selection_focus = settled(state.selection_focus, focus, found[1]);
+}
+
 // Row index of `path` within the displayed (filtered) list. Falls back to the
 // position in `files` only when the filtered index list has not been built yet.
 pub fn filtered_row_index(
@@ -2032,318 +2164,256 @@ pub fn filtered_row_index(
     cached_indices.iter().position(|&i| files[i].path == path)
 }
 
+/* What pressing keys did: the selection it asks for, and the row to bring into view. */
+#[derive(Default)]
+pub struct KeyMove {
+    pub action: Option<ItemViewerAction>,
+    pub reveal: Option<usize>,
+}
+
+/* Where a key leads in a list with one item per row. */
+pub fn list_step(key: egui::Key, from: usize, count: usize, page: usize) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let to = match key {
+        egui::Key::ArrowUp => from.saturating_sub(1),
+        egui::Key::ArrowDown => from + 1,
+        egui::Key::PageUp => from.saturating_sub(page.max(1)),
+        egui::Key::PageDown => from.saturating_add(page.max(1)),
+        egui::Key::Home => 0,
+        egui::Key::End => last,
+        _ => return None,
+    };
+    Some(to.min(last))
+}
+
+/* Moves through a list as Explorer does: alone a key takes the selection along, Shift
+stretches it from where it began, Ctrl moves only the focus, and Ctrl with Space selects or
+deselects what has the focus. `step` knows how the view is laid out. */
 pub fn handle_keyboard_navigation(
     ctx: &egui::Context,
-    filtered_indices: &[usize],
-    files: &Vec<FileItem>,
+    visible: &[usize],
+    files: &[FileItem],
     is_drive_view: bool,
-    page_size: usize,
-    explorer_state: &mut ExplorerState,
-) -> Option<ItemViewerAction> {
-    if filtered_indices.is_empty() {
-        return None;
+    step: impl Fn(egui::Key, usize) -> Option<usize>,
+    state: &mut ExplorerState,
+) -> KeyMove {
+    let mut result = KeyMove::default();
+    let item = |row: usize| visible.get(row).and_then(|&i| files.get(i));
+    let selectable = |row: usize| {
+        item(row).is_some_and(|f| !is_drive_view || !is_raw_physical_drive_path(&f.path))
+    };
+    /* Every press counts: a slow frame can hold several of a key that repeats. */
+    let presses: Vec<(egui::Key, egui::Modifiers)> = ctx.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.alt => Some((*key, *modifiers)),
+                _ => None,
+            })
+            .collect()
+    });
+    if presses.is_empty() || visible.is_empty() {
+        return result;
     }
 
-    let is_selectable = |row_idx: usize| -> bool {
-        if !is_drive_view {
-            return true;
+    let mut focus = state
+        .selection_focus
+        .filter(|&row| item(row).is_some())
+        .or_else(|| {
+            let selected = &state.selected_paths;
+            (0..visible.len()).find(|&r| item(r).is_some_and(|f| selected.contains(&f.path)))
+        });
+    for (key, modifiers) in presses {
+        let command = modifiers.ctrl || modifiers.command;
+        if key == egui::Key::Space && command {
+            let Some(file) = focus.and_then(item) else {
+                continue;
+            };
+            result.action = Some(if state.selected_paths.contains(&file.path) {
+                ItemViewerAction::Deselect(file.path.clone())
+            } else {
+                ItemViewerAction::Select(file.path.clone())
+            });
+            state.selection_anchor = focus;
+            state.selection_focus = focus;
+            state.focus_ring = true;
+            continue;
         }
-        let file_idx = filtered_indices[row_idx];
-        !is_raw_physical_drive_path(&files[file_idx].path)
-    };
-
-    let next_selectable = |start: usize, dir: i32| -> Option<usize> {
-        let mut i = start as i32;
-        loop {
-            i += dir;
-            if i < 0 || i >= filtered_indices.len() as i32 {
-                return None;
-            }
-            let idx = i as usize;
-            if is_selectable(idx) {
-                return Some(idx);
-            }
-        }
-    };
-
-    let first_selectable = || (0..filtered_indices.len()).find(|&i| is_selectable(i));
-    let last_selectable = || {
-        (0..filtered_indices.len())
-            .rev()
-            .find(|&i| is_selectable(i))
-    };
-
-    let mut action: Option<ItemViewerAction> = None;
-    let home_pressed = ctx.input(|i| i.key_pressed(egui::Key::Home));
-    let end_pressed = ctx.input(|i| i.key_pressed(egui::Key::End));
-    let page_up_pressed = ctx.input(|i| i.key_pressed(egui::Key::PageUp));
-    let page_down_pressed = ctx.input(|i| i.key_pressed(egui::Key::PageDown));
-
-    let page_target = |current: usize, direction: i32| {
-        let amount = page_size.max(1);
-        let target = if direction < 0 {
-            current.saturating_sub(amount)
+        let backwards = matches!(
+            key,
+            egui::Key::ArrowUp | egui::Key::ArrowLeft | egui::Key::PageUp | egui::Key::Home
+        );
+        let from_end = matches!(key, egui::Key::ArrowUp | egui::Key::End);
+        let target = match focus {
+            Some(row) => step(key, row),
+            None => step(key, 0).map(|_| if from_end { visible.len() - 1 } else { 0 }),
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        let ahead = || (target..visible.len()).find(|&row| selectable(row));
+        let behind = || (0..=target).rev().find(|&row| selectable(row));
+        let target = if backwards {
+            behind().or_else(ahead)
         } else {
-            current
-                .saturating_add(amount)
-                .min(filtered_indices.len() - 1)
+            ahead().or_else(behind)
+        };
+        let Some(target) = target else {
+            continue;
         };
 
-        if is_selectable(target) {
-            Some(target)
-        } else {
-            next_selectable(target, direction).or_else(|| next_selectable(target, -direction))
+        if modifiers.shift {
+            let anchor = state
+                .selection_anchor
+                .filter(|&row| item(row).is_some())
+                .or(focus)
+                .unwrap_or(target);
+            let mut paths = paths_between(visible, files, anchor, target);
+            if is_drive_view {
+                paths.retain(|path| !is_raw_physical_drive_path(path));
+            }
+            if command {
+                paths.extend(state.selected_paths.iter().cloned());
+            }
+            result.action = Some(ItemViewerAction::RangeSelect(paths));
+            state.selection_anchor = Some(anchor);
+        } else if !command {
+            result.action =
+                item(target).map(|file| ItemViewerAction::ReplaceSelection(file.path.clone()));
+            state.selection_anchor = Some(target);
         }
-    };
+        state.focus_ring = command;
+        state.selection_focus = Some(target);
+        focus = Some(target);
+        result.reveal = Some(target);
+    }
+    result
+}
 
-    let current_index = explorer_state
-        .selected_paths
+fn paths_between(visible: &[usize], files: &[FileItem], a: usize, b: usize) -> Vec<PathBuf> {
+    let (first, last) = (a.min(b), a.max(b));
+    visible
         .iter()
-        .next()
-        .and_then(|selected| {
-            filtered_indices
-                .iter()
-                .position(|&i| &files[i].path == selected)
-        });
+        .skip(first)
+        .take(last - first + 1)
+        .filter_map(|&i| files.get(i))
+        .map(|file| file.path.clone())
+        .collect()
+}
 
-    let current_idx = match current_index {
-        Some(idx) => idx,
-        None => {
-            if home_pressed {
-                let first_idx = first_selectable()?;
-                let first = files[filtered_indices[first_idx]].path.clone();
+/* Where to scroll so that `row` shows, or nothing when it already does. The list moves no
+further than it must, except for an item it was asked to show, which it puts in the middle. */
+pub fn scroll_to_show(row: egui::Rangef, offset: f32, view: f32) -> Option<f32> {
+    if row.min >= offset && row.max <= offset + view {
+        return None;
+    }
+    Some(if row.min < offset || row.span() > view {
+        row.min.max(0.0)
+    } else {
+        row.max - view
+    })
+}
 
-                explorer_state.selection_anchor = Some(first_idx);
-                explorer_state.selection_focus = Some(first_idx);
-
-                return Some(ItemViewerAction::ReplaceSelection(first));
-            }
-
-            if end_pressed {
-                let last_idx = last_selectable()?;
-                let last = files[filtered_indices[last_idx]].path.clone();
-
-                explorer_state.selection_anchor = Some(last_idx);
-                explorer_state.selection_focus = Some(last_idx);
-
-                return Some(ItemViewerAction::ReplaceSelection(last));
-            }
-
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                let first_idx = first_selectable()?;
-                let first = files[filtered_indices[first_idx]].path.clone();
-
-                explorer_state.selection_anchor = Some(first_idx);
-                explorer_state.selection_focus = Some(first_idx);
-
-                return Some(ItemViewerAction::ReplaceSelection(first));
-            }
-
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                let last_idx = last_selectable()?;
-                let last = files[filtered_indices[last_idx]].path.clone();
-
-                explorer_state.selection_anchor = Some(last_idx);
-                explorer_state.selection_focus = Some(last_idx);
-
-                return Some(ItemViewerAction::ReplaceSelection(last));
-            }
-
-            return None;
-        }
-    };
-
-    // SHIFT RANGE
-    if ctx.input(|i| i.modifiers.shift) {
-        // Only act when a navigation key was pressed this frame; otherwise merely
-        // holding Shift would emit a RangeSelect every frame and clobber other actions.
-        let nav_pressed = home_pressed
-            || end_pressed
-            || ctx.input(|i| {
-                i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp)
-            });
-        if !nav_pressed {
-            return None;
-        }
-
-        let anchor = explorer_state.selection_anchor.unwrap_or(current_idx);
-        let focus = explorer_state.selection_focus.unwrap_or(current_idx);
-
-        // Validate that anchor and focus are within bounds
-        let anchor_valid = anchor < filtered_indices.len();
-        let focus_valid = focus < filtered_indices.len();
-
-        if !anchor_valid || !focus_valid {
-            // Reset to current position if indices are invalid
-            explorer_state.selection_anchor = Some(current_idx);
-            explorer_state.selection_focus = Some(current_idx);
-            return None;
-        }
-
-        let mut new_focus = focus;
-
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-            if let Some(next) = next_selectable(focus, 1) {
-                new_focus = next;
-            }
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-            if let Some(prev) = next_selectable(focus, -1) {
-                new_focus = prev;
-            }
-        }
-
-        if page_down_pressed {
-            if let Some(next) = page_target(focus, 1) {
-                new_focus = next;
-            }
-        }
-
-        if page_up_pressed {
-            if let Some(prev) = page_target(focus, -1) {
-                new_focus = prev;
-            }
-        }
-
-        if home_pressed {
-            if let Some(first) = first_selectable() {
-                new_focus = first;
-            }
-        }
-
-        if end_pressed {
-            if let Some(last) = last_selectable() {
-                new_focus = last;
-            }
-        }
-
-        explorer_state.selection_anchor = Some(anchor);
-        explorer_state.selection_focus = Some(new_focus);
-
-        let range_start = anchor.min(new_focus);
-        let range_end = anchor.max(new_focus);
-
-        let range_paths: Vec<PathBuf> = filtered_indices[range_start..=range_end]
+/* Selects what the app asked for: a new, renamed or pasted item, or the folder that was
+just left. Returns its row once it is there. */
+pub fn take_wanted_selection(
+    state: &mut ExplorerState,
+    files: &[FileItem],
+    visible: &[usize],
+    is_loading: bool,
+) -> Option<usize> {
+    let rows_of = |wanted: &[PathBuf]| -> Vec<(usize, PathBuf)> {
+        let wanted: std::collections::HashSet<&Path> =
+            wanted.iter().map(PathBuf::as_path).collect();
+        visible
             .iter()
-            .filter(|&&i| {
-                if !is_drive_view {
-                    true
-                } else {
-                    !is_raw_physical_drive_path(&files[i].path)
-                }
-            })
-            .map(|&i| files[i].path.clone())
-            .collect();
-
-        action = Some(ItemViewerAction::RangeSelect(range_paths));
-    }
-    // 🔹 NORMAL NAV
-    else {
-        let mut new_idx = current_idx;
-
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-            if let Some(next) = next_selectable(current_idx, 1) {
-                new_idx = next;
-            }
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-            if let Some(prev) = next_selectable(current_idx, -1) {
-                new_idx = prev;
-            }
-        }
-
-        if page_down_pressed {
-            if let Some(next) = page_target(current_idx, 1) {
-                new_idx = next;
-            }
-        }
-
-        if page_up_pressed {
-            if let Some(prev) = page_target(current_idx, -1) {
-                new_idx = prev;
-            }
-        }
-
-        if home_pressed && let Some(first) = first_selectable() {
-            new_idx = first;
-        }
-
-        if end_pressed && let Some(last) = last_selectable() {
-            new_idx = last;
-        }
-
-        if new_idx != current_idx {
-            let new_path = files[filtered_indices[new_idx]].path.clone();
-
-            explorer_state.selection_anchor = Some(new_idx);
-            explorer_state.selection_focus = Some(new_idx);
-
-            action = Some(ItemViewerAction::ReplaceSelection(new_path));
+            .filter_map(|&i| files.get(i))
+            .enumerate()
+            .filter(|(_, file)| wanted.contains(file.path.as_path()))
+            .map(|(row, file)| (row, file.path.clone()))
+            .collect()
+    };
+    if let Some(wanted) = &state.pending_selection_paths {
+        let found = rows_of(wanted);
+        let complete = found.len() >= wanted.len() || !is_loading;
+        if let (true, Some(first), Some(last)) = (complete, found.first(), found.last()) {
+            let (first, last) = (first.0, last.0);
+            state.selected_paths = found.into_iter().map(|(_, path)| path).collect();
+            state.selection_anchor = Some(first);
+            state.selection_focus = Some(last);
+            state.focus_ring = false;
+            state.pending_selection_paths = None;
+            return Some(first);
         }
     }
-
-    action
+    None
 }
 
 pub fn handle_row_click(
-    row_idx: usize,
+    row: usize,
     file: &FileItem,
     modifiers: egui::Modifiers,
-    filtered_indices: &[usize],
+    visible: &[usize],
     files: &[FileItem],
     drag_state: &DragState,
-    explorer_state: &mut ExplorerState,
+    state: &mut ExplorerState,
 ) -> Option<ItemViewerAction> {
     if drag_state.active {
         return None;
     }
-
+    state.focus_ring = false;
     if modifiers.shift {
-        if let Some(anchor_idx) = explorer_state.selection_anchor {
-            let current_idx = row_idx;
-
-            // Validate that anchor_idx is still within bounds of filtered_indices
-            if anchor_idx < filtered_indices.len() {
-                let range_start = anchor_idx.min(current_idx);
-                let range_end = anchor_idx.max(current_idx);
-
-                let range_paths: Vec<PathBuf> = filtered_indices[range_start..=range_end]
-                    .iter()
-                    .map(|&i| files[i].path.clone())
-                    .collect();
-
-                explorer_state.selection_focus = Some(current_idx);
-                Some(ItemViewerAction::RangeSelect(range_paths))
-            } else {
-                // Anchor is out of bounds, treat as simple selection
-                explorer_state.selection_anchor = Some(row_idx);
-                explorer_state.selection_focus = Some(row_idx);
-                Some(ItemViewerAction::Select(file.path.clone()))
-            }
-        } else {
-            explorer_state.selection_anchor = Some(row_idx);
-            explorer_state.selection_focus = Some(row_idx);
-
-            Some(ItemViewerAction::Select(file.path.clone()))
+        /* Without a click before it, Shift starts at the top, as in Explorer. */
+        let anchor = state
+            .selection_anchor
+            .or(state.selection_focus)
+            .filter(|&anchor| anchor < visible.len())
+            .unwrap_or(0);
+        let mut paths = paths_between(visible, files, anchor, row);
+        if modifiers.ctrl {
+            paths.extend(state.selected_paths.iter().cloned());
         }
-    } else if modifiers.ctrl {
-        explorer_state.selection_anchor = Some(row_idx);
-        explorer_state.selection_focus = Some(row_idx);
-
-        // Ctrl+click toggles, like Windows Explorer
-        Some(if explorer_state.selected_paths.contains(&file.path) {
-            ItemViewerAction::Deselect(file.path.clone())
-        } else {
-            ItemViewerAction::Select(file.path.clone())
-        })
-    } else {
-        explorer_state.selection_anchor = Some(row_idx);
-        explorer_state.selection_focus = Some(row_idx);
-
-        Some(ItemViewerAction::ReplaceSelection(file.path.clone()))
+        state.selection_anchor = Some(anchor);
+        state.selection_focus = Some(row);
+        return Some(ItemViewerAction::RangeSelect(paths));
     }
+    state.selection_anchor = Some(row);
+    state.selection_focus = Some(row);
+    let path = file.path.clone();
+    Some(if !modifiers.ctrl {
+        ItemViewerAction::ReplaceSelection(path)
+    } else if state.selected_paths.contains(&path) {
+        ItemViewerAction::Deselect(path)
+    } else {
+        ItemViewerAction::Select(path)
+    })
+}
+
+/* The next item whose name begins with what was typed, starting below the one in use.
+Pressing one letter again and again walks through everything that begins with it. */
+pub fn type_ahead_target(typed: &str, names: &[&str], current: Option<usize>) -> Option<usize> {
+    let typed = typed.to_lowercase();
+    let first = typed.chars().next()?;
+    let starts = |wanted: &str, row: usize| names[row].to_lowercase().starts_with(wanted);
+    let from = |start: usize| (0..names.len()).map(move |k| (start + k) % names.len());
+    let next = current.map_or(0, |row| row + 1);
+    let one_letter = typed.chars().count() == 1;
+    let start = if one_letter {
+        next
+    } else {
+        current.unwrap_or(0)
+    };
+    from(start).find(|&row| starts(&typed, row)).or_else(|| {
+        let repeated = typed.chars().all(|c| c == first);
+        repeated
+            .then(|| from(next).find(|&row| starts(&first.to_string(), row)))
+            .flatten()
+    })
 }
 
 // Action for a plain (unmodified) double-click on a row. Opening requires a
@@ -2400,33 +2470,34 @@ pub fn draw_table_text(
         egui::Sense::hover(),
     );
 
-    if item_viewer_column_resize_active(ui) {
-        paint_truncated_text(ui, rect, text, font_id, color, false);
+    // Size is right-aligned, everything else starts at the left.
+    let right = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::new(TABLE_TEXT_RIGHT_KEY)))
+        .unwrap_or(false);
+    let (display_text, _) = truncate_item_text(
+        ui,
+        text,
+        (rect.width() - CELL_PADDING * 2.0).max(0.0),
+        font_id,
+        color,
+    );
+    if right {
+        ui.painter().text(
+            egui::pos2(rect.right() - CELL_PADDING, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            display_text,
+            font_id.clone(),
+            color,
+        );
     } else {
-        // SExplorer: 7 px cell padding like Explorer; Size is right-aligned.
-        let right = ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(egui::Id::new(TABLE_TEXT_RIGHT_KEY)))
-            .unwrap_or(false);
-        let (display_text, _) =
-            truncate_item_text(ui, text, (rect.width() - 14.0).max(0.0), font_id, color);
-        if right {
-            ui.painter().text(
-                egui::pos2(rect.right() - 8.0, rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                display_text,
-                font_id.clone(),
-                color,
-            );
-        } else {
-            ui.painter().text(
-                egui::pos2(rect.left() + 7.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                display_text,
-                font_id.clone(),
-                color,
-            );
-        }
+        ui.painter().text(
+            egui::pos2(rect.left() + CELL_PADDING, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            display_text,
+            font_id.clone(),
+            color,
+        );
     }
 
     response.on_hover_cursor(egui::CursorIcon::Default)
@@ -2729,21 +2800,22 @@ fn compute_item_viewer_column_widths(
         ),
     };
 
-    let icon_padding = if show_item_viewer_icons {
-        palette.row_height + 6.0
-    } else {
-        0.0
-    };
+    let name_offset = name_text_offset(
+        &compute_layout(ui, false, false, palette),
+        show_item_viewer_icons,
+    );
 
     for &idx in filtered_indices {
         let file = &files[idx];
 
-        widths.name = widths
-            .name
-            .max(measure_text_width(ui, &file.name, font_id, palette.text_normal) + icon_padding);
+        let name = crate::core::shell_settings::display_name(&file.name, &file.path, file.is_dir);
+        widths.name = widths.name.max(
+            measure_text_width(ui, &name, font_id, palette.text_normal) + name_offset
+                - CELL_PADDING,
+        );
 
         let type_text = if file.is_dir {
-            "Folder".to_string()
+            crate::core::utils::files::folder_type_name().to_string()
         } else if let Some(ext) = file.path.extension().and_then(|ext| ext.to_str()) {
             get_file_type_name(ext, file_type_cache).to_string()
         } else {
@@ -2786,6 +2858,16 @@ fn compute_item_viewer_column_widths(
                 font_id,
                 palette.text_normal,
             ));
+            for (width, text) in [
+                (&mut widths.deleted_width, &file.deleted_time),
+                (
+                    &mut widths.original_directory_width,
+                    &file.original_directory,
+                ),
+            ] {
+                let text = text.as_deref().unwrap_or_default();
+                *width = width.max(measure_text_width(ui, text, font_id, palette.text_normal));
+            }
             widths.created_width = widths.created_width.max(measure_text_width(
                 ui,
                 file.created_time.as_deref().unwrap_or("—"),
@@ -2795,12 +2877,24 @@ fn compute_item_viewer_column_widths(
         }
     }
 
-    widths.name = widths.name.max(220.0);
+    /* Rounding must not cut the longest text after all. */
+    let padding = CELL_PADDING * 2.0 + 1.0;
+    for width in [
+        &mut widths.name,
+        &mut widths.original_directory_width,
+        &mut widths.type_width,
+        &mut widths.size_width,
+        &mut widths.tags_width,
+        &mut widths.modified_width,
+        &mut widths.created_width,
+        &mut widths.usage_width,
+        &mut widths.deleted_width,
+    ] {
+        *width = (*width + padding).ceil();
+    }
     widths.type_width = widths.type_width.max(60.0);
     widths.size_width = widths.size_width.max(75.0);
     widths.tags_width = widths.tags_width.max(35.0);
-    widths.modified_width = widths.modified_width.max(120.0);
-    widths.created_width = widths.created_width.max(120.0);
     widths.usage_width = widths.usage_width.max(150.0);
 
     widths
@@ -2922,6 +3016,18 @@ pub fn draw_background_context_menu(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn empty_text(dir: &Path, i18n: &I18n) -> String {
+    use std::io::ErrorKind;
+    let is_network = dir.to_str() == Some(crate::core::fs::NETWORK_PATH);
+    i18n.tr(match crate::core::fs::listing_failure(dir) {
+        Some(ErrorKind::PermissionDenied) => "folder_no_permission",
+        Some(ErrorKind::NotFound) => "folder_is_gone",
+        Some(_) => "folder_is_unreadable",
+        None if is_network && cfg!(not(windows)) => "network_is_empty",
+        None => "folder_is_empty",
+    })
+}
+
 pub fn draw_empty_item_viewer_area(
     ui: &mut egui::Ui,
     i18n: &I18n,
@@ -2932,16 +3038,19 @@ pub fn draw_empty_item_viewer_area(
     current_dir: &PathBuf,
     drag_state: &DragState,
     modal_input_blocked: bool,
-    show_loading_spinner: bool,
+    /* Still being read: whether that takes long enough to say so. */
+    loading: Option<bool>,
 ) -> Option<ItemViewerAction> {
     let empty_rect = ui.available_rect_before_wrap();
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(empty_rect), |ui| {
-        ui.centered_and_justified(|ui| {
-            if show_loading_spinner {
+        ui.centered_and_justified(|ui| match loading {
+            Some(true) => {
                 loading_spinner(ui, 28.0);
-            } else {
-                ui.label(i18n.tr("folder_is_empty"));
+            }
+            Some(false) => {}
+            None => {
+                ui.label(empty_text(current_dir, i18n));
             }
         });
     });
@@ -3004,5 +3113,6 @@ pub fn draw_empty_item_viewer_area(
     action
 }
 
+#[cfg(test)]
 #[path = "../../../../tests/unit/itemviewer_helper.rs"]
 mod tests;

@@ -294,6 +294,42 @@ pub fn rgba(art: Art, size: u32) -> Option<Vec<u8>> {
     render(svg(art).as_bytes(), size)
 }
 
+/* The app's own icon as macOS draws app icons: the drawing fills 824 of every 1024 pixels,
+centred, so that it lines up with the other icons in the Dock. The bundle and the running
+app both use it, so the Dock shows one icon whether SExplorer runs or not. */
+#[cfg(target_os = "macos")]
+pub fn app_icon(size: u32) -> Option<Vec<u8>> {
+    const BODY: f32 = 824.0 / 1024.0;
+    let svg = svg(Art::FolderFull);
+    let probe = rgba(Art::FolderFull, 480)?;
+    let (mut left, mut top, mut right, mut bottom) = (480u32, 480u32, 0u32, 0u32);
+    for (at, pixel) in probe.chunks(4).enumerate() {
+        if pixel[3] > 0 {
+            let (x, y) = (at as u32 % 480, at as u32 / 480);
+            (left, top) = (left.min(x), top.min(y));
+            (right, bottom) = (right.max(x + 1), bottom.max(y + 1));
+        }
+    }
+    if right <= left || bottom <= top {
+        return None;
+    }
+    /* The drawn part, in the drawing's own units of 48 by 48. */
+    let unit = 48.0 / 480.0;
+    let (x, y) = (left as f32 * unit, top as f32 * unit);
+    let (width, height) = ((right - left) as f32 * unit, (bottom - top) as f32 * unit);
+    let side = width.max(height) / BODY;
+    let framed = svg.replacen(
+        r#"viewBox="0 0 48 48""#,
+        &format!(
+            r#"viewBox="{} {} {side} {side}""#,
+            x - (side - width) / 2.0,
+            y - (side - height) / 2.0
+        ),
+        1,
+    );
+    render(framed.as_bytes(), size)
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/linux_icon_art.rs"]
 mod tests;

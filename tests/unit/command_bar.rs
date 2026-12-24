@@ -131,3 +131,107 @@ fn short_menus_keep_their_normal_width() {
     }
     assert_eq!(width, 260.0);
 }
+
+#[test]
+fn the_full_path_is_shown_exactly_as_it_is() {
+    let separator = std::path::MAIN_SEPARATOR;
+    let root = if cfg!(windows) { "C:\\" } else { "/" };
+    for path in [
+        root.to_string(),
+        format!("{root}home"),
+        format!("{root}home{separator}my files{separator}2026"),
+    ] {
+        let pieces = path_pieces(Path::new(&path));
+        let shown: String = pieces.iter().map(|piece| piece.label.as_str()).collect();
+        assert_eq!(shown, path);
+        assert_eq!(pieces.last().unwrap().path, PathBuf::from(&path));
+        assert_eq!(pieces[0].path, PathBuf::from(root));
+    }
+}
+
+#[test]
+fn places_that_are_no_folders_show_only_their_name() {
+    let pieces = path_pieces(Path::new(MY_HOME_PATH));
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces[0].label, "Home");
+}
+
+const NAMES: [f32; 3] = [24.0, 22.0, 26.0];
+
+#[test]
+fn nothing_in_the_command_bar_overlaps_down_to_the_narrowest_window() {
+    let context = [110.0, 70.0, 75.0];
+    for width in 600..=1600 {
+        let bar = CommandBarLayout::fit(width as f32, NAMES, 38.0, &context);
+        let mut places = vec![bar.new];
+        places.extend(bar.icons);
+        places.extend([bar.sort, bar.view]);
+        places.extend(bar.context.iter().copied());
+        places.extend([bar.more, bar.pane]);
+        for pair in places.windows(2) {
+            assert!(pair[0].max < pair[1].min, "{width}: {pair:?}");
+        }
+        assert!(bar.pane.max < width as f32);
+        for line in &bar.separators {
+            assert!(places.iter().all(|place| !place.contains(*line)));
+        }
+    }
+}
+
+#[test]
+fn a_narrow_command_bar_gives_up_extra_buttons_before_names() {
+    let fit = |width| CommandBarLayout::fit(width, NAMES, 38.0, &[110.0, 70.0]);
+    let (wide, less, narrow) = (fit(1200.0), fit(800.0), fit(600.0));
+    assert_eq!(
+        (wide.context.len(), wide.labels, wide.pane_label),
+        (2, true, true)
+    );
+    assert!(less.context.len() < 2 && less.labels && less.pane_label);
+    assert_eq!((narrow.context.len(), narrow.labels), (0, false));
+}
+
+#[test]
+fn long_names_are_shortened_to_the_room_there_is() {
+    let width = |text: &str| text.chars().count() as f32;
+    assert_eq!(shortened("folder", 6.0, width), "folder");
+    assert_eq!(shortened("Очень длинное", 8.0, width), "Очень...");
+    assert_eq!(shortened("folder", 0.0, width), "...");
+    assert_eq!(end_that_fits("home/work", 4.0, width), "work");
+    assert_eq!(end_that_fits("アーカイブ", 2.0, width), "イブ");
+    assert_eq!(end_that_fits("work", 0.0, width), "");
+}
+
+#[test]
+fn a_menu_list_is_read_once_while_it_is_open() {
+    let ctx = egui::Context::default();
+    let mut reads = 0;
+    let mut frame = |open: bool| {
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if open {
+                let list = while_open(ui, egui::Id::new("menu"), || {
+                    reads += 1;
+                    vec![reads]
+                });
+                assert_eq!(list.len(), 1);
+            }
+        });
+    };
+    for open in [true, true, true, false, false, true] {
+        frame(open);
+    }
+    assert_eq!(reads, 2);
+}
+
+#[test]
+fn the_open_tab_stays_in_sight_among_more_tabs_than_fit() {
+    use super::first_shown_tab;
+    /* A new tab at the end, the first one again, one that is already in sight. */
+    assert_eq!(first_shown_tab(0, 0, 12, 16, Some(15)), 4);
+    assert_eq!(first_shown_tab(4, 0, 12, 16, Some(0)), 0);
+    assert_eq!(first_shown_tab(4, 0, 12, 16, Some(8)), 4);
+    /* The wheel stops at both ends, and closing tabs leaves no gap. */
+    assert_eq!(first_shown_tab(0, -1, 12, 16, None), 0);
+    assert_eq!(first_shown_tab(3, 5, 12, 16, None), 4);
+    assert_eq!(first_shown_tab(4, 0, 12, 13, None), 1);
+    assert_eq!(first_shown_tab(4, 0, 3, 3, None), 0);
+}

@@ -135,6 +135,8 @@ fn family() -> Vec<HWND> {
     let Some(files) = sockets().and_then(|dir| std::fs::read_dir(dir).ok()) else {
         return Vec::new();
     };
+    /* This window may not be shown yet while it places itself, and is there all the same. */
+    let own = OWN_WINDOW.load(Ordering::Acquire);
     files
         .flatten()
         .filter_map(|file| {
@@ -144,13 +146,23 @@ fn family() -> Vec<HWND> {
                 .strip_suffix(".sock")?
                 .parse()
                 .ok()?;
-            if native::window_exists(HWND::from_x11(window)) {
+            if HWND::from_x11(window).0 as isize == own
+                || native::window_exists(HWND::from_x11(window))
+            {
                 return Some(HWND::from_x11(window));
             }
             let _ = std::fs::remove_file(file.path());
             None
         })
         .collect()
+}
+
+/* Folders for this very window, as if another one had asked; for the folders that macOS
+hands over while the window it started for them is new. */
+#[cfg(target_os = "macos")]
+pub fn open_here(paths: Vec<PathBuf>) {
+    queue(Request::Open(paths));
+    native::request_repaint();
 }
 
 /* Asks every running SExplorer to exit for good. */
@@ -196,12 +208,6 @@ pub fn open_window_at(path: &Path) {
     });
     if let Err(err) = started {
         crate::core::file_dialogs::tell("Could not open a new window", err.to_string());
-    }
-}
-
-pub fn open_everything() {
-    if let Err(err) = start_process(&["--everything"], &[]) {
-        crate::core::file_dialogs::tell("Could not open Everything", err.to_string());
     }
 }
 

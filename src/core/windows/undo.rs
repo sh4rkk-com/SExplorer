@@ -15,6 +15,9 @@ pub fn undo_async(
         }
         let result = match &op {
             UndoOp::Recycled(paths) => restore_from_recycle_bin(paths),
+            UndoOp::RenamedAll(steps) => {
+                crate::core::batch_rename::perform(&backwards(steps)).map_err(Into::into)
+            }
             _ => reverse_with_file_operation(&op, owner_hwnd),
         };
         let _ = tx.send(FileOpProgress::Finished {
@@ -69,7 +72,7 @@ fn reverse_with_file_operation(op: &UndoOp, owner_hwnd: isize) -> windows::core:
                     queued = true;
                 }
             }
-            UndoOp::Recycled(_) => {}
+            UndoOp::Recycled(_) | UndoOp::RenamedAll(_) => {}
         }
         if queued {
             file_op.PerformOperations()?;

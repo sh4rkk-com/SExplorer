@@ -1,5 +1,8 @@
-/* The Everything window: a search box over a list of every file and folder there is. The
-list can hold millions of rows, so only those in sight are ever laid out. */
+/* Everything: a search box over a list of every file and folder there is. The list can hold
+millions of rows, so only those in sight are ever laid out.
+
+`EverythingPage` is a page of the main window like Home. `EverythingWindow` shows the same page
+on its own, for the application menu and `sexplorer --everything`. */
 
 use super::file_dialogs::{self, colors};
 use super::windowsoverrides as native;
@@ -46,7 +49,16 @@ struct FileList {
     widths: [f32; 4],
 }
 
-pub struct EverythingWindow {
+/* What the page wants done; how depends on the window it is in. */
+pub enum Wish {
+    OpenFolder(PathBuf),
+    /* Open the folder an item lies in, with the item selected. */
+    Show(PathBuf),
+    Drag(Vec<PathBuf>),
+    Close,
+}
+
+pub struct EverythingPage {
     engine: Arc<Engine>,
     request: Request,
     results: Arc<Results>,
@@ -54,17 +66,25 @@ pub struct EverythingWindow {
     fresh: Arc<Mutex<Fresh>>,
     reading_fresh: Arc<AtomicBool>,
     fresh_for: Option<(usize, usize, *const Results)>,
+    hwnd: Option<HWND>,
+    pressed_row: Option<usize>,
+    focus_search: bool,
+    search_id: Option<egui::Id>,
+    last_pass: u64,
+    date_style: DateStyle,
+    clock_24h: bool,
+    operations: Vec<crossbeam_channel::Receiver<FileOpProgress>>,
+    wishes: Vec<Wish>,
+}
+
+struct EverythingWindow {
+    page: EverythingPage,
     asked: Arc<Mutex<Option<String>>>,
     icons: Option<IconCache>,
     hwnd: Option<HWND>,
     drag: Option<NativeDragDropBackend>,
-    pressed_row: Option<usize>,
     theme: Option<ThemeMode>,
-    focus_search: bool,
     shown: bool,
-    date_style: DateStyle,
-    clock_24h: bool,
-    operations: Vec<crossbeam_channel::Receiver<FileOpProgress>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -115,22 +135,59 @@ pub fn run(wgpu_options: eframe::egui_wgpu::WgpuConfiguration, text: String) -> 
     )
 }
 
-impl EverythingWindow {
-    fn new(ctx: &egui::Context, text: String) -> Self {
-        let settings = crate::core::indexer::load_app_settings();
+/* Never longer than its track, which is next to nothing in a very low window. */
+fn scroll_handle_length(rows: f64, count: f64, track: f32) -> f32 {
+    const SHORTEST: f32 = 28.0;
+    ((rows / count) as f32 * track)
+        .max(SHORTEST)
+        .min(track.max(0.0))
+}
+
+/* Where a row of one list is in the next. Another index has other ids for the same files. */
+fn moved_row(old: &Results, new: &Results, row: usize) -> Option<usize> {
+    let mut id = *old.ids.get(row)?;
+    if !Arc::ptr_eq(&old.index, &new.index) {
+        let path = old.index.read().ok()?.path(id);
+        id = new.index.read().ok()?.find_path(&path)?;
+    }
+    new.ids.iter().position(|other| *other == id)
+}
+
+/* The path column takes up what a resized window has more or less. Once it has nothing left
+to give, the others make room in turn, the name first. */
+fn fitted_columns(mut widths: [f32; 4], room: f32) -> [f32; 4] {
+    widths[1] = SMALLEST_COLUMN;
+    for column in [0, 3, 2] {
+        let missing = (widths.iter().sum::<f32>() - room).max(0.0);
+        widths[column] = (widths[column] - missing).max(SMALLEST_COLUMN.min(widths[column]));
+    }
+    let others = widths[0] + widths[2] + widths[3];
+    widths[1] = (room - others).max(SMALLEST_COLUMN);
+    widths
+}
+
+/* Files that are gone from the list are no longer selected. */
+fn still_listed(selected: &HashSet<u32>, ids: &[u32]) -> HashSet<u32> {
+    let listed = ids.iter().copied().filter(|id| selected.contains(id));
+    listed.take(selected.len()).collect()
+}
+
+/* The same files in another index, unless there are too many of them to look up. */
+fn moved_selection(selected: &HashSet<u32>, old: &Results, new: &Results) -> HashSet<u32> {
+    const MOST: usize = 2_000;
+    let (Ok(before), Ok(now)) = (old.index.read(), new.index.read()) else {
+        return HashSet::new();
+    };
+    let ids = selected.iter().take(MOST);
+    ids.filter_map(|id| now.find_path(&before.path(*id)))
+        .collect()
+}
+
+impl EverythingPage {
+    pub fn new(ctx: &egui::Context, text: String) -> Self {
         let waker = ctx.clone();
-        let engine = Engine::start(move || waker.request_repaint());
-        let asked = Arc::new(Mutex::new(None));
-        let ask = Arc::clone(&asked);
-        let waker = ctx.clone();
-        everything::listen(move |text| {
-            if let Ok(mut asked) = ask.lock() {
-                *asked = Some(text);
-            }
-            waker.request_repaint();
-        });
         Self {
-            engine,
+            engine: Engine::start(move || waker.request_repaint()),
             request: Request {
                 text,
                 options: Options::default(),
@@ -150,18 +207,79 @@ impl EverythingWindow {
             fresh: Arc::default(),
             reading_fresh: Arc::default(),
             fresh_for: None,
-            asked,
-            icons: None,
             hwnd: None,
-            drag: None,
             pressed_row: None,
-            theme: None,
             focus_search: true,
-            shown: false,
-            date_style: settings.16,
-            clock_24h: settings.12,
+            search_id: None,
+            last_pass: 0,
+            date_style: DateStyle::default(),
+            clock_24h: false,
             operations: Vec::new(),
+            wishes: Vec::new(),
         }
+    }
+
+    pub fn set_dates(&mut self, style: DateStyle, clock_24h: bool) {
+        self.date_style = style;
+        self.clock_24h = clock_24h;
+    }
+
+    pub fn rebuild(&self) {
+        self.engine.request_rebuild();
+    }
+
+    pub fn set_in_view(&self, in_view: bool) {
+        self.engine.set_in_view(in_view);
+    }
+
+    pub fn focus_search(&mut self) {
+        self.focus_search = true;
+    }
+
+    /* Ends the work on the index and keeps it for the next time. */
+    pub fn finish(&self) {
+        if !self.engine.stop.swap(true, Ordering::AcqRel) {
+            scan::save(&self.engine);
+        }
+    }
+
+    /* `takes_keys`: nothing lies over the page, and it is the side that was used last. */
+    pub fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        c: &ExplorerColors,
+        icons: &IconCache,
+        hwnd: Option<HWND>,
+        takes_keys: bool,
+    ) -> Vec<Wish> {
+        let ctx = ui.ctx().clone();
+        self.hwnd = hwnd;
+        /* Coming to the page is for typing what to look for. */
+        let pass = ctx.cumulative_pass_nr();
+        if pass > self.last_pass + 1 {
+            self.focus_search |= takes_keys;
+            self.engine.request_recheck();
+        }
+        self.last_pass = pass;
+        let came_back = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|event| matches!(event, egui::Event::WindowFocused(true)))
+        });
+        if came_back {
+            self.engine.request_recheck();
+            self.fresh_for = None;
+        }
+        self.follow_operations();
+        self.take_results();
+        let search = Rect::from_min_size(rect.min, vec2(rect.width(), SEARCH_HEIGHT));
+        let list = Rect::from_min_max(search.left_bottom(), rect.max);
+        /* The list first: it takes the arrow keys the search box would swallow. */
+        self.draw_list(ui, list, c, icons, takes_keys);
+        self.draw_search(ui, search, c);
+        self.engine.search(self.request.clone());
+        std::mem::take(&mut self.wishes)
     }
 
     fn take_results(&mut self) {
@@ -169,18 +287,25 @@ impl EverythingWindow {
         if Arc::ptr_eq(&new, &self.results) {
             return;
         }
-        if new.epoch != self.results.epoch {
-            self.list.selected.clear();
-            self.list.cursor = None;
+        let keep = |row: usize| moved_row(&self.results, &new, row);
+        /* What is being looked at stays where it is, whatever came or went above it. */
+        if self.list.top >= 1.0
+            && let Some(row) = keep(self.list.top as usize)
+        {
+            self.list.top = row as f64 + self.list.top.fract();
+        }
+        self.list.cursor = self.list.cursor.and_then(keep);
+        self.list.anchor = keep(self.list.anchor).or(self.list.cursor).unwrap_or(0);
+        if !Arc::ptr_eq(&new.index, &self.results.index) {
+            let moved = moved_selection(&self.list.selected, &self.results, &new);
+            self.list.selected = still_listed(&moved, &new.ids);
             if let Ok(mut fresh) = self.fresh.lock() {
                 fresh.clear();
             }
+        } else if !self.list.selected.is_empty() {
+            self.list.selected = still_listed(&self.list.selected, &new.ids);
         }
         self.results = new;
-        let count = self.results.ids.len();
-        if self.list.cursor.is_some_and(|row| row >= count) {
-            self.list.cursor = None;
-        }
     }
 
     /* After the user changed what is looked for: the list starts over. */
@@ -191,12 +316,9 @@ impl EverythingWindow {
     }
 
     fn selected_paths(&self) -> Vec<PathBuf> {
-        let Ok(index) = self.engine.index.read() else {
+        let Ok(index) = self.results.index.read() else {
             return Vec::new();
         };
-        if self.results.epoch != self.engine.current_epoch() {
-            return Vec::new();
-        }
         /* In the order of the list. */
         self.results
             .ids
@@ -220,13 +342,13 @@ impl EverythingWindow {
             Command::Open => {
                 for path in &paths {
                     if path.is_dir() {
-                        window_family::open_window(vec![path.clone()]);
+                        self.wishes.push(Wish::OpenFolder(path.clone()));
                     } else {
                         crate::gui::windows::native_ops::open_file(path);
                     }
                 }
             }
-            Command::OpenPath => window_family::open_window_at(first),
+            Command::OpenPath => self.wishes.push(Wish::Show(first.clone())),
             Command::Copy | Command::Cut => {
                 clipboard::set_clipboard_files(self.hwnd, &paths, command == Command::Cut);
             }
@@ -277,7 +399,10 @@ impl EverythingWindow {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, rows_in_sight: usize) {
-        if dialogs::current().is_some() || egui::Popup::is_any_open(ctx) {
+        let elsewhere = ctx
+            .memory(|m| m.focused())
+            .is_some_and(|focused| Some(focused) != self.search_id);
+        if elsewhere || dialogs::current().is_some() || egui::Popup::is_any_open(ctx) {
             return;
         }
         let count = self.results.ids.len();
@@ -337,8 +462,13 @@ impl EverythingWindow {
             }
             let mut typed = String::new();
             i.events.retain(|event| match event {
+                /* With Shift it arrives as a copy as well. */
                 egui::Event::Copy => {
-                    commands.push(Command::Copy);
+                    commands.push(if i.modifiers.shift {
+                        Command::CopyPath
+                    } else {
+                        Command::Copy
+                    });
                     false
                 }
                 egui::Event::Cut => {
@@ -377,7 +507,7 @@ impl EverythingWindow {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.request.text.is_empty() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.wishes.push(Wish::Close);
             } else {
                 self.request.text.clear();
                 self.search_again();
@@ -427,17 +557,14 @@ impl EverythingWindow {
             return;
         }
         self.fresh_for = Some(seen);
-        let epoch = self.results.epoch;
+        let shared = Arc::clone(&self.results.index);
         let ids: Vec<u32> = self.results.ids[first..last].to_vec();
         let (engine, fresh) = (Arc::clone(&self.engine), Arc::clone(&self.fresh));
         let reading = Arc::clone(&self.reading_fresh);
         std::thread::spawn(move || {
-            let paths: Vec<(u32, PathBuf)> = match engine.index.read() {
-                Ok(index) if engine.current_epoch() == epoch => {
-                    ids.iter().map(|id| (*id, index.path(*id))).collect()
-                }
-                _ => Vec::new(),
-            };
+            let paths: Vec<(u32, PathBuf)> = shared.read().map_or(Vec::new(), |index| {
+                ids.iter().map(|id| (*id, index.path(*id))).collect()
+            });
             let now: Fresh = paths
                 .into_iter()
                 .map(|(id, path)| {
@@ -451,47 +578,6 @@ impl EverythingWindow {
             reading.store(false, Ordering::Release);
             engine.repaint();
         });
-    }
-
-    fn draw_title(&mut self, ui: &mut egui::Ui, rect: Rect, c: &ExplorerColors) {
-        ui.painter().rect_filled(rect, 0.0, c.tab_strip);
-        let buttons = Rect::from_min_max(
-            pos2(rect.right() - native::CAPTION_CONTROLS_WIDTH, rect.top()),
-            rect.max,
-        );
-        let grip = Rect::from_min_max(rect.min, pos2(buttons.left(), rect.bottom()));
-        let grip = ui.interact(grip, ui.id().with("title"), Sense::click_and_drag());
-        if crate::gui::explorer_style::double_clicked(&grip)
-            && let Some(hwnd) = self.hwnd
-        {
-            native::toggle_window_fullscreen(hwnd);
-        } else if grip.drag_started_by(egui::PointerButton::Primary) {
-            native::set_moving_only_tab(false);
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-        let icon =
-            Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(18.0, 18.0));
-        if let Some(art) = self
-            .icons
-            .as_ref()
-            .and_then(|icons| icons.art(crate::core::icon_art::Art::Everything, 18.0))
-        {
-            chrome::paint_texture(ui.painter(), &art, icon);
-        }
-        let title = if self.request.text.is_empty() {
-            "Everything".to_string()
-        } else {
-            format!("{} - Everything", self.request.text)
-        };
-        let title = chrome::elide(ui, &title, buttons.left() - icon.right() - 24.0);
-        chrome::paint_text(
-            ui.painter(),
-            pos2(icon.right() + 10.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            &title,
-            c.text,
-        );
-        chrome::draw_caption_buttons(ui, buttons, c, self.hwnd);
     }
 
     fn draw_search(&mut self, ui: &mut egui::Ui, rect: Rect, c: &ExplorerColors) {
@@ -554,7 +640,8 @@ impl EverythingWindow {
             pos2(rect.left() + 12.0, rect.top() + 8.0),
             pos2(filter.left() - 8.0, rect.bottom() - 8.0),
         );
-        let id = egui::Id::new("everything_search");
+        let id = ui.id().with("everything_search");
+        self.search_id = Some(id);
         let focused = ui.memory(|m| m.has_focus(id));
         chrome::input_fill(
             ui.painter(),
@@ -651,11 +738,7 @@ impl EverythingWindow {
             let rest = (width - 100.0 - 150.0).max(300.0);
             *set = [rest * 0.42, rest * 0.58, 100.0, 150.0];
         }
-        /* The path column takes up what a resized window has more or less. */
-        let others = set[0] + set[2] + set[3];
-        let mut widths = *set;
-        widths[1] = (width - others).max(SMALLEST_COLUMN);
-        widths
+        fitted_columns(*set, width)
     }
 
     fn draw_header(&mut self, ui: &mut egui::Ui, rect: Rect, widths: [f32; 4], c: &ExplorerColors) {
@@ -748,7 +831,7 @@ impl EverythingWindow {
             return;
         }
         let most = count - rows;
-        let length = ((rows / count) as f32 * rect.height()).clamp(28.0, rect.height());
+        let length = scroll_handle_length(rows, count, rect.height());
         let room = rect.height() - length;
         let resp = ui.interact(rect, ui.id().with("scrollbar"), Sense::click_and_drag());
         if let Some(at) = resp.interact_pointer_pos() {
@@ -765,7 +848,14 @@ impl EverythingWindow {
         ui.painter().rect_filled(handle, 3.0, c.text_disabled);
     }
 
-    fn draw_list(&mut self, ui: &mut egui::Ui, rect: Rect, c: &ExplorerColors) {
+    fn draw_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        c: &ExplorerColors,
+        icons: &IconCache,
+        takes_keys: bool,
+    ) {
         ui.painter().rect_filled(rect, 0.0, c.content);
         let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_HEIGHT));
         let widths = self.column_widths(rect.width() - SCROLLBAR_WIDTH);
@@ -775,8 +865,14 @@ impl EverythingWindow {
         );
         let row_height = xs::density().details_row;
         let rows = f64::from(body.height() / row_height);
-        let count = self.results.ids.len();
-        self.handle_keys(ui.ctx(), rows.floor() as usize);
+        /* The first look through the drives finds names in no order, so a list of all of them
+        would never hold still. A search is short enough to show as it grows. */
+        let waits = self.engine.progress.first_scan.load(Ordering::Relaxed)
+            && self.request.text.trim().is_empty();
+        let count = if waits { 0 } else { self.results.ids.len() };
+        if takes_keys {
+            self.handle_keys(ui.ctx(), rows.floor() as usize);
+        }
         if ui.rect_contains_pointer(rect) && !egui::Popup::is_any_open(ui.ctx()) {
             let turned = ui.input(|i| i.smooth_scroll_delta.y);
             let step = ui
@@ -799,12 +895,24 @@ impl EverythingWindow {
         if first < last {
             self.look_up_visible(first, last);
         }
-        self.draw_rows(ui, body, widths, (first, last, shift), &whole, c);
+        self.draw_rows(ui, body, widths, (first, last, shift), &whole, (c, icons));
         if count == 0 {
             let text = match &self.results.error {
                 Some(error) => error.as_str(),
+                None if waits => {
+                    "Looking through your drives for the first time. You can already search."
+                }
                 None if self.engine.progress.scanning.load(Ordering::Relaxed) => {
                     "Looking through your drives..."
+                }
+                /* The names saved the last time are still being read. */
+                None if self
+                    .results
+                    .index
+                    .read()
+                    .is_ok_and(|index| index.len() == 0) =>
+                {
+                    ""
                 }
                 None => "No items match your search.",
             };
@@ -818,7 +926,9 @@ impl EverythingWindow {
         }
         self.draw_header(ui, header, widths, c);
         let bar = Rect::from_min_max(pos2(body.right(), body.top()), rect.max);
-        self.draw_scrollbar(ui, bar, rows, c);
+        if count > 0 {
+            self.draw_scrollbar(ui, bar, rows, c);
+        }
         egui::Popup::context_menu(&whole)
             .frame(chrome::menu_frame(c))
             .show(|ui| self.draw_menu(ui, c));
@@ -873,11 +983,7 @@ impl EverythingWindow {
         }
         if whole.drag_started_by(egui::PointerButton::Primary) && self.pressed_row.take().is_some()
         {
-            let paths = self.selected_paths();
-            if let Some(drag) = &self.drag {
-                native::set_moving_only_tab(false);
-                drag.begin_file_drag(&paths);
-            }
+            self.wishes.push(Wish::Drag(self.selected_paths()));
         }
     }
 
@@ -888,14 +994,11 @@ impl EverythingWindow {
         widths: [f32; 4],
         (first, last, shift): (usize, usize, f32),
         whole: &egui::Response,
-        c: &ExplorerColors,
+        (c, icons): (&ExplorerColors, &IconCache),
     ) {
-        let Ok(index) = self.engine.index.read() else {
+        let Ok(index) = self.results.index.read() else {
             return;
         };
-        if self.results.epoch != self.engine.current_epoch() {
-            return;
-        }
         let fresh = self.fresh.lock().map(|f| f.clone()).unwrap_or_default();
         let painter = ui.painter_at(body);
         let row_height = xs::density().details_row;
@@ -931,11 +1034,7 @@ impl EverythingWindow {
             let path = index.path(id);
             let icon =
                 Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(16.0, 16.0));
-            if let Some(texture) = self
-                .icons
-                .as_ref()
-                .and_then(|icons| icons.get_small(&path, entry.is_folder()))
-            {
+            if let Some(texture) = icons.get_small(&path, entry.is_folder()) {
                 chrome::paint_texture(&painter, &texture, icon);
             }
             let name = String::from_utf8_lossy(entry.name());
@@ -1015,7 +1114,7 @@ impl EverythingWindow {
         }
     }
 
-    fn draw_status(&self, ui: &egui::Ui, rect: Rect, c: &ExplorerColors) {
+    pub fn draw_status(&self, ui: &egui::Ui, rect: Rect, c: &ExplorerColors) {
         ui.painter().rect_filled(rect, 0.0, c.status_bar);
         let count = self.results.ids.len();
         let mut text = format!(
@@ -1025,8 +1124,7 @@ impl EverythingWindow {
         );
         let selected = &self.list.selected;
         if !selected.is_empty()
-            && self.results.epoch == self.engine.current_epoch()
-            && let Ok(index) = self.engine.index.read()
+            && let Ok(index) = self.results.index.read()
         {
             text += &format!("    {} selected", grouped(selected.len()));
             let size: u64 = selected
@@ -1055,7 +1153,7 @@ impl EverythingWindow {
                 found => format!("Indexing: {} found", grouped(found)),
             }
         } else {
-            let living = self.engine.index.read().map_or(0, |index| index.living());
+            let living = self.results.index.read().map_or(0, |index| index.living());
             format!("{} indexed", grouped(living))
         };
         chrome::paint_text(
@@ -1065,6 +1163,87 @@ impl EverythingWindow {
             &right,
             c.text_secondary,
         );
+    }
+}
+
+impl EverythingWindow {
+    fn new(ctx: &egui::Context, text: String) -> Self {
+        let asked = Arc::new(Mutex::new(None));
+        let ask = Arc::clone(&asked);
+        let waker = ctx.clone();
+        everything::listen(move |text| {
+            if let Ok(mut asked) = ask.lock() {
+                *asked = Some(text);
+            }
+            waker.request_repaint();
+        });
+        let settings = crate::core::indexer::load_app_settings();
+        let mut page = EverythingPage::new(ctx, text);
+        page.set_dates(settings.16, settings.12);
+        Self {
+            page,
+            asked,
+            icons: None,
+            hwnd: None,
+            drag: None,
+            theme: None,
+            shown: false,
+        }
+    }
+
+    fn grant(&self, ctx: &egui::Context, wish: Wish) {
+        match wish {
+            Wish::OpenFolder(path) => window_family::open_window(vec![path]),
+            Wish::Show(path) => window_family::open_window_at(&path),
+            Wish::Drag(paths) => {
+                if let Some(drag) = &self.drag {
+                    native::set_moving_only_tab(false);
+                    drag.begin_file_drag(&paths);
+                }
+            }
+            Wish::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    fn draw_title(&mut self, ui: &mut egui::Ui, rect: Rect, c: &ExplorerColors) {
+        ui.painter().rect_filled(rect, 0.0, c.tab_strip);
+        let buttons = Rect::from_min_max(
+            pos2(rect.right() - native::CAPTION_CONTROLS_WIDTH, rect.top()),
+            rect.max,
+        );
+        let grip = Rect::from_min_max(rect.min, pos2(buttons.left(), rect.bottom()));
+        let grip = ui.interact(grip, ui.id().with("title"), Sense::click_and_drag());
+        if crate::gui::explorer_style::double_clicked(&grip)
+            && let Some(hwnd) = self.hwnd
+        {
+            native::toggle_window_fullscreen(hwnd);
+        } else if grip.drag_started_by(egui::PointerButton::Primary) {
+            native::set_moving_only_tab(false);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let icon =
+            Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(18.0, 18.0));
+        if let Some(art) = self
+            .icons
+            .as_ref()
+            .and_then(|icons| icons.art(crate::core::icon_art::Art::Everything, 18.0))
+        {
+            chrome::paint_texture(ui.painter(), &art, icon);
+        }
+        let title = if self.page.request.text.is_empty() {
+            "Everything".to_string()
+        } else {
+            format!("{} - Everything", self.page.request.text)
+        };
+        let title = chrome::elide(ui, &title, buttons.left() - icon.right() - 24.0);
+        chrome::paint_text(
+            ui.painter(),
+            pos2(icon.right() + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            &title,
+            c.text,
+        );
+        chrome::draw_caption_buttons(ui, buttons, c, self.hwnd);
     }
 
     fn follow_theme(&mut self, ctx: &egui::Context) {
@@ -1119,46 +1298,37 @@ impl eframe::App for EverythingWindow {
             native::attach_alone(hwnd);
             self.drag = Some(NativeDragDropBackend::new(Some(hwnd)));
         }
-        if self.icons.is_none() {
-            self.icons = Some(IconCache::new(ctx.clone()));
-        }
+        let icons = self
+            .icons
+            .take()
+            .unwrap_or_else(|| IconCache::new(ctx.clone()));
         if !std::mem::replace(&mut self.shown, true) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         let asked = self.asked.lock().ok().and_then(|mut asked| asked.take());
         if let Some(text) = asked {
             if !text.is_empty() {
-                self.request.text = text;
-                self.search_again();
+                self.page.request.text = text;
+                self.page.search_again();
             }
-            self.focus_search = true;
+            self.page.focus_search();
             if let Some(hwnd) = self.hwnd {
                 native::activate(hwnd);
             }
         }
-        if ctx.input(|i| {
-            i.events
-                .iter()
-                .any(|event| matches!(event, egui::Event::WindowFocused(true)))
-        }) {
-            self.engine.request_recheck();
-            self.fresh_for = None;
-        }
-        self.follow_operations();
-        self.take_results();
 
         let c = colors(&ctx);
         let all = ctx.content_rect();
         let title = Rect::from_min_size(all.min, vec2(all.width(), TITLE_HEIGHT));
-        let search = Rect::from_min_size(title.left_bottom(), vec2(all.width(), SEARCH_HEIGHT));
         let status = Rect::from_min_max(pos2(all.left(), all.bottom() - STATUS_HEIGHT), all.max);
-        let list = Rect::from_min_max(search.left_bottom(), status.right_top());
+        let page = Rect::from_min_max(title.left_bottom(), status.right_top());
+        let wishes = self.page.draw(ui, page, &c, &icons, self.hwnd, true);
+        self.page.draw_status(ui, status, &c);
+        self.icons = Some(icons);
         self.draw_title(ui, title, &c);
-        /* The list first: it takes the arrow keys the search box would swallow. */
-        self.draw_list(ui, list, &c);
-        self.draw_search(ui, search, &c);
-        self.draw_status(ui, status, &c);
-        self.engine.search(self.request.clone());
+        for wish in wishes {
+            self.grant(&ctx, wish);
+        }
 
         file_dialogs::draw(&ctx);
         crate::gui::windows::properties::draw(&ctx, self.icons.as_ref());
@@ -1168,8 +1338,11 @@ impl eframe::App for EverythingWindow {
     fn on_exit(&mut self) {
         everything::stop_listening();
         dialogs::set_has_window(false);
-        self.engine.stop.store(true, Ordering::Release);
         clipboard::hand_over_clipboard();
-        scan::save(&self.engine);
+        self.page.finish();
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/linux_everything_page.rs"]
+mod tests;

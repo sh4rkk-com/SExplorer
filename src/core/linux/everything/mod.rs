@@ -17,6 +17,11 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+/* The least time between two updates of a list that nobody asked for. */
+const CALM: Duration = Duration::from_secs(2);
+const LONGEST_CALM: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortBy {
@@ -43,26 +48,41 @@ pub struct Request {
     pub ascending: bool,
 }
 
+pub type SharedIndex = Arc<RwLock<Index>>;
+
 #[derive(Default)]
 pub struct Results {
     pub ids: Vec<u32>,
     pub total_size: u64,
+    /* All dates added up: tells whether any of them changed. */
+    pub dates: i64,
     /* What is wrong with the search text, such as an unfinished regular expression. */
     pub error: Option<String>,
-    /* Ids belong to one index; a rebuild starts new ones. */
-    pub epoch: u64,
+    /* The one the ids belong to. A rebuild makes another, and until that has been searched
+    this list can still be shown whole. */
+    pub index: SharedIndex,
+}
+
+impl Results {
+    fn shows_the_same_as(&self, other: &Results) -> bool {
+        Arc::ptr_eq(&self.index, &other.index)
+            && (self.total_size, self.dates) == (other.total_size, other.dates)
+            && self.error == other.error
+            && self.ids == other.ids
+    }
 }
 
 #[derive(Default)]
 pub struct Progress {
     pub scanning: AtomicBool,
+    /* There is no complete index yet, so any list is only a part. */
+    pub first_scan: AtomicBool,
     pub found: AtomicUsize,
 }
 
 pub struct Engine {
-    pub index: Arc<RwLock<Index>>,
+    index: RwLock<SharedIndex>,
     pub progress: Arc<Progress>,
-    epoch: AtomicU64,
     changed: AtomicU64,
     asked: AtomicU64,
     wanted: Mutex<(u64, Option<Request>)>,
@@ -72,15 +92,18 @@ pub struct Engine {
     rebuild: AtomicBool,
     recheck: AtomicBool,
     recheck_now: AtomicBool,
+    /* The index differs from the file it is kept in. */
+    pub unsaved: AtomicBool,
+    /* Nobody sees the list otherwise, so nothing is searched for it. */
+    in_view: AtomicBool,
     notify: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Engine {
     fn new(notify: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
-            index: Arc::new(RwLock::new(Index::default())),
+            index: RwLock::default(),
             progress: Arc::new(Progress::default()),
-            epoch: AtomicU64::new(0),
             changed: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             wanted: Mutex::new((0, None)),
@@ -90,6 +113,8 @@ impl Engine {
             rebuild: AtomicBool::new(false),
             recheck: AtomicBool::new(false),
             recheck_now: AtomicBool::new(false),
+            unsaved: AtomicBool::new(false),
+            in_view: AtomicBool::new(true),
             notify: Box::new(notify),
         }
     }
@@ -122,12 +147,16 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    pub fn current_epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
+    pub fn index(&self) -> SharedIndex {
+        self.index
+            .read()
+            .map(|index| Arc::clone(&index))
+            .unwrap_or_default()
     }
 
     /* The index has other contents now, so the same search can find something else. */
     pub fn index_changed(&self) {
+        self.unsaved.store(true, Ordering::Release);
         self.changed.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut wanted) = self.wanted.lock() {
             wanted.0 += 1;
@@ -137,14 +166,23 @@ impl Engine {
 
     pub fn replace_index(&self, index: Index) {
         if let Ok(mut current) = self.index.write() {
-            self.epoch.fetch_add(1, Ordering::AcqRel);
-            *current = index;
+            *current = Arc::new(RwLock::new(index));
         }
         self.index_changed();
     }
 
     pub fn repaint(&self) {
-        (self.notify)();
+        if self.in_view.load(Ordering::Acquire) {
+            (self.notify)();
+        }
+    }
+
+    pub fn set_in_view(&self, in_view: bool) {
+        if self.in_view.swap(in_view, Ordering::AcqRel) != in_view
+            && let Ok(_wanted) = self.wanted.lock()
+        {
+            self.wake.notify_all();
+        }
     }
 
     pub fn request_rebuild(&self) {
@@ -174,14 +212,30 @@ impl Engine {
 
     fn search_loop(&self) {
         let mut done = 0;
+        let mut answered = 0;
+        let mut calm_until = Instant::now();
         loop {
             let (number, request, asked) = {
                 let Ok(mut wanted) = self.wanted.lock() else {
                     return;
                 };
-                while wanted.0 == done || wanted.1.is_none() {
-                    done = wanted.0;
+                while wanted.0 == done
+                    || wanted.1.is_none()
+                    || !self.in_view.load(Ordering::Acquire)
+                {
                     let Ok(next) = self.wake.wait(wanted) else {
+                        return;
+                    };
+                    wanted = next;
+                }
+                /* Something typed is answered at once. Files that come and go all the time
+                must not keep the list moving, nor the processor busy. */
+                while self.asked.load(Ordering::Acquire) == answered {
+                    let left = calm_until.saturating_duration_since(Instant::now());
+                    if left.is_zero() || self.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok((next, _)) = self.wake.wait_timeout(wanted, left) else {
                         return;
                     };
                     wanted = next;
@@ -194,24 +248,31 @@ impl Engine {
             };
             done = number;
             let Some(request) = request else { continue };
+            let shared = self.index();
+            let began = Instant::now();
             let results = {
-                let Ok(index) = self.index.read() else {
+                let Ok(index) = shared.read() else {
                     return;
                 };
                 let outdated = || self.asked.load(Ordering::Relaxed) != asked;
                 let Some(mut results) = find_unless(&index, &request, &outdated) else {
                     continue;
                 };
-                results.epoch = self.current_epoch();
+                results.index = Arc::clone(&shared);
                 results
             };
-            if let Ok(mut current) = self.results.write() {
-                *current = Arc::new(results);
+            let was_asked = std::mem::replace(&mut answered, asked) != asked;
+            /* Every processor takes part in a search, so a large index rests longer. */
+            let calm = (began.elapsed() * 200).clamp(CALM, LONGEST_CALM);
+            /* Most changes concern files that are not in the list: nothing to draw then. */
+            if was_asked || !results.shows_the_same_as(&self.results()) {
+                if let Ok(mut current) = self.results.write() {
+                    *current = Arc::new(results);
+                }
+                (self.notify)();
             }
-            (self.notify)();
-            /* While a scan adds files the list is made anew, but not all the time. */
-            if self.progress.scanning.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(120));
+            if shared.read().is_ok_and(|index| index.len() > 0) {
+                calm_until = Instant::now() + calm;
             }
         }
     }
@@ -259,12 +320,17 @@ fn find_unless(
         .par_iter()
         .map(|id| index.entry(*id).size().unwrap_or(0))
         .sum();
+    let dates = ids
+        .par_iter()
+        .map(|id| index.entry(*id).modified().unwrap_or(0))
+        .reduce(|| 0, i64::wrapping_add);
     sort(index, &mut ids, request.sort, request.ascending);
     Some(Results {
         ids,
         total_size,
+        dates,
         error: None,
-        epoch: 0,
+        index: Arc::default(),
     })
 }
 

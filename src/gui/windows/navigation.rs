@@ -1,4 +1,5 @@
 use crate::core::fs::{MY_PC_PATH, MY_RECYCLE_BIN_PATH};
+use crate::core::launch::{is_virtual_path, own_place_above};
 use crate::gui::windows::structs::Navigation;
 use std::path::PathBuf;
 
@@ -43,7 +44,11 @@ impl Navigation {
             return None;
         }
 
-        if self.is_recycle_bin() || self.is_home() {
+        if let Some(above) = own_place_above(&self.current) {
+            return Some(above);
+        }
+
+        if is_virtual_path(&self.current) {
             return None;
         }
 
@@ -79,7 +84,12 @@ impl Navigation {
             return;
         }
 
-        if self.is_recycle_bin() || self.is_home() {
+        if let Some(above) = own_place_above(&self.current) {
+            self.go_to(above);
+            return;
+        }
+
+        if is_virtual_path(&self.current) {
             return;
         }
 
@@ -116,5 +126,5 @@ impl Navigation {
 
 fn is_bare_drive_path(path: &std::path::Path) -> bool {
     let text = path.to_string_lossy();
-    text.len() == 2 && text.as_bytes()[1] == b':'
+    matches!(text.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
 }

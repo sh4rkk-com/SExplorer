@@ -12,7 +12,7 @@ if [ "${1:-}" = "--remove" ]; then
     [ -x "$bin" ] && "$bin" --undo-default || true
     rm -f "$bin" "$apps/sexplorer.desktop" "$apps/sexplorer-everything.desktop" \
         "$icons/sexplorer.svg" "$icons/sexplorer-everything.svg"
-    echo "SExplorer is removed. Your settings are still in ~/.config."
+    echo "SExplorer is removed. Your settings are still in ~/.local/share/SExplorer."
     exit 0
 fi
 

@@ -106,7 +106,7 @@ impl MainWindow {
         tab
     }
 
-    fn insert_tab(&mut self, index: usize, tab: TabState) {
+    pub(crate) fn insert_tab(&mut self, index: usize, tab: TabState) {
         let index = index.min(self.tabs.len());
         self.pending_tab_scroll_id = Some(tab.id);
         self.tabs.insert(index, tab);
@@ -124,7 +124,7 @@ impl MainWindow {
         self.save_remembered_tabs_if_enabled();
     }
 
-    fn new_tab_id(&mut self) -> u64 {
+    pub(crate) fn new_tab_id(&mut self) -> u64 {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         id
@@ -153,8 +153,13 @@ impl MainWindow {
         let rects: TabRects = ctx
             .data(|data| data.get_temp(egui::Id::new(TAB_RECTS)))
             .unwrap_or_default();
+        /* Tabs scrolled out of the strip on the left. */
+        let before = rects
+            .first()
+            .and_then(|(id, _)| self.tabs.iter().position(|tab| tab.id == *id))
+            .unwrap_or(0);
         self.strip_x(ctx, screen_x)
-            .map_or(self.tabs.len(), |x| tab_insertion(&rects, x))
+            .map_or(self.tabs.len(), |x| before + tab_insertion(&rects, x))
     }
 
     fn strip_x(&self, ctx: &egui::Context, screen_x: i32) -> Option<f32> {

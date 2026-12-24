@@ -1,5 +1,8 @@
 /* Installed applications and file types, from the freedesktop.org files that every Linux
-desktop shares, and the ways to start things: files, programs, commands and a terminal. */
+desktop shares, and the ways to start things: files, programs, commands and a terminal.
+macOS takes apps and types from LaunchServices (core/macos/apple.rs) and starts things with
+`open`; the freedesktop.org readers stay built and tested there, but go unused. */
+#![cfg_attr(target_os = "macos", allow(dead_code))]
 
 use crate::core::utils::files::plain_reason;
 use std::collections::{HashMap, HashSet};
@@ -8,7 +11,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,10 +41,51 @@ pub fn parse(text: &str) -> Option<HashMap<String, String>> {
             && !line.starts_with('#')
             && let Some((key, value)) = line.split_once('=')
         {
-            entry.insert(key.trim().to_string(), value.trim().to_string());
+            entry.insert(key.trim().to_string(), unescape(value.trim()));
         }
     }
     inside.then_some(entry).filter(|entry| !entry.is_empty())
+}
+
+/* Every value may hold these; the quoting of an Exec line comes on top of it. */
+fn unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let meant = match (ch, chars.peek()) {
+            ('\\', Some('s')) => ' ',
+            ('\\', Some('n')) => '\n',
+            ('\\', Some('t')) => '\t',
+            ('\\', Some('r')) => '\r',
+            ('\\', Some('\\')) => '\\',
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        };
+        chars.next();
+        out.push(meant);
+    }
+    out
+}
+
+/* One word of an Exec line that stands for exactly this text. */
+pub fn quoted_for_exec(text: &str) -> String {
+    let mut quoted = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            /* Once for the quoting, and each backslash of that once more for the value. */
+            '\\' => quoted.push_str("\\\\\\\\"),
+            '"' | '`' | '$' => {
+                quoted.push_str("\\\\");
+                quoted.push(ch);
+            }
+            '%' => quoted.push_str("%%"),
+            ch => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 pub fn app_from(id: &str, text: &str) -> Option<App> {
@@ -76,7 +122,31 @@ fn data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(target_os = "macos")]
+fn app_of(bundle: crate::core::apple::AppBundle) -> App {
+    let id = bundle.path.to_string_lossy().into_owned();
+    App {
+        id: id.clone(),
+        name: bundle.name,
+        exec: String::new(),
+        icon: id,
+        terminal: false,
+        hidden: false,
+        types: Vec::new(),
+    }
+}
+
+/* Every app in the Applications folders. */
+#[cfg(target_os = "macos")]
+pub fn apps() -> Vec<App> {
+    crate::core::apple::installed_apps()
+        .into_iter()
+        .map(app_of)
+        .collect()
+}
+
 /* Every installed application; the user's own files come before the system's. */
+#[cfg(target_os = "linux")]
 pub fn apps() -> Vec<App> {
     static CACHE: Mutex<Option<(Instant, Vec<App>)>> = Mutex::new(None);
     let Ok(mut cache) = CACHE.lock() else {
@@ -164,6 +234,16 @@ fn read_lines(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/* "a.tar.gz" is looked up as "tar.gz" before "gz". */
+#[cfg(target_os = "macos")]
+pub fn type_from_name(name: &str) -> Option<String> {
+    let name = name.to_lowercase();
+    name.match_indices('.')
+        .filter(|(at, _)| *at > 0)
+        .find_map(|(at, _)| crate::core::apple::mime_for_extension(&name[at + 1..]))
+}
+
+#[cfg(target_os = "linux")]
 pub fn type_from_name(name: &str) -> Option<String> {
     let name = name.to_lowercase();
     if let Some(kind) = TYPES.by_name.get(&name) {
@@ -178,6 +258,10 @@ pub fn type_from_name(name: &str) -> Option<String> {
 pub fn type_of(path: &Path) -> String {
     if path.is_dir() {
         return "inode/directory".to_string();
+    }
+    /* Reading from a pipe or a device can wait for ever. */
+    if std::fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return "application/octet-stream".to_string();
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     type_from_name(&name).unwrap_or_else(|| {
@@ -265,6 +349,16 @@ fn associations() -> Associations {
 }
 
 /* The applications that open a file of this type, the default one first. */
+#[cfg(target_os = "macos")]
+pub fn apps_for_type(kind: &str) -> Vec<App> {
+    crate::core::apple::apps_for_mime(kind)
+        .into_iter()
+        .map(app_of)
+        .collect()
+}
+
+/* The applications that open a file of this type, the default one first. */
+#[cfg(target_os = "linux")]
 pub fn apps_for_type(kind: &str) -> Vec<App> {
     let apps = apps();
     let by_id = |id: &String| apps.iter().find(|app| app.id == *id).cloned();
@@ -310,20 +404,35 @@ pub fn exec_args(app: &App, files: &[PathBuf]) -> Vec<std::ffi::OsString> {
             }
             "%c" => out.push(app.name.clone().into()),
             "%i" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
-            _ => {
-                let first = files
-                    .first()
-                    .map(|f| f.to_string_lossy())
-                    .unwrap_or_default();
-                let word = word
-                    .replace("%%", "\0")
-                    .replace("%f", &first)
-                    .replace("%u", &first)
-                    .replace("%c", &app.name)
-                    .replace('\0', "%");
-                out.push(word.into());
+            _ => out.push(filled_in(&word, app, files.first())),
+        }
+    }
+    out
+}
+
+/* Goes through the word once, so that a file name with a % in it stays as it is. */
+fn filled_in(word: &str, app: &App, file: Option<&PathBuf>) -> std::ffi::OsString {
+    let mut out = std::ffi::OsString::new();
+    let mut parts = word.split('%');
+    out.push(parts.next().unwrap_or_default());
+    while let Some(part) = parts.next() {
+        let mut rest = part.chars();
+        match rest.next() {
+            /* Two in a row: the second one is meant. */
+            None => {
+                out.push("%");
+                out.push(parts.next().unwrap_or_default());
+                continue;
+            }
+            Some('f' | 'u' | 'F' | 'U') => out.push(file.map_or("".as_ref(), |f| f.as_os_str())),
+            Some('c') => out.push(&app.name),
+            Some('i' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm') => {}
+            Some(_) => {
+                out.push("%");
+                rest = part.chars();
             }
         }
+        out.push(rest.as_str());
     }
     out
 }
@@ -372,6 +481,12 @@ fn folder_for(files: &[PathBuf]) -> Option<&Path> {
     files.first()?.parent().filter(|dir| dir.is_dir())
 }
 
+#[cfg(target_os = "macos")]
+pub fn start_app(app: &App, files: &[PathBuf]) -> Result<()> {
+    start(crate::core::apple::open_with(Path::new(&app.id), files))
+}
+
+#[cfg(target_os = "linux")]
 pub fn start_app(app: &App, files: &[PathBuf]) -> Result<()> {
     let takes_many = ["%F", "%U"].iter().any(|code| app.exec.contains(code));
     let takes_one = ["%f", "%u"].iter().any(|code| app.exec.contains(code));
@@ -409,6 +524,7 @@ pub fn is_executable(path: &Path) -> bool {
 /* A program that a double-click runs. Scripts are opened to read; the address bar and
 the terminal run them. On Windows drives every file counts as executable, so the start of
 the file decides. */
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn is_program(path: &Path) -> bool {
     let mut start = [0u8; 4];
     is_executable(path)
@@ -418,7 +534,17 @@ pub fn is_program(path: &Path) -> bool {
         && start == *b"\x7fELF"
 }
 
+/* What double-click and "Open" do. On macOS LaunchServices knows the app for every file,
+and starts apps, which are folders there, as well. */
+#[cfg(target_os = "macos")]
+pub fn open(path: &Path) -> Result<()> {
+    let mut command = Command::new("/usr/bin/open");
+    command.arg("--").arg(path);
+    start(command)
+}
+
 /* What double-click and "Open" do. */
+#[cfg(target_os = "linux")]
 pub fn open(path: &Path) -> Result<()> {
     if path.extension().is_some_and(|e| e == "desktop")
         && is_executable(path)
@@ -452,7 +578,12 @@ pub fn open_or_tell(path: &Path) {
 }
 
 pub fn open_url(url: &str) -> Result<()> {
-    let mut command = Command::new("xdg-open");
+    let opener = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    };
+    let mut command = Command::new(opener);
     command.arg(url);
     start(command)
 }
@@ -490,6 +621,8 @@ fn terminal() -> Result<(PathBuf, Option<&'static str>)> {
     let usual = [
         "x-terminal-emulator",
         "kitty",
+        /* macOS keeps apps out of PATH. */
+        "/Applications/kitty.app/Contents/MacOS/kitty",
         "gnome-terminal",
         "konsole",
         "xfce4-terminal",
@@ -518,12 +651,19 @@ fn terminal() -> Result<(PathBuf, Option<&'static str>)> {
 }
 
 pub fn open_terminal(dir: &Path) -> Result<()> {
+    /* Every Mac has Terminal, which LaunchServices opens in a folder. */
+    #[cfg(target_os = "macos")]
+    if terminal().is_err() {
+        let mut command = Command::new("/usr/bin/open");
+        command.args(["-a", "Terminal"]).arg(dir);
+        return start(command);
+    }
     let mut command = Command::new(terminal()?.0);
     command.current_dir(dir);
     start(command)
 }
 
-fn start_in_terminal(args: &[std::ffi::OsString], dir: Option<&Path>) -> Result<()> {
+pub fn start_in_terminal(args: &[std::ffi::OsString], dir: Option<&Path>) -> Result<()> {
     let (program, option) = terminal()?;
     let mut command = Command::new(program);
     command.args(option).args(args);
@@ -564,10 +704,18 @@ pub fn recognise(line: &str, dir: &Path) -> Option<Typed> {
         _ => {}
     }
     let program = if first.contains('/') {
-        Some(dir.join(first)).filter(|path| is_executable(path))
+        dir.join(first)
+    } else if let Some(program) = find_program(first) {
+        program
     } else {
-        find_program(first)
-    }?;
+        /* The desktop starts SExplorer without what the shell's own start-up files add:
+        more folders with programs, aliases and functions. */
+        let meant_for_a_shell = reads_as_command(&words) || shell_knows(first);
+        return meant_for_a_shell.then_some(Typed::InTerminal);
+    };
+    if !is_executable(&program) {
+        return None;
+    }
     let same = |app: &App| {
         split_words(&app.exec)
             .iter()
@@ -576,11 +724,68 @@ pub fn recognise(line: &str, dir: &Path) -> Option<Typed> {
             .is_some_and(|other| other == program)
     };
     /* A shell line or a program without a window belongs in a terminal. */
-    let plain = !line.contains(['|', '>', '<', ';', '&', '$', '`', '*', '?']);
+    let plain = !line.contains(['|', '>', '<', ';', '&', '$', '`', '*', '?'])
+        && words.first() == Some(first);
     match apps().into_iter().find(same) {
         Some(app) if plain && !app.terminal => Some(Typed::App(app)),
         _ => Some(Typed::InTerminal),
     }
+}
+
+/* An option after the first word: no folder is called that, so whatever is wrong with the
+line is for the shell to say. */
+fn reads_as_command(words: &[String]) -> bool {
+    words.iter().skip(1).any(|word| {
+        let name = word.trim_start_matches('-');
+        name.len() < word.len() && name.starts_with(|c: char| c.is_ascii_alphabetic())
+    })
+}
+
+fn user_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_string())
+}
+
+/* Asks the user's shell, as it is in a terminal, whether it has a command of this name. */
+fn shell_knows(name: &str) -> bool {
+    const LONGEST_WAIT: Duration = Duration::from_secs(2);
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+        || name.starts_with('-')
+    {
+        return false;
+    }
+    let mut command = Command::new(user_shell());
+    command
+        .args(["-i", "-c", &format!("command -v {name}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    /* A session of its own: an interactive shell would take over the terminal that
+    SExplorer was started from. */
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let begun = Instant::now();
+    while begun.elapsed() < LONGEST_WAIT {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 /* Runs a line from the address bar in the folder that is open, as File Explorer does.
@@ -612,13 +817,12 @@ pub fn run_typed(line: &str, dir: &Path) -> Result<bool> {
         }
         Typed::InTerminal => {
             /* The terminal stays open afterwards, so the output can be read. */
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
             let args = [
                 "/bin/sh".into(),
                 "-c".into(),
-                "\"$1\" -c \"$2\"; exec \"$1\"".into(),
+                "\"$1\" -i -c \"$2\"; exec \"$1\"".into(),
                 "sh".into(),
-                shell.into(),
+                user_shell().into(),
                 line.into(),
             ];
             start_in_terminal(&args, Some(dir))?;

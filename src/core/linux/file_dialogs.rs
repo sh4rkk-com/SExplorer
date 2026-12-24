@@ -21,6 +21,7 @@ pub enum Question {
     Failed { path: PathBuf, reason: String },
     Message { title: String, text: String },
     CloseWhileBusy,
+    ChangeExtension { path: PathBuf },
     OpenWith { paths: Vec<PathBuf> },
     ShortcutTarget { dir: PathBuf },
 }
@@ -145,6 +146,7 @@ pub struct Operation {
     pub done_items: AtomicU64,
     pub current: Mutex<String>,
     pub cancel: Arc<AtomicBool>,
+    pub paused: AtomicBool,
 }
 
 impl Operation {
@@ -158,6 +160,7 @@ impl Operation {
             done_items: AtomicU64::new(0),
             current: Mutex::new(String::new()),
             cancel,
+            paused: AtomicBool::new(false),
         });
         if let Ok(mut list) = OPERATIONS.lock() {
             list.push(Arc::clone(&operation));
@@ -173,6 +176,14 @@ impl Operation {
 
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    /* False once the operation is to stop, also while it is paused. */
+    pub fn wait_while_paused(&self) -> bool {
+        while self.paused.load(Ordering::Relaxed) && !self.cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        !self.cancelled()
     }
 
     pub fn fraction(&self) -> f32 {

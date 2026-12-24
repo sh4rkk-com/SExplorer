@@ -3,12 +3,16 @@ use crate::core::icon_art::{self, Art, Kind};
 use crate::gui::icon_system::AppIcon;
 use crossbeam_channel::{Sender, unbounded};
 use eframe::egui;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 const LARGE: f32 = 48.0;
 const SMALL: f32 = 16.0;
+
+/* How long the look of a folder counts as current. */
+const FOLDER_CHECK_AFTER: Duration = Duration::from_secs(5);
 
 struct IconRequest {
     key: String,
@@ -26,7 +30,7 @@ enum Source {
 
 pub struct IconCache {
     textures: Arc<Mutex<HashMap<String, egui::TextureHandle>>>,
-    asked: Mutex<HashSet<String>>,
+    asked: Mutex<HashMap<String, (Source, u32)>>,
     sender: Sender<IconRequest>,
     ctx: egui::Context,
 }
@@ -49,7 +53,7 @@ impl IconCache {
         });
         Self {
             textures,
-            asked: Mutex::new(HashSet::new()),
+            asked: Mutex::new(HashMap::new()),
             sender,
             ctx,
         }
@@ -83,21 +87,31 @@ impl IconCache {
         if let Some(texture) = self.textures.lock().ok()?.get(&key) {
             return Some(texture.clone());
         }
-        if self.asked.lock().ok()?.insert(key.clone()) {
+        let mut asked = self.asked.lock().ok()?;
+        if !asked.contains_key(&key) {
+            asked.insert(key.clone(), (source.clone(), size));
             let _ = self.sender.send(IconRequest { key, source, size });
         }
         None
     }
 
-    /* The drawings never change; the icons of launchers may. */
+    /* The drawings never change; the icons of launchers may. What is on screen stays there
+    until its replacement is ready, so a refresh never blanks an icon. */
     pub fn invalidate_all(&self) {
-        if let Ok(mut asked) = self.asked.lock() {
-            asked.retain(|key| !key.starts_with("Launcher"));
+        if let Ok(asked) = self.asked.lock() {
+            for (key, (source, size)) in asked.iter() {
+                if matches!(source, Source::Launcher(_)) {
+                    let _ = self.sender.send(IconRequest {
+                        key: key.clone(),
+                        source: source.clone(),
+                        size: *size,
+                    });
+                }
+            }
         }
-        if let Ok(mut textures) = self.textures.lock() {
-            textures.retain(|key, _| !key.starts_with("Launcher"));
+        if let Ok(mut looks) = FOLDER_LOOKS.lock() {
+            looks.expire();
         }
-        forget_folders();
     }
 
     pub fn get_custom_folder_icon(&self, _path: &Path, _is_dir: bool) -> Option<AppIcon> {
@@ -195,12 +209,68 @@ fn known_folder(path: &Path) -> Option<Art> {
         .map(|(_, art)| *art)
 }
 
-/* Whether a folder holds something, remembered so that drawing never waits for a disk. */
-static FILLED: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
+/* Whether each folder holds something, remembered so that drawing never waits for a disk.
+An answer that has grown old is still shown while the folder is looked at again. */
+#[derive(Default)]
+struct FolderLooks {
+    known: HashMap<PathBuf, Look>,
+}
 
-fn forget_folders() {
-    if let Ok(mut filled) = FILLED.lock() {
-        *filled = None;
+struct Look {
+    filled: Option<bool>,
+    /* None: to be looked at again when it is next drawn. */
+    checked: Option<Instant>,
+}
+
+impl FolderLooks {
+    /* How to draw the folder, and whether to look into it. Most folders hold something, so
+    that is the guess for a new one. */
+    fn see(&mut self, path: &Path, now: Instant) -> (bool, bool) {
+        let look = self.known.entry(path.to_path_buf()).or_insert(Look {
+            filled: None,
+            checked: None,
+        });
+        let due = look
+            .checked
+            .is_none_or(|at| now.saturating_duration_since(at) >= FOLDER_CHECK_AFTER);
+        if due {
+            look.checked = Some(now);
+        }
+        (look.filled.unwrap_or(true), due)
+    }
+
+    /* True: the folder looks different from how it was drawn. */
+    fn learn(&mut self, path: PathBuf, filled: bool, now: Instant) -> bool {
+        let look = Look {
+            filled: Some(filled),
+            checked: Some(now),
+        };
+        let before = self.known.insert(path, look);
+        before.is_some_and(|before| before.filled.unwrap_or(true) != filled)
+    }
+
+    fn expire(&mut self) {
+        for look in self.known.values_mut() {
+            look.checked = None;
+        }
+    }
+}
+
+static FOLDER_LOOKS: LazyLock<Mutex<FolderLooks>> = LazyLock::new(Mutex::default);
+
+fn is_filled(path: &Path) -> bool {
+    match std::fs::read_dir(path) {
+        Ok(mut dir) => dir.next().is_some(),
+        /* Nobody can say it is empty. */
+        Err(err) => err.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+/* For the thread that lists a folder: its subfolders are known before they are drawn. */
+pub fn learn_folder(path: &Path) {
+    let filled = is_filled(path);
+    if let Ok(mut looks) = FOLDER_LOOKS.lock() {
+        looks.learn(path.to_path_buf(), filled, Instant::now());
     }
 }
 
@@ -208,36 +278,34 @@ fn folder_art(path: &Path) -> Art {
     if let Some(art) = known_folder(path) {
         return art;
     }
-    let Ok(mut cache) = FILLED.lock() else {
+    let Ok(mut looks) = FOLDER_LOOKS.lock() else {
         return Art::Folder;
     };
-    let cache = cache.get_or_insert_with(HashMap::new);
-    if let Some(&filled) = cache.get(path) {
-        return if filled { Art::FolderFull } else { Art::Folder };
+    let (filled, due) = looks.see(path, Instant::now());
+    drop(looks);
+    if due {
+        look_inside(path.to_path_buf());
     }
-    cache.insert(path.to_path_buf(), false);
-    let path = path.to_path_buf();
-    look_inside(path);
-    Art::Folder
+    if filled { Art::FolderFull } else { Art::Folder }
 }
 
 fn look_inside(path: PathBuf) {
-    static WORKER: std::sync::OnceLock<Sender<PathBuf>> = std::sync::OnceLock::new();
-    let worker = WORKER.get_or_init(|| {
+    static WORKER: LazyLock<Sender<PathBuf>> = LazyLock::new(|| {
         let (sender, paths) = unbounded::<PathBuf>();
         std::thread::spawn(move || {
             while let Ok(path) = paths.recv() {
-                let filled = std::fs::read_dir(&path).is_ok_and(|mut dir| dir.next().is_some());
-                if filled && let Ok(mut cache) = FILLED.lock() {
-                    cache.get_or_insert_with(HashMap::new).insert(path, true);
-                    drop(cache);
+                let filled = is_filled(&path);
+                let changed = FOLDER_LOOKS
+                    .lock()
+                    .is_ok_and(|mut looks| looks.learn(path, filled, Instant::now()));
+                if changed {
                     crate::gui::windows::windowsoverrides::request_animation_frame();
                 }
             }
         });
         sender
     });
-    let _ = worker.send(path);
+    let _ = WORKER.send(path);
 }
 
 fn source_for(path: &Path, is_dir: bool) -> Source {
@@ -257,6 +325,9 @@ fn source_for(path: &Path, is_dir: bool) -> Source {
         } else {
             Art::ThisPc
         });
+    }
+    if crate::core::launch::own_place_above(path).is_some() {
+        return Source::Art(Art::Network);
     }
     if is_dir {
         return Source::Art(place_art(path).unwrap_or_else(|| folder_art(path)));
@@ -290,3 +361,7 @@ pub fn icon_rgba_at_size(path: &Path, size: u32) -> Option<(Vec<u8>, u32, u32)> 
     }?;
     Some((rgba, size, size))
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/linux_icons.rs"]
+mod tests;

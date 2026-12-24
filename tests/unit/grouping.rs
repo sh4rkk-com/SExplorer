@@ -127,7 +127,7 @@ fn grouping_keeps_sort_inside_groups_and_hides_collapsed() {
 
 #[test]
 fn display_rows_interleave_headers() {
-    use super::{DisplayRow, GroupSpan, display_index, display_rows};
+    use super::{DisplayRow, GroupSpan, display_rows, header_row_height, row_span};
     let span = |label: &str, start, len| GroupSpan {
         label: label.into(),
         start,
@@ -146,9 +146,14 @@ fn display_rows_interleave_headers() {
             DisplayRow::Item(2)
         ]
     );
-    assert_eq!(display_index(&groups, 0), 1);
-    assert_eq!(display_index(&groups, 2), 4);
-    assert_eq!(display_index(&[], 5), 5);
+    let (first, second) = (header_row_height(0), header_row_height(1));
+    assert_eq!(row_span(&groups, 0, 20.0), 0.0..=first + 20.0);
+    assert_eq!(row_span(&groups, 1, 20.0), first + 20.0..=first + 40.0);
+    assert_eq!(
+        row_span(&groups, 2, 20.0),
+        first + 40.0..=first + 40.0 + second + 20.0
+    );
+    assert_eq!(row_span(&[], 5, 20.0), 100.0..=120.0);
 }
 
 #[test]

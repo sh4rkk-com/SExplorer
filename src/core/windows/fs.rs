@@ -1,6 +1,6 @@
 use super::*;
 use ntapi::ntioapi::{FILE_DIRECTORY_INFORMATION, IO_STATUS_BLOCK, NtQueryDirectoryFile};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -80,13 +80,13 @@ pub fn list_directory(
     path: &Path,
     date_style: DateStyle,
     time_format_24h: bool,
-    mut wanted: impl FnMut(&str, u32) -> bool,
+    mut wanted: impl FnMut(&OsStr, u32) -> bool,
     mut found: impl FnMut(FileItem),
     cancelled: impl Fn() -> bool,
-) {
+) -> std::io::Result<()> {
     let handle = match open_directory_handle(path) {
         Some(h) => h,
-        None => return,
+        None => return Err(std::io::Error::last_os_error()),
     };
 
     unsafe {
@@ -146,7 +146,7 @@ pub fn list_directory(
                     continue;
                 }
 
-                if !wanted(&name, entry.FileAttributes) {
+                if !wanted(&name_os, entry.FileAttributes) {
                     if entry.NextEntryOffset == 0 {
                         break;
                     }
@@ -212,6 +212,12 @@ pub fn list_directory(
 
         let _ = CloseHandle(handle);
     }
+    Ok(())
+}
+
+/* A drive has its own letter here, not a folder in another drive. */
+pub fn holds_only_drives(_path: &Path) -> bool {
+    false
 }
 
 // ⚡ Fast, accurate folder size calculation with progress updates.
@@ -436,4 +442,11 @@ fn recycle_original_directory_key() -> &'static PROPERTYKEY {
 
         key
     })
+}
+
+pub fn is_hidden_path(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0)
 }

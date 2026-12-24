@@ -139,6 +139,10 @@ pub fn draw_tab_content(
                         viewport_width,
                     );
                 } else {
+                    /* Both bars get a strip of their own, as in Explorer, so that they never
+                    lie on the last row or column. */
+                    let scroll = &mut ui.spacing_mut().scroll;
+                    scroll.floating_allocated_width = scroll.bar_width;
                     ScrollArea::horizontal()
                         .id_salt(("item_viewer_horizontal_scroll", tab_id))
                         .auto_shrink([false, false])

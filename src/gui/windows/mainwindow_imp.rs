@@ -3,17 +3,18 @@ use crate::core::fs::FileItem;
 use crate::core::fs::{MY_RECYCLE_BIN_PATH, parallel_directory_scan, scan_dir_async};
 use crate::core::i18n::I18n;
 use crate::core::indexer::{
-    DirectorySettingsSnapshot, WindowSizeMode, load_directory_settings, save_app_settings,
-    save_favorites, save_tags, save_theme_settings,
+    DirectorySettingsSnapshot, WindowSizeMode, load_directory_settings, load_tags,
+    save_app_settings, save_favorites, save_tags, save_theme_settings,
 };
 use crate::core::utils::files::resolve_shortcut_target;
 use crate::core::utils::paths::same_path;
 use crate::gui::MainWindow;
+use crate::gui::explorer_style as xs;
 use crate::gui::theme::{ThemeMode, ThemePalette, get_default_palette, set_palette};
 use crate::gui::utils::{
-    ClipboardFileRead, FileOpKind, FileOpProgress, SortColumn, SortKey, directory_child_paths,
-    file_op_async, is_clipboard_cut, read_clipboard_files, restore_paths_native,
-    selection_paths_after_paste, set_clipboard_files, show_copy_move_dialog, sort_files_by_keys,
+    ClipboardFileRead, FileOpKind, SortColumn, SortKey, directory_child_paths, file_op_async,
+    is_clipboard_cut, read_clipboard_files, restore_paths_native, selection_paths_after_paste,
+    set_clipboard_files, show_copy_move_dialog, sort_files_by_keys,
 };
 use crate::gui::windows::about::draw_about_window;
 use crate::gui::windows::containers::enums::{
@@ -21,7 +22,7 @@ use crate::gui::windows::containers::enums::{
 };
 use crate::gui::windows::containers::itemviewer_navbar::open_default_terminal;
 use crate::gui::windows::containers::structs::{
-    FavoriteItem, FileOpCompletion, FileOpState, FilterState, GalleryThumbnailSize,
+    Arrivals, FavoriteItem, FileOpCompletion, FileOpState, FilterState, GalleryThumbnailSize,
     ItemViewerColumnFitRequest, ItemViewerColumnState, ItemViewerDisplayMode,
     ItemViewerFolderSizeState, ItemViewerNavBarAction, RenameState, SidebarAction, SplitSide,
     TabState, TabView, TabsAction, TopbarAction,
@@ -31,8 +32,9 @@ use crate::gui::windows::enums::{SettingsAction, ThemeCustomizerAction};
 use crate::gui::windows::native_ops;
 use crate::gui::windows::settings::{HOTKEYS, draw_settings_window, hotkey_pressed};
 use crate::gui::windows::structs::{AppSettings, Navigation, ThemeCustomizer};
+use crate::gui::windows::tab_moves::{hand_off_tab, received_tab};
 use crate::gui::windows::updates::{draw_update_window, start_update_check};
-use crate::gui::windows::windowsoverrides::toggle_window_fullscreen;
+use crate::gui::windows::windowsoverrides::toggle_full_screen;
 use crate::gui::windows::windowsoverrides::{mark_clipboard_dirty, save_manual_window_size};
 use crossbeam_channel::Receiver;
 use crossbeam_channel::{Sender, unbounded};
@@ -42,6 +44,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/* How long opening a folder waits for all of it, how long one frame may spend on items
+that keep coming, and how often a list still being read is looked at. */
+const LISTING_PATIENCE: Duration = Duration::from_millis(40);
+const LISTING_SLICE: Duration = Duration::from_millis(4);
+const LISTING_POLL: Duration = Duration::from_millis(16);
 
 pub(crate) fn default_column_state(settings: &AppSettings) -> ItemViewerColumnState {
     ItemViewerColumnState::from_saved_orders(
@@ -232,20 +240,70 @@ pub(crate) fn merge_directory_settings(
 }
 
 /* Puts a finished re-listing of the same folder in place of the old one. Items
-that are gone leave the selection; positions are recomputed from the new order. */
+that are gone leave the selection; the view finds the rows in use again when it is drawn. */
 pub(crate) fn swap_in_relisted_files(view: &mut TabView, files: Vec<FileItem>) {
     let present: std::collections::HashSet<&Path> =
         files.iter().map(|f| f.path.as_path()).collect();
     view.explorer_state
         .selected_paths
         .retain(|path| present.contains(path.as_path()));
-    if view.explorer_state.selected_paths.is_empty() {
-        view.explorer_state.selection_anchor = None;
-        view.explorer_state.selection_focus = None;
-    }
     drop(present);
     view.files = files;
+    forget_positions(view);
+}
+
+/* Positions in a list mean nothing in the next one, which may be shorter. */
+fn forget_positions(view: &mut TabView) {
+    view.item_viewer_filter_state.cached_indices.clear();
     view.item_viewer_filter_state.dirty = true;
+}
+
+/* Keeps what is selected in the folder a view shows, for when the view comes back to it. */
+fn remember_selection(view: &mut TabView) {
+    /* Finding a selection again takes time with every item in it. */
+    const MOST: usize = 200;
+    let state = &mut view.explorer_state;
+    /* Left again before the list was there to select anything. */
+    if state.pending_selection_paths.is_some() && state.selected_paths.is_empty() {
+        return;
+    }
+    let Some(folder) = view.loaded_path.clone() else {
+        return;
+    };
+    if state.selected_paths.is_empty() || state.selected_paths.len() > MOST {
+        state.left_selections.remove(&folder);
+    } else {
+        let selected = state.selected_paths.iter().cloned().collect();
+        state.left_selections.insert(folder, selected);
+    }
+}
+
+/* Going up selects the folder one comes from; going back what was selected there before. */
+fn selection_on_return(view: &TabView, going_up: bool) -> Option<Vec<PathBuf>> {
+    let state = &view.explorer_state;
+    let folder = &view.nav.current;
+    let come_from = state
+        .navigation_history
+        .get(folder)
+        .map(|child| vec![child.clone()]);
+    if going_up {
+        return come_from;
+    }
+    state.left_selections.get(folder).cloned().or(come_from)
+}
+
+/* The part of a selection to come that a finished list can still fulfil. */
+fn settle_pending_selection(view: &mut TabView) {
+    if !view.is_settled() {
+        return;
+    }
+    let Some(mut pending) = view.explorer_state.pending_selection_paths.take() else {
+        return;
+    };
+    let present: std::collections::HashSet<&Path> =
+        view.shown_files().map(|file| file.path.as_path()).collect();
+    pending.retain(|path| present.contains(path.as_path()));
+    view.explorer_state.pending_selection_paths = Some(pending).filter(|paths| !paths.is_empty());
 }
 
 impl Drop for MainWindow {
@@ -253,6 +311,9 @@ impl Drop for MainWindow {
         self.cleanup_resources();
         #[cfg(not(windows))]
         {
+            if let Some(page) = &self.everything {
+                page.finish();
+            }
             crate::core::file_dialogs::set_has_window(false);
             crate::core::window_family::unregister_window();
             crate::core::utils::clipboard::hand_over_clipboard();
@@ -265,6 +326,14 @@ impl MainWindow {
 
     fn is_submitted_filename_valid(name: &str) -> bool {
         native_ops::is_valid_name(name)
+    }
+
+    /* Shows a place in the view that was used last. */
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn go_to_place(&mut self, path: PathBuf) {
+        if self.current_nav().current != path {
+            open_path_in_explorer(self, path);
+        }
     }
 
     pub fn current_nav(&self) -> &Navigation {
@@ -296,13 +365,15 @@ impl MainWindow {
             &current_settings,
         );
         self.active_tab = self.tabs.len() - 1;
+        self.focused_split = SplitSide::Primary;
         self.mark_tab_infos_dirty();
     }
 
     pub fn open_new_tab_in_background(&mut self, path: PathBuf) {
-        let active_tab = self.active_tab;
+        let (active_tab, focused_split) = (self.active_tab, self.focused_split);
         self.open_new_tab(path);
         self.active_tab = active_tab;
+        self.focused_split = focused_split;
     }
 
     pub fn open_startup_paths(&mut self, paths: &[PathBuf]) {
@@ -469,6 +540,9 @@ impl MainWindow {
         );
         self.saved_directory_settings = on_disk;
         crate::gui::windows::containers::grouping::reload_group_choices();
+        if let Some(tags) = load_tags() {
+            self.tags_state.adopt(tags);
+        }
     }
 
     pub(crate) fn save_app_settings_to_disk(&mut self) {
@@ -598,76 +672,62 @@ impl MainWindow {
         }
     }
 
-    // Polls the background file-operation worker, updates the progress window
-    // state, and on completion runs the operation's post-step and reloads.
+    // Polls the background file-operation workers and, once one is over, runs its
+    // post-step and reloads.
     pub fn handle_file_op_progress(&mut self, ctx: &egui::Context) {
-        enum Outcome {
-            Running,
-            Done {
-                cancelled: bool,
-                error: Option<String>,
-            },
+        let mut ended = Vec::new();
+        let mut running = std::mem::take(&mut self.earlier_file_ops);
+        running.extend(self.file_op.take());
+        for mut state in running {
+            match state.poll() {
+                Some(result) => ended.push((state, result)),
+                None => self.start_file_op(state),
+            }
         }
-
-        let outcome = if let Some(state) = self.file_op.as_mut() {
-            let mut finished = None;
-            while let Ok(msg) = state.rx.try_recv() {
-                match msg {
-                    FileOpProgress::Started => {}
-                    FileOpProgress::Progress { total, done } => {
-                        state.total = total;
-                        state.done = done;
-                    }
-                    FileOpProgress::Item { name } => state.current_item = name,
-                    FileOpProgress::Finished { cancelled, error } => {
-                        finished = Some((cancelled, error))
-                    }
+        for (state, (cancelled, error)) in ended {
+            if let Some(e) = error {
+                if cancelled {
+                    eprintln!("File operation cancelled: {}", e);
+                } else {
+                    eprintln!("File operation failed: {}", e);
+                    /* On Windows the shell has already told. */
+                    #[cfg(not(windows))]
+                    native_ops::tell("The operation could not be completed", &e);
                 }
             }
-            match finished {
-                Some((cancelled, error)) => Outcome::Done { cancelled, error },
-                None => Outcome::Running,
-            }
-        } else {
-            return;
-        };
-
-        match outcome {
-            Outcome::Done { cancelled, error } => {
-                let state = self.file_op.take().expect("file_op present");
-                if let Some(e) = error {
-                    if cancelled {
-                        eprintln!("File operation cancelled: {}", e);
-                    } else {
-                        eprintln!("File operation failed: {}", e);
-                        /* On Windows the shell has already told. */
-                        #[cfg(not(windows))]
-                        native_ops::tell("The operation could not be completed", &e.to_string());
-                    }
-                }
-                self.run_file_op_completion(state.completion);
-                ctx.request_repaint();
-            }
-            /* The shell draws progress; the worker's notify wakes the UI. */
-            Outcome::Running => {}
+            self.run_file_op_completion(state.completion, state.did);
+            ctx.request_repaint();
         }
+    }
+
+    /* As in Explorer, an operation does not wait for the one before it. */
+    fn start_file_op(&mut self, state: FileOpState) {
+        self.earlier_file_ops.extend(self.file_op.replace(state));
     }
 
     // Post-processing after a background file operation completes (UI thread).
     // Tag bookkeeping differs per operation; the view is always reloaded.
-    fn run_file_op_completion(&mut self, completion: FileOpCompletion) {
+    fn run_file_op_completion(
+        &mut self,
+        completion: FileOpCompletion,
+        did: Option<crate::core::undo::UndoOp>,
+    ) {
+        use crate::core::undo::UndoOp;
         match completion {
             FileOpCompletion::Delete { paths, recycled } => {
                 if recycled {
-                    let gone = crate::core::undo::recycled_paths(&paths, &|p: &Path| p.exists());
-                    self.undo_history
-                        .record(crate::core::undo::UndoOp::Recycled(gone));
+                    let record = did.unwrap_or_else(|| {
+                        UndoOp::Recycled(crate::core::undo::recycled_paths(&paths, &|p: &Path| {
+                            p.exists()
+                        }))
+                    });
+                    self.undo_history.record(record);
                 }
                 // Prune tags only for paths that are actually gone, so a partial
                 // delete or cancellation doesn't drop tags for surviving files.
                 let mut tags_changed = false;
                 for path in &paths {
-                    if !path.exists() {
+                    if std::fs::symlink_metadata(path).is_err() {
                         tags_changed |= self.tags_state.remove_path_prefix(path);
                     }
                 }
@@ -675,8 +735,36 @@ impl MainWindow {
                     self.persist_tags();
                 }
             }
+            FileOpCompletion::RenameAll { changes, steps } => {
+                let happened = steps
+                    .first()
+                    .is_some_and(|(from, to)| !from.exists() || to.exists());
+                if happened {
+                    self.undo_history
+                        .record(crate::core::undo::UndoOp::RenamedAll(steps));
+                    let mut tags_changed = false;
+                    for change in &changes {
+                        tags_changed |= self.tags_state.remap_path_prefix(&change.from, &change.to);
+                    }
+                    if tags_changed {
+                        self.persist_tags();
+                    }
+                    let side = self.focused_split;
+                    self.active_tab_mut()
+                        .view_mut(side)
+                        .explorer_state
+                        .pending_selection_paths =
+                        Some(changes.into_iter().map(|change| change.to).collect());
+                }
+            }
+            FileOpCompletion::Rename { original, current } => {
+                if did.is_some() {
+                    self.finish_rename(original, current);
+                }
+            }
             FileOpCompletion::Undo { op, redo } => {
-                let reversal = crate::core::undo::reversal_of(&op, |p| p.exists());
+                let reversal =
+                    did.unwrap_or_else(|| crate::core::undo::reversal_of(&op, |p| p.exists()));
                 self.undo_history.finish(reversal, redo);
             }
             FileOpCompletion::Paste {
@@ -685,23 +773,49 @@ impl MainWindow {
                 before_entries,
                 is_cut,
             } => {
-                let record = if is_cut {
-                    crate::core::undo::UndoOp::Moved(crate::core::undo::moved_pairs(
-                        &sources,
-                        &target_dir,
-                        |p| p.exists(),
-                    ))
-                } else {
-                    crate::core::undo::UndoOp::Created(crate::core::undo::created_entries(
-                        &directory_child_paths(&target_dir),
-                        &before_entries,
-                    ))
-                };
-                self.undo_history.record(record);
-                if is_cut && self.move_tagged_paths_to_dir(&sources, &target_dir) {
-                    self.persist_tags();
+                let record = did.unwrap_or_else(|| {
+                    if is_cut {
+                        UndoOp::Moved(crate::core::undo::moved_pairs(&sources, &target_dir, |p| {
+                            p.exists()
+                        }))
+                    } else {
+                        UndoOp::Created(crate::core::undo::created_entries(
+                            &directory_child_paths(&target_dir),
+                            &before_entries,
+                        ))
+                    }
+                });
+                let mut arrived: Vec<PathBuf> = Vec::new();
+                match &record {
+                    UndoOp::Moved(pairs) => {
+                        let mut tags_changed = false;
+                        for (from, to) in pairs {
+                            tags_changed |= self.tags_state.remap_path_prefix(from, to);
+                            arrived.push(to.clone());
+                        }
+                        if tags_changed {
+                            self.persist_tags();
+                        }
+                        /* What was cut is used up once it has been pasted. */
+                        if self.clipboard_is_cut
+                            && pairs
+                                .iter()
+                                .any(|(from, _)| self.clipboard_paths.contains(from))
+                        {
+                            crate::gui::utils::clear_clipboard_files(self.hwnd);
+                            mark_clipboard_dirty();
+                        }
+                    }
+                    UndoOp::Created(paths) => arrived.extend(paths.iter().cloned()),
+                    _ => {}
                 }
-                let pasted = selection_paths_after_paste(&target_dir, &before_entries, &sources);
+                self.undo_history.record(record);
+                arrived.retain(|path| path.parent().is_some_and(|dir| same_path(dir, &target_dir)));
+                let pasted = if arrived.is_empty() {
+                    selection_paths_after_paste(&target_dir, &before_entries, &sources)
+                } else {
+                    arrived
+                };
                 let into_current_folder = same_path(
                     &self.active_tab().view(self.focused_split).nav.current,
                     &target_dir,
@@ -798,13 +912,11 @@ impl MainWindow {
             .search
             .as_ref()
             .is_some_and(|running| running.request == search.request);
-        if again {
-            view.staged_files = Some(Vec::new());
-        } else {
+        view.arrivals = Arrivals::begin(again);
+        if !again {
             let query = crate::core::search::NameQuery::new(&search.request.query);
-            view.staged_files = None;
             view.files.retain(|file| query.matches(&file.name));
-            view.item_viewer_filter_state.dirty = true;
+            forget_positions(view);
         }
         view.search = Some(search);
         view.rx = Some(rx);
@@ -832,6 +944,7 @@ impl MainWindow {
             && self.active_tab().view(side).loaded_path.as_deref() == Some(current_path.as_path());
         if !in_place {
             self.sync_directory_settings();
+            remember_selection(self.active_tab_mut().view_mut(side));
         }
         let current_settings = self.settings_window.current_settings.clone();
 
@@ -847,21 +960,26 @@ impl MainWindow {
             view.pending_size_queue.clear();
             view.pending_size_set.clear();
             view.is_loading = false;
-            if in_place {
-                view.staged_files = Some(Vec::new());
-            } else {
-                view.staged_files = None;
+            view.arrivals = Arrivals::begin(in_place);
+            if !in_place {
                 apply_directory_settings_to_view(view, &current_settings);
                 view.files.clear();
                 view.explorer_state.selected_paths.clear();
                 view.explorer_state.selection_anchor = None;
                 view.explorer_state.selection_focus = None;
-                view.item_viewer_filter_state.dirty = true;
-                view.item_viewer_filter_state.cached_indices.clear();
+                forget_positions(view);
             }
         }
         if !in_place {
-            self.folder_sizes.clear();
+            /* The other half of a split view keeps the sizes it shows. */
+            let tab = &self.tabs[self.active_tab];
+            let other = match side {
+                SplitSide::Primary => tab.split_view.as_ref().map(|view| &view.nav.current),
+                SplitSide::Secondary => Some(&tab.primary_view.nav.current),
+            };
+            self.folder_sizes.retain(|path, _| {
+                other.is_some_and(|shown| path.parent() == Some(shown.as_path()))
+            });
             self.file_size_text_cache.clear();
             self.folder_size_text_cache.clear();
             self.drive_size_text_cache.clear();
@@ -904,25 +1022,21 @@ impl MainWindow {
             return;
         }
 
-        // Async directory listing
-        let (tx, rx) = unbounded();
-        scan_dir_async(
-            current_path.clone(),
-            tx,
-            self.settings_window.current_settings.date_style,
-            self.settings_window.current_settings.time_format_24h,
-        );
         let folder_scanning_enabled = self
             .settings_window
             .current_settings
             .folder_scanning_enabled;
         let shutdown = Arc::clone(&self.shutdown);
+        let (date_style, time_format_24h) = {
+            let settings = &self.settings_window.current_settings;
+            (settings.date_style, settings.time_format_24h)
+        };
         let view = self.active_tab_mut().view_mut(side);
         let (directory_change_tx, directory_change_rx) = unbounded();
         view.directory_watcher = match crate::core::fs::watch_directory(
             &current_path,
             directory_change_tx,
-            crate::gui::windows::windowsoverrides::request_repaint,
+            crate::gui::windows::windowsoverrides::request_animation_frame,
         ) {
             Ok(watcher) => Some(watcher),
             /* Home and the like are no folders. */
@@ -936,6 +1050,9 @@ impl MainWindow {
             }
         };
         view.directory_change_rx = Some(directory_change_rx);
+        /* Listed only once it is watched, or a change in between would go unnoticed. */
+        let (tx, rx) = unbounded();
+        scan_dir_async(current_path, tx, date_style, time_format_24h);
         view.rx = Some(rx);
         view.is_loading = true;
 
@@ -951,6 +1068,12 @@ impl MainWindow {
             view.size_threads =
                 calculate_folder_sizes_parallel(size_req_rx, size_done_tx, shutdown, num_threads);
         }
+
+        /* Nearly every folder is read in less time than one frame takes, so it replaces the
+        old one at once instead of flashing an empty list first. */
+        if !in_place {
+            self.take_in_listing(side, LISTING_PATIENCE);
+        }
     }
 
     // Reload visible directory views when an external process changes them.
@@ -959,8 +1082,18 @@ impl MainWindow {
     pub(crate) fn refresh_changed_directories(&mut self, ctx: &egui::Context) {
         let now = std::time::Instant::now();
         let mut changed_sides = Vec::new();
+        /* A drive that comes or goes covers or uncovers folders without another word. */
+        let drives_changed = crate::core::drives::consume_drive_list_dirty();
         for side in [SplitSide::Primary, SplitSide::Secondary] {
+            if side == SplitSide::Secondary && self.active_tab().split_view.is_none() {
+                continue;
+            }
             let view = self.active_tab_mut().view_mut(side);
+            let is_place = crate::core::launch::is_virtual_path(&view.nav.current);
+            if drives_changed && view.loaded_path.is_some() && (view.nav.is_root() || !is_place) {
+                changed_sides.push(side);
+                continue;
+            }
             if let Some(rx) = view.directory_change_rx.as_ref() {
                 // Drain the whole burst; each event only restarts the quiet period.
                 if rx.try_iter().count() > 0 {
@@ -975,6 +1108,16 @@ impl MainWindow {
         }
 
         for side in changed_sides {
+            let view = self.active_tab_mut().view_mut(side);
+            if let Some(place) = crate::core::fs::way_out(&view.nav.current) {
+                while view.nav.back.last() == Some(&place) {
+                    view.nav.back.pop();
+                }
+                view.nav.current = place;
+                view.search = None;
+                view.item_viewer_filter_state.query.clear();
+                self.mark_tab_infos_dirty();
+            }
             self.load_view(side);
         }
     }
@@ -992,7 +1135,7 @@ impl MainWindow {
     }
 
     pub fn create_new_folder(&mut self) {
-        if self.current_nav().is_root() || self.current_nav().is_recycle_bin() {
+        if crate::core::launch::is_virtual_path(&self.current_nav().current) {
             return;
         }
 
@@ -1053,7 +1196,7 @@ impl MainWindow {
     }
 
     pub fn create_shell_new_item(&mut self, entry: &crate::core::shell_settings::ShellNewEntry) {
-        if self.current_nav().is_root() || self.current_nav().is_recycle_bin() {
+        if crate::core::launch::is_virtual_path(&self.current_nav().current) {
             return;
         }
         let dir = self.current_nav().current.clone();
@@ -1062,7 +1205,7 @@ impl MainWindow {
     }
 
     pub fn create_new_of_type(&mut self, type_name: &str) {
-        if self.current_nav().is_root() || self.current_nav().is_recycle_bin() {
+        if crate::core::launch::is_virtual_path(&self.current_nav().current) {
             return;
         }
         let dir = self.current_nav().current.clone();
@@ -1112,9 +1255,6 @@ impl MainWindow {
     }
 
     fn reverse_last(&mut self, redo: bool) {
-        if self.file_op.is_some() {
-            return;
-        }
         let op = if redo {
             self.undo_history.take_redo()
         } else {
@@ -1128,13 +1268,7 @@ impl MainWindow {
         let notify: Arc<dyn Fn() + Send + Sync> =
             Arc::new(crate::gui::windows::windowsoverrides::request_animation_frame);
         crate::core::undo::undo_async(op.clone(), owner_hwnd, tx, notify);
-        self.file_op = Some(FileOpState {
-            rx,
-            completion: FileOpCompletion::Undo { op, redo },
-            total: 0,
-            done: 0,
-            current_item: String::new(),
-        });
+        self.start_file_op(FileOpState::new(rx, FileOpCompletion::Undo { op, redo }));
     }
 
     fn finish_new_item(&mut self, created: std::io::Result<Option<PathBuf>>, type_name: &str) {
@@ -1166,7 +1300,7 @@ impl MainWindow {
     }
 
     pub fn add_favorite(&mut self) {
-        if self.current_nav().is_root() || self.current_nav().is_recycle_bin() {
+        if crate::core::launch::is_virtual_path(&self.current_nav().current) {
             return;
         }
 
@@ -1215,24 +1349,29 @@ impl MainWindow {
         save_favorites('C', &items);
     }
 
-    pub fn persist_tags(&self) {
-        save_tags(&self.tags_state.to_snapshot());
+    pub fn persist_tags(&mut self) {
+        let saved = save_tags(self.tags_state.to_snapshot());
+        self.tags_state.adopt(saved);
     }
 
-    fn move_tagged_paths_to_dir(&mut self, sources: &[PathBuf], target_dir: &Path) -> bool {
-        let mut changed = false;
-
-        for source in sources {
-            if let Some(file_name) = source.file_name() {
-                let new_path = target_dir.join(file_name);
-                changed |= self.tags_state.remap_path_prefix(source, &new_path);
-            }
+    fn finish_rename(&mut self, original: PathBuf, current: PathBuf) {
+        // Queue the renamed file for auto-selection after refresh
+        let side = self.focused_split;
+        self.active_tab_mut()
+            .view_mut(side)
+            .explorer_state
+            .pending_selection_paths = Some(vec![current.clone()]);
+        if self.tags_state.remap_path_prefix(&original, &current) {
+            self.persist_tags();
         }
-
-        changed
+        self.undo_history
+            .record(crate::core::undo::UndoOp::Renamed { original, current });
     }
 
     pub fn handle_context_action(&mut self, action: ItemViewerContextAction) {
+        if changes_a_network_place(&action) {
+            return;
+        }
         match action {
             ItemViewerContextAction::Cut(paths) => {
                 if set_clipboard_files(self.hwnd, &paths, true) {
@@ -1300,6 +1439,15 @@ impl MainWindow {
                 self.tags_state.open_picker(paths);
             }
             ItemViewerContextAction::RenameRequest(path, new_name) => {
+                /* Not touched: neither a space at the end nor letters that could only be
+                shown as question marks are a reason to change the name. */
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy() == new_name)
+                {
+                    self.rename_state = None;
+                    return;
+                }
                 let trimmed = new_name.trim();
 
                 if trimmed.is_empty() {
@@ -1322,25 +1470,23 @@ impl MainWindow {
                     let target = parent.join(trimmed);
 
                     // Avoid no-op rename
+                    #[cfg(not(windows))]
+                    if path != target && native_ops::changes_type(&path, &target) {
+                        self.rename_state = None;
+                        let (tx, rx) = unbounded();
+                        native_ops::rename_when_agreed(path.clone(), target.clone(), tx);
+                        self.start_file_op(FileOpState::new(
+                            rx,
+                            FileOpCompletion::Rename {
+                                original: path,
+                                current: target,
+                            },
+                        ));
+                        return;
+                    }
                     if path != target {
                         match native_ops::rename_item(&path, trimmed) {
-                            Ok(()) => {
-                                self.undo_history
-                                    .record(crate::core::undo::UndoOp::Renamed {
-                                        original: path.clone(),
-                                        current: target.clone(),
-                                    });
-                                // Queue the renamed file for auto-selection after refresh
-                                let side = self.focused_split;
-                                self.active_tab_mut()
-                                    .view_mut(side)
-                                    .explorer_state
-                                    .pending_selection_paths = Some(vec![target.clone()]);
-
-                                if self.tags_state.remap_path_prefix(path.as_path(), &target) {
-                                    self.persist_tags();
-                                }
-                            }
+                            Ok(()) => self.finish_rename(path.clone(), target),
                             // Source vanished or shell refused: skip, the refresh below
                             // drops the stale entry.
                             Err(err) => eprintln!("Rename failed: {err}"),
@@ -1356,11 +1502,6 @@ impl MainWindow {
                 self.rename_state = None;
             }
             ItemViewerContextAction::Delete { paths, permanent } => {
-                // Ignore a second operation while one is already in flight.
-                if self.file_op.is_some() {
-                    return;
-                }
-
                 let allow_undo = !permanent && !self.current_nav().is_recycle_bin();
                 let (tx, rx) = unbounded();
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -1377,16 +1518,13 @@ impl MainWindow {
                     notify,
                 );
 
-                self.file_op = Some(FileOpState {
+                self.start_file_op(FileOpState::new(
                     rx,
-                    completion: FileOpCompletion::Delete {
+                    FileOpCompletion::Delete {
                         paths,
                         recycled: allow_undo,
                     },
-                    total: 0,
-                    done: 0,
-                    current_item: String::new(),
-                });
+                ));
             }
             ItemViewerContextAction::Properties(paths) => {
                 self.open_properties_multi(&paths);
@@ -1417,6 +1555,7 @@ impl MainWindow {
             .chain(tab.split_view.as_ref())
             .find(|view| view.drag_state.active && !view.drag_state.source_items.is_empty())
             .map(|view| view.drag_state.source_items.clone())
+            .or_else(|| self.dragdrop.as_ref()?.returned_files())
         else {
             return;
         };
@@ -1468,11 +1607,6 @@ impl MainWindow {
     }
 
     pub fn paste_clipboard_native(&mut self) {
-        // One file operation at a time.
-        if self.file_op.is_some() {
-            return;
-        }
-
         let paths = match read_clipboard_files() {
             ClipboardFileRead::Files(paths) if !paths.is_empty() => paths,
             _ => return,
@@ -1524,7 +1658,7 @@ impl MainWindow {
     }
 
     fn start_transfer(&mut self, paths: Vec<PathBuf>, target_dir: PathBuf, is_cut: bool) {
-        if self.file_op.is_some() || paths.is_empty() {
+        if paths.is_empty() {
             return;
         }
         let before_entries = directory_child_paths(&target_dir);
@@ -1547,18 +1681,15 @@ impl MainWindow {
         };
         file_op_async(kind, paths.clone(), owner_hwnd, tx, cancel, notify);
 
-        self.file_op = Some(FileOpState {
+        self.start_file_op(FileOpState::new(
             rx,
-            completion: FileOpCompletion::Paste {
+            FileOpCompletion::Paste {
                 sources: paths,
                 target_dir,
                 before_entries,
                 is_cut,
             },
-            total: 0,
-            done: 0,
-            current_item: String::new(),
-        });
+        ));
     }
 
     pub fn open_properties_multi(&self, paths: &[PathBuf]) {
@@ -1603,7 +1734,63 @@ impl MainWindow {
         }
     }
 
+    fn reload_shown_views(&mut self) {
+        self.load_view(SplitSide::Primary);
+        if self.active_tab().split_view.is_some() {
+            self.load_view(SplitSide::Secondary);
+        }
+    }
+
+    /* Folders with a view of their own keep it. */
+    fn use_default_columns(&mut self) {
+        let settings = &self.settings_window.current_settings;
+        for tab in &mut self.tabs {
+            for view in std::iter::once(&mut tab.primary_view).chain(tab.split_view.iter_mut()) {
+                let own = settings
+                    .directory_settings
+                    .iter()
+                    .any(|entry| same_path(&entry.directory, &view.nav.current));
+                if !own {
+                    view.column_state = default_column_state(settings);
+                }
+            }
+        }
+    }
+
+    fn save_full_path_choice(&self) {
+        let options = crate::core::indexer::ViewOptions {
+            full_path: xs::full_path_shown(),
+            ..crate::core::indexer::load_view_options().unwrap_or_else(|| {
+                crate::core::indexer::ViewOptions {
+                    compact: xs::compact_view(),
+                    ..Default::default()
+                }
+            })
+        };
+        if let Err(err) = crate::core::indexer::save_view_options(options) {
+            eprintln!("Could not save view options: {err}");
+        }
+    }
+
     pub fn handle_draw_settings_window(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        if !self.global_shortcuts_disabled(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
+        {
+            self.settings_window.open = true;
+        }
+        if !self.settings_window.open {
+            return;
+        }
+        let shown_with = |settings: &AppSettings| {
+            (
+                settings.show_hidden_files_folders,
+                settings.folder_scanning_enabled,
+                settings.date_style,
+                settings.time_format_24h,
+            )
+        };
+        let before = &self.settings_window.current_settings;
+        let (list_before, size_before) = (shown_with(before), before.window_size_mode.clone());
         if let Some(action) =
             draw_settings_window(ctx, &mut self.settings_window, &mut self.i18n, palette)
         {
@@ -1612,22 +1799,19 @@ impl MainWindow {
                     self.save_app_settings_to_disk();
                     self.mark_tab_infos_dirty();
 
+                    self.use_default_columns();
                     let settings = self.settings_window.current_settings.clone();
-                    for tab in &mut self.tabs {
-                        for view in
-                            std::iter::once(&mut tab.primary_view).chain(tab.split_view.iter_mut())
-                        {
-                            if !settings
-                                .directory_settings
-                                .iter()
-                                .any(|entry| same_path(&entry.directory, &view.nav.current))
-                            {
-                                view.column_state = default_column_state(&settings);
-                            }
-                        }
+
+                    if shown_with(&settings) != list_before {
+                        self.reload_shown_views();
                     }
 
-                    if let Some(hwnd) = self.hwnd {
+                    /* Only when it was changed here: the user may have sized the window by
+                    hand since. */
+                    if let Some(hwnd) = self
+                        .hwnd
+                        .filter(|_| settings.window_size_mode != size_before)
+                    {
                         match &self.settings_window.current_settings.window_size_mode {
                             WindowSizeMode::Custom { width, height } => {
                                 crate::gui::windows::windowsoverrides::set_window_size_keep_origin(
@@ -1647,12 +1831,33 @@ impl MainWindow {
                 }
                 SettingsAction::ResetToDefaults => {
                     self.settings_window.current_settings = Default::default();
+                    let language = self.settings_window.current_settings.language.clone();
+                    self.i18n.set_locale(&language);
+                    self.save_app_settings_to_disk();
+                    xs::set_full_path_shown(false);
+                    self.save_full_path_choice();
+                    self.mark_tab_infos_dirty();
+                    self.use_default_columns();
+                    self.reload_shown_views();
                     if let Some(hwnd) = self.hwnd {
                         crate::gui::windows::windowsoverrides::set_window_mode(
                             hwnd,
                             &self.settings_window.current_settings.window_size_mode,
                         );
                     }
+                }
+                SettingsAction::SaveViewOptions => self.save_full_path_choice(),
+                SettingsAction::CustomizeTheme => {
+                    self.settings_window.close();
+                    self.theme_customizer.open_on(self.theme);
+                }
+                SettingsAction::CheckForUpdates => {
+                    self.settings_window.close();
+                    start_update_check(&mut self.update_window);
+                }
+                SettingsAction::ShowAbout => {
+                    self.settings_window.close();
+                    self.about_window.open = true;
                 }
                 SettingsAction::ResetFavourites => {
                     self.sidebar_state.favorites = self.default_favorites();
@@ -1680,8 +1885,43 @@ impl MainWindow {
     }
 
     pub fn handle_draw_about_window(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
-        // TODO: Implement about window
-        draw_about_window(&mut self.i18n, ctx, &mut self.about_window, palette);
+        if let Some(url) = draw_about_window(&self.i18n, ctx, &mut self.about_window, palette) {
+            native_ops::open_url(url);
+        }
+    }
+
+    pub fn handle_draw_batch_rename(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        use crate::gui::windows::batch_rename::{BatchRenameAction, draw_batch_rename};
+        let dark = self.theme == ThemeMode::Dark;
+        let Some(window) = self.batch_rename.as_mut() else {
+            return;
+        };
+        let action = draw_batch_rename(ctx, window, &self.i18n, palette, dark);
+        if let Some(action) = action {
+            self.batch_rename = None;
+            if let BatchRenameAction::Rename(changes) = action {
+                self.rename_all(changes);
+            }
+        }
+    }
+
+    fn rename_all(&mut self, changes: Vec<crate::core::batch_rename::Change>) {
+        use crate::core::batch_rename::{perform, steps_for};
+        let steps = steps_for(&changes);
+        let (tx, rx) = unbounded();
+        let work = steps.clone();
+        std::thread::spawn(move || {
+            let error = perform(&work).err().map(|err| err.to_string());
+            let _ = tx.send(crate::gui::utils::FileOpProgress::Finished {
+                cancelled: false,
+                error,
+            });
+            crate::gui::windows::windowsoverrides::request_animation_frame();
+        });
+        self.start_file_op(FileOpState::new(
+            rx,
+            FileOpCompletion::RenameAll { changes, steps },
+        ));
     }
 
     pub fn handle_draw_update_window(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
@@ -1749,21 +1989,17 @@ impl MainWindow {
                 }
             }
             self.mark_tab_infos_dirty();
+            let side = self.focused_split;
+            let view = self.active_tab_mut().view_mut(side);
+            let selection = selection_on_return(view, matches!(action, ItemViewerNavAction::Up));
+            view.explorer_state.pending_selection_paths = selection;
             self.load_path();
 
-            // Restore selection for Back and Up actions
-            if matches!(action, ItemViewerNavAction::Back | ItemViewerNavAction::Up) {
-                let current_path = self.current_nav().current.clone();
-                let side = self.focused_split;
-                let explorer_state = &mut self.active_tab_mut().view_mut(side).explorer_state;
-                if let Some(last_visited) = explorer_state.navigation_history.get(&current_path) {
-                    explorer_state.navigation_selection = Some(last_visited.clone());
-                } else {
-                    explorer_state.navigation_selection = None;
-                }
-                explorer_state.selection_anchor = None;
-                explorer_state.selected_paths.clear();
-                explorer_state.selection_focus = None;
+            /* The tiles of This PC are there at once; lists select when they are complete. */
+            let view = self.active_tab_mut().view_mut(side);
+            if view.nav.is_root() {
+                let selection = view.explorer_state.pending_selection_paths.take();
+                view.explorer_state.selected_paths = selection.into_iter().flatten().collect();
             }
         } else {
             if let Some(path) = tabbar_action.as_ref().and_then(|t| t.nav_to.as_ref()) {
@@ -1796,6 +2032,12 @@ impl MainWindow {
             {
                 /* Only an explicit refresh re-reads icons, as in Explorer. */
                 self.icon_cache_needs_invalidation = true;
+                #[cfg(not(windows))]
+                if let Some(page) = &self.everything
+                    && crate::core::fs::is_everything(&self.current_nav().current)
+                {
+                    page.rebuild();
+                }
                 self.load_path();
             }
             if let Some(target_dir) = tabbar_action
@@ -1938,13 +2180,34 @@ impl MainWindow {
             }
             if let Some(id) = action.close {
                 if self.tabs.len() > 1 {
-                    if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
-                        self.remove_tab(idx);
-                    }
+                    self.close_tab(id);
                 } else {
                     /* The last tab takes the window with it, like the window's own X. */
                     self.request_window_close();
                 }
+            }
+            for id in action.close_many {
+                self.close_tab(id);
+            }
+            if let Some(id) = action.duplicate
+                && let Some(index) = self.tabs.iter().position(|t| t.id == id)
+            {
+                let copy = hand_off_tab(&self.tabs[index]);
+                let id = self.new_tab_id();
+                self.insert_tab(index + 1, received_tab(id, copy));
+            }
+            if let Some(id) = action.to_new_window
+                && self.tabs.len() > 1
+                && let Some(index) = self.tabs.iter().position(|t| t.id == id)
+            {
+                let tab = self.remove_tab(index);
+                crate::gui::windows::tab_moves::open_in_new_window(tab.primary_view.nav.current);
+            }
+            if action.reopen_closed
+                && let Some(closed) = self.closed_tabs.pop()
+            {
+                let id = self.new_tab_id();
+                self.insert_tab(self.active_tab + 1, received_tab(id, closed));
             }
             if let Some(path) = action.toggle_pin {
                 if self.settings_window.current_settings.remember_open_tabs {
@@ -2026,6 +2289,21 @@ impl MainWindow {
             if action.scroll_right {
                 self.tab_scroll_offset =
                     (self.tab_scroll_offset + 180.0).min(action.max_scroll_offset);
+            }
+        }
+    }
+
+    /* Closes one of several tabs and remembers it; the last one stays. */
+    fn close_tab(&mut self, id: u64) {
+        const REMEMBERED: usize = 25;
+        if self.tabs.len() < 2 {
+            return;
+        }
+        if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
+            let tab = self.remove_tab(index);
+            self.closed_tabs.push(hand_off_tab(&tab));
+            if self.closed_tabs.len() > REMEMBERED {
+                self.closed_tabs.remove(0);
             }
         }
     }
@@ -2139,6 +2417,14 @@ impl MainWindow {
             if let Some(context) = action.context {
                 self.handle_context_action(context);
             }
+            if action.open_settings {
+                self.settings_window.open = true;
+            }
+            if action.empty_recycle_bin {
+                self.run_context_command(
+                    crate::gui::windows::containers::explorer_chrome::ContextCommand::EmptyRecycleBin,
+                );
+            }
             if let Some(path) = action.open_new_window {
                 crate::gui::windows::tab_moves::open_in_new_window(path);
             }
@@ -2177,7 +2463,7 @@ impl MainWindow {
             }
 
             if action.customize_theme {
-                self.theme_customizer.open = true;
+                self.theme_customizer.open_on(self.theme);
             }
 
             if action.open_settings {
@@ -2219,7 +2505,61 @@ impl MainWindow {
         }
     }
 
-    fn global_shortcuts_disabled(&self, ctx: &egui::Context) -> bool {
+    fn dialog_is_open(&self) -> bool {
+        #[cfg(not(windows))]
+        if crate::core::file_dialogs::current().is_some() {
+            return true;
+        }
+        self.theme_customizer.open
+            || self.settings_window.open
+            || self.about_window.open
+            || self.update_window.open
+            || self.batch_rename.is_some()
+            || self.go_to.is_some()
+            || self.tags_state.picker.is_some()
+    }
+
+    pub(crate) fn key_owner(&self, ctx: &egui::Context) -> KeyOwner {
+        if self.dialog_is_open() {
+            KeyOwner::Dialog
+        } else if egui::Popup::is_any_open(ctx) || self.tags_state.delete_confirmation.is_some() {
+            /* Drawn together with the list, like the menus. */
+            KeyOwner::Menu
+        } else {
+            KeyOwner::Window
+        }
+    }
+
+    /* What waited for the list just drawn and did not come with it. */
+    pub(crate) fn forget_lost_waits(&mut self) {
+        let tab = self.active_tab_mut();
+        for view in std::iter::once(&mut tab.primary_view).chain(tab.split_view.as_mut()) {
+            settle_pending_selection(view);
+        }
+        self.forget_lost_rename();
+    }
+
+    /* A name being typed belongs to an item on screen. When the item is gone, because the
+    folder was left or something else removed it, so is the typing. */
+    fn forget_lost_rename(&mut self) {
+        let Some(path) = self.rename_state.as_ref().map(|state| &state.path) else {
+            return;
+        };
+        let tab = self.active_tab();
+        let mut views = std::iter::once(&tab.primary_view).chain(tab.split_view.as_ref());
+        let lost = views.all(|view| {
+            if crate::core::launch::is_virtual_path(&view.nav.current) {
+                /* Nothing on a page can be given another name. */
+                return true;
+            }
+            view.is_settled() && !view.shown_files().any(|file| &file.path == path)
+        });
+        if lost {
+            self.rename_state = None;
+        }
+    }
+
+    pub(crate) fn global_shortcuts_disabled(&self, ctx: &egui::Context) -> bool {
         let topbar_menu_open = ctx.memory(|mem| {
             mem.data
                 .get_temp::<bool>(egui::Id::new("topbar_hamburger_menu"))
@@ -2227,19 +2567,13 @@ impl MainWindow {
         });
 
         let active_tab = self.active_tab();
-        self.theme_customizer.open
-            || self.settings_window.open
-            || self.about_window.open
-            || self.update_window.open
-            || self.tags_state.picker.is_some()
-            || self.tags_state.delete_confirmation.is_some()
+        self.key_owner(ctx) != KeyOwner::Window
             || self
                 .rename_state
                 .as_ref()
                 .map(|state| state.validation_error_show)
                 .unwrap_or(false)
             || self.rename_state.is_some()
-            || ctx.egui_wants_keyboard_input()
             || self.sidebar_state.non_ntfs_popup_path.is_some()
             || active_tab
                 .primary_view
@@ -2255,17 +2589,45 @@ impl MainWindow {
             || !self.display_file_explorer
     }
 
+    /* No text is being typed, and no menu or question lies over the window. */
+    pub(crate) fn takes_shortcuts(&self, ctx: &egui::Context) -> bool {
+        #[cfg(not(windows))]
+        if crate::core::file_dialogs::current().is_some() {
+            return false;
+        }
+        !(self.global_shortcuts_disabled(ctx)
+            || ctx.egui_wants_keyboard_input()
+            || egui::Popup::is_any_open(ctx))
+    }
+
     fn enter_address_bar_edit_mode(&mut self) {
         let current_path = self.current_nav().current.clone();
         let side = self.focused_split;
         let view = self.active_tab_mut().view_mut(side);
 
         view.breadcrumb_path_editing = true;
-        view.breadcrumb_path_buffer = current_path.to_string_lossy().to_string();
+        view.breadcrumb_path_buffer =
+            crate::gui::windows::containers::explorer_chrome::editable_path(&current_path);
         view.breadcrumb_just_started_editing = false;
         view.breadcrumb_select_all_on_focus = true;
         view.breadcrumb_path_error = false;
         view.breadcrumb_path_error_animation_time = 0.0;
+    }
+
+    /* What is selected together with `path`, in the order the list shows it. */
+    fn selection_with(&self, path: &Path) -> Vec<PathBuf> {
+        let view = self.active_tab().view(self.focused_split);
+        let selected = &view.explorer_state.selected_paths;
+        if !selected.contains(path) {
+            return vec![path.to_path_buf()];
+        }
+        view.item_viewer_filter_state
+            .cached_indices
+            .iter()
+            .filter_map(|index| view.files.get(*index))
+            .filter(|item| selected.contains(&item.path))
+            .map(|item| item.path.clone())
+            .collect()
     }
 
     fn selected_path_for_rename(&self) -> Option<PathBuf> {
@@ -2299,104 +2661,115 @@ impl MainWindow {
         Some(paths)
     }
 
+    fn shortcut_pressed(&self, ctx: &egui::Context, index: usize) -> bool {
+        let binding = self
+            .settings_window
+            .current_settings
+            .hotkey_values
+            .get(index)
+            .map_or(HOTKEYS[index].0, String::as_str);
+        ctx.input(|input| hotkey_pressed(input, binding))
+    }
+
+    /* These work while something is typed too, such as in the search box. */
+    fn handle_tab_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+        const TABS: [usize; 7] = [5, 4, 23, 3, 2, 18, 19];
+        if let Some(index) = TABS.into_iter().find(|i| self.shortcut_pressed(ctx, *i)) {
+            self.run_command(ctx, index);
+            return true;
+        }
+        let Some(index) = tab_by_number(ctx, self.tabs.len()) else {
+            return false;
+        };
+        let action = TabsAction {
+            activate: Some(self.tabs[index].id),
+            ..Default::default()
+        };
+        self.handle_tabs_action(Some(action), None);
+        true
+    }
+
     pub fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        const GO_TO: usize = 26;
+        const OTHERS: [usize; 9] = [20, 21, 22, 6, 7, 0, 8, 9, 10];
+        if self.go_to.is_some() && self.shortcut_pressed(ctx, GO_TO) {
+            self.toggle_go_to(ctx);
+            return;
+        }
         if self.global_shortcuts_disabled(ctx) {
             return;
         }
-
-        let shortcuts = ctx.input(|input| {
-            let binding = |index: usize| {
-                self.settings_window
-                    .current_settings
-                    .hotkey_values
-                    .get(index)
-                    .map(String::as_str)
-                    .unwrap_or(HOTKEYS[index].0)
-            };
-            (
-                hotkey_pressed(input, binding(5)),
-                hotkey_pressed(input, binding(4)),
-                hotkey_pressed(input, binding(3)),
-                hotkey_pressed(input, binding(2)),
-                hotkey_pressed(input, binding(6)),
-                hotkey_pressed(input, binding(7)),
-                hotkey_pressed(input, binding(0)),
-                hotkey_pressed(input, binding(8)),
-                hotkey_pressed(input, binding(9)),
-                hotkey_pressed(input, binding(10)),
-            )
-        });
-
-        if shortcuts.0 {
-            self.activate_tab_relative(-1);
+        if self.shortcut_pressed(ctx, GO_TO) {
+            self.toggle_go_to(ctx);
             return;
         }
-
-        if shortcuts.1 {
-            self.activate_tab_relative(1);
+        if self.handle_tab_shortcuts(ctx) || ctx.egui_wants_keyboard_input() {
             return;
         }
-
-        if shortcuts.2 {
-            let action = TabsAction {
-                open_new: true,
-                ..Default::default()
-            };
-            self.handle_tabs_action(Some(action), None);
-            return;
+        if let Some(index) = OTHERS.into_iter().find(|i| self.shortcut_pressed(ctx, *i)) {
+            self.run_command(ctx, index);
         }
+    }
 
-        if shortcuts.3 {
-            let action = TabsAction {
-                close: Some(self.active_tab().id),
-                ..Default::default()
-            };
-            self.handle_tabs_action(Some(action), None);
-            return;
-        }
-
-        if shortcuts.4 {
-            self.create_new_folder();
-            return;
-        }
-
-        if shortcuts.5 {
-            self.load_path();
-            return;
-        }
-
-        if shortcuts.6 {
-            self.toggle_fullscreen();
-        }
-
-        if shortcuts.7 {
-            self.enter_address_bar_edit_mode();
-            return;
-        }
-
-        if shortcuts.8 {
-            if self.rename_state.is_none()
-                && !self
-                    .active_tab()
-                    .view(self.focused_split)
-                    .breadcrumb_path_editing
-                && let Some(path) = self.selected_path_for_rename()
-            {
-                let action = ItemViewerAction::StartEdit(path);
-                handle_pending_actions(Some(action), self);
+    /* Does what the shortcut at this place in the list stands for. */
+    pub(crate) fn run_command(&mut self, ctx: &egui::Context, index: usize) {
+        let active = self.active_tab().id;
+        let typing_a_path = self
+            .active_tab()
+            .view(self.focused_split)
+            .breadcrumb_path_editing;
+        let mut tabs = TabsAction::default();
+        match index {
+            0 => self.toggle_fullscreen(),
+            1 => {
+                let paths = self
+                    .selected_paths_for_properties()
+                    .unwrap_or_else(|| vec![self.current_nav().current.clone()]);
+                self.handle_context_action(ItemViewerContextAction::CopyPath(paths));
             }
-            return;
-        }
-
-        if shortcuts.9 {
-            if !self
-                .active_tab()
-                .view(self.focused_split)
-                .breadcrumb_path_editing
-                && let Some(paths) = self.selected_paths_for_properties()
-            {
-                self.open_properties_multi(&paths);
+            2 => tabs.close = Some(active),
+            3 => tabs.open_new = true,
+            4 => self.activate_tab_relative(1),
+            5 => self.activate_tab_relative(-1),
+            6 => self.create_new_folder(),
+            7 => self.load_path(),
+            8 => self.enter_address_bar_edit_mode(),
+            9 => {
+                if self.rename_state.is_none()
+                    && !typing_a_path
+                    && let Some(path) = self.selected_path_for_rename()
+                {
+                    handle_pending_actions(Some(ItemViewerAction::StartEdit(path)), self);
+                }
             }
+            10 => {
+                if !typing_a_path && let Some(paths) = self.selected_paths_for_properties() {
+                    self.open_properties_multi(&paths);
+                }
+            }
+            18 => tabs.reopen_closed = true,
+            19 => tabs.duplicate = Some(active),
+            20 => {
+                let folder = self.current_nav().current.clone();
+                crate::gui::windows::tab_moves::open_in_new_window(folder);
+            }
+            21 => {
+                let folder = self.current_nav().current.clone();
+                crate::gui::windows::containers::itemviewer_navbar::open_default_terminal(&folder);
+            }
+            22 => {
+                let settings = &mut self.settings_window.current_settings;
+                settings.show_hidden_files_folders = !settings.show_hidden_files_folders;
+                self.save_app_settings_to_disk();
+                self.reload_shown_views();
+            }
+            23 => self.toggle_split_for_active_tab(),
+            25 => self.settings_window.open = true,
+            26 => self.toggle_go_to(ctx),
+            _ => {}
+        }
+        if matches!(index, 2 | 3 | 18 | 19) {
+            self.handle_tabs_action(Some(tabs), None);
         }
     }
 
@@ -2417,7 +2790,7 @@ impl MainWindow {
 
     fn toggle_fullscreen(&mut self) {
         if let Some(hwnd) = self.hwnd {
-            toggle_window_fullscreen(hwnd);
+            toggle_full_screen(hwnd);
         }
     }
 
@@ -2495,115 +2868,177 @@ impl MainWindow {
             }
         }
 
-        if updated {
-            let sort_keys = self.active_tab().view(side).sort_keys.clone();
+        let sort_keys = self.active_tab().view(side).sort_keys.clone();
+        if updated && sort_keys.iter().any(|key| key.column == SortColumn::Size) {
             let tag_counts = self.tag_counts_for_sort_keys(&sort_keys);
-            sort_files_by_keys(
-                &mut self.active_tab_mut().view_mut(side).files,
-                &sort_keys,
-                &tag_counts,
-            );
+            let view = self.active_tab_mut().view_mut(side);
+            sort_files_by_keys(&mut view.files, &sort_keys, &tag_counts);
+            view.item_viewer_filter_state.dirty = true;
         }
         updated
     }
 
     pub fn handle_directory_batch_recieve(&mut self, ctx: &egui::Context) {
-        let mut any_updated = self.handle_directory_batch_recieve_for(SplitSide::Primary);
+        let mut any_updated = self.take_in_listing(SplitSide::Primary, Duration::ZERO);
         if self.active_tab().split_view.is_some() {
-            any_updated |= self.handle_directory_batch_recieve_for(SplitSide::Secondary);
+            any_updated |= self.take_in_listing(SplitSide::Secondary, Duration::ZERO);
         }
         if any_updated {
             ctx.request_repaint();
         }
+        let tab = self.active_tab();
+        let still_reading = tab.primary_view.rx.is_some()
+            || tab.split_view.as_ref().is_some_and(|v| v.rx.is_some());
+        if still_reading {
+            /* A folder's reader does not wake the window itself. */
+            ctx.request_repaint_after(LISTING_POLL);
+        }
     }
 
-    fn handle_directory_batch_recieve_for(&mut self, side: SplitSide) -> bool {
-        if self.active_tab().view(side).rx.is_none() {
-            return false;
-        }
-
-        let mut any_change = false;
-        let mut batch = Vec::with_capacity(128);
-        let mut disconnected = false;
-
-        {
-            let view = self.active_tab().view(side);
-            let rx = view.rx.as_ref().unwrap();
-            for _ in 0..128 {
-                match rx.try_recv() {
-                    Ok(item) => batch.push(item),
-                    Err(crossbeam_channel::TryRecvError::Empty) => break,
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
-
+    /* Collects what the folder's reader has found, waiting up to `patience` for the rest,
+    and puts it on screen when it is due. True when the list changed. */
+    fn take_in_listing(&mut self, side: SplitSide, patience: Duration) -> bool {
+        let begun = Instant::now();
         let view = self.active_tab().view(side);
-        if view.search.is_some() && view.staged_files.is_none() && !batch.is_empty() {
-            let shown: std::collections::HashSet<&Path> =
-                view.files.iter().map(|file| file.path.as_path()).collect();
-            batch.retain(|item| !shown.contains(item.path.as_path()));
-        }
-
-        if !batch.is_empty() {
-            let folder_scanning_enabled = self
-                .settings_window
-                .current_settings
-                .folder_scanning_enabled;
-            for item in batch.iter() {
-                if item.is_dir && folder_scanning_enabled {
-                    // Only set up folder size tracking if scanning is enabled
-                    self.folder_sizes.entry(item.path.clone()).or_insert(
-                        ItemViewerFolderSizeState {
-                            bytes: 0,
-                            done: false,
-                        },
-                    );
-                    let view = self.active_tab_mut().view_mut(side);
-                    if view.pending_size_set.insert(item.path.clone()) {
-                        view.pending_size_queue.push_back(item.path.clone());
-                    }
+        let Some(rx) = view.rx.as_ref() else {
+            return false;
+        };
+        let mut batch = Vec::new();
+        let mut finished = false;
+        while begun.elapsed() < patience.max(LISTING_SLICE) {
+            let left = patience.saturating_sub(begun.elapsed());
+            match rx.recv_timeout(left) {
+                Ok(item) => batch.push(item),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => break,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    finished = true;
+                    break;
                 }
             }
+        }
 
-            let view = self.active_tab_mut().view_mut(side);
-            if let Some(staged) = view.staged_files.as_mut() {
-                staged.extend(batch);
-            } else {
-                let sort_keys = view.sort_keys.clone();
-                let tag_counts = self.tag_counts_for_sort_keys(&sort_keys);
+        /* The places on the Network page are whole drives of other computers. */
+        let folder_scanning_enabled = self
+            .settings_window
+            .current_settings
+            .folder_scanning_enabled
+            && !crate::core::launch::is_virtual_path(&self.active_tab().view(side).nav.current);
+        if folder_scanning_enabled {
+            for item in batch.iter_mut().filter(|item| item.is_dir) {
+                let known = self.folder_sizes.entry(item.path.clone()).or_insert(
+                    ItemViewerFolderSizeState {
+                        bytes: 0,
+                        done: false,
+                    },
+                );
+                /* Listed again: it keeps its place in a list sorted by size. */
+                item.file_size = (known.bytes > 0).then_some(known.bytes);
                 let view = self.active_tab_mut().view_mut(side);
-                view.files.extend(batch);
-                sort_files_by_keys(&mut view.files, &sort_keys, &tag_counts);
-                any_change = true;
+                if view.pending_size_set.insert(item.path.clone()) {
+                    view.pending_size_queue.push_back(item.path.clone());
+                }
             }
         }
 
-        if disconnected {
-            let sort_keys = self.active_tab().view(side).sort_keys.clone();
-            let tag_counts = self.tag_counts_for_sort_keys(&sort_keys);
-            let view = self.active_tab_mut().view_mut(side);
+        let view = self.active_tab_mut().view_mut(side);
+        let due = view.arrivals.take_due(batch, finished, Instant::now());
+        if finished {
             view.rx = None;
             view.is_loading = false;
-            if let Some(mut staged) = view.staged_files.take() {
-                sort_files_by_keys(&mut staged, &sort_keys, &tag_counts);
-                swap_in_relisted_files(view, staged);
-            }
-            any_change = true;
         }
-
-        any_change
+        let Some(mut arrived) = due else {
+            return false;
+        };
+        let sort_keys = view.sort_keys.clone();
+        let tag_counts = self.tag_counts_for_sort_keys(&sort_keys);
+        let view = self.active_tab_mut().view_mut(side);
+        if view.arrivals.replaces() {
+            sort_files_by_keys(&mut arrived, &sort_keys, &tag_counts);
+            swap_in_relisted_files(view, arrived);
+            return true;
+        }
+        if view.search.is_some() {
+            let shown: std::collections::HashSet<&Path> =
+                view.files.iter().map(|file| file.path.as_path()).collect();
+            arrived.retain(|item| !shown.contains(item.path.as_path()));
+        }
+        let mut files = std::mem::take(&mut view.files);
+        files.extend(arrived);
+        sort_files_by_keys(&mut files, &sort_keys, &tag_counts);
+        swap_in_relisted_files(view, files);
+        true
     }
+}
+
+/* Ctrl+1 to Ctrl+8 are the first tabs and Ctrl+9 is the last one, as in browsers. */
+pub(crate) fn numbered_tab(number: usize, count: usize) -> Option<usize> {
+    match number {
+        9 => count.checked_sub(1),
+        number => number.checked_sub(1).filter(|index| *index < count),
+    }
+}
+
+/* Who the keyboard belongs to: whatever lies over the window comes first. */
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum KeyOwner {
+    Window,
+    Menu,
+    Dialog,
+}
+
+/* Takes out of a frame's input what the window under a dialog or an open menu must not see.
+The caller puts it back before the dialogs are drawn. */
+pub(crate) fn hold_back_keys(events: &mut Vec<egui::Event>, owner: KeyOwner) -> Vec<egui::Event> {
+    use egui::{Event, Key};
+    if owner == KeyOwner::Window {
+        return Vec::new();
+    }
+    let (held, kept) = std::mem::take(events)
+        .into_iter()
+        .partition(|event| match event {
+            Event::Key {
+                key: Key::Escape | Key::Enter | Key::Space,
+                ..
+            } => owner == KeyOwner::Dialog,
+            Event::Key { .. }
+            | Event::Text(_)
+            | Event::Copy
+            | Event::Cut
+            | Event::Paste(_)
+            | Event::Ime(_) => true,
+            _ => false,
+        });
+    *events = kept;
+    held
+}
+
+fn tab_by_number(ctx: &egui::Context, count: usize) -> Option<usize> {
+    use egui::Key;
+    let keys = [
+        Key::Num1,
+        Key::Num2,
+        Key::Num3,
+        Key::Num4,
+        Key::Num5,
+        Key::Num6,
+        Key::Num7,
+        Key::Num8,
+        Key::Num9,
+    ];
+    let number = ctx.input(|i| {
+        let only_ctrl = i.modifiers.ctrl && !i.modifiers.shift && !i.modifiers.alt;
+        only_ctrl
+            .then(|| keys.iter().position(|key| i.key_pressed(*key)))
+            .flatten()
+    })?;
+    numbered_tab(number + 1, count)
 }
 
 pub(crate) fn active_tab_after_close(active: usize, closed: usize, remaining: usize) -> usize {
     if closed < active {
         active - 1
     } else {
-        active.min(remaining - 1)
+        active.min(remaining.saturating_sub(1))
     }
 }
 // Index of the tab with `id`. Ids come from a cached list that can be stale,
@@ -2611,6 +3046,10 @@ pub(crate) fn active_tab_after_close(active: usize, closed: usize, remaining: us
 fn tab_index_for_id(mut tab_ids: impl Iterator<Item = u64>, id: u64) -> Option<usize> {
     tab_ids.position(|t| t == id)
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/window_state.rs"]
+mod window_state_tests;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/tabs_and_shell.rs"]
@@ -2716,7 +3155,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                     (new_order, is_drive_view, is_recycle_bin_view, snapshot)
                 };
 
-                if let Some(order) = new_order {
+                if let (Some(order), Some(snapshot)) = (new_order, snapshot) {
                     explorer.apply_item_viewer_column_order(
                         side,
                         is_drive_view,
@@ -2725,7 +3164,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                     );
                     let _ = persist_directory_settings_snapshot(
                         &mut explorer.settings_window.current_settings,
-                        snapshot.expect("changed column visibility must have a snapshot"),
+                        snapshot,
                     );
                     explorer.save_app_settings_to_disk();
                 }
@@ -2921,10 +3360,8 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
             ItemViewerAction::Select(path) => {
                 let idx = {
                     let view = explorer.active_tab().view(explorer.focused_split);
-                    view.item_viewer_filter_state
-                        .cached_indices
-                        .iter()
-                        .position(|&i| view.files[i].path == path)
+                    view.shown_files()
+                        .position(|file| file.path == path)
                         .or_else(|| view.files.iter().position(|f| f.path == path))
                 };
 
@@ -2948,11 +3385,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
             ItemViewerAction::SelectAll => {
                 let selected: Vec<PathBuf> = {
                     let view = explorer.active_tab().view(explorer.focused_split);
-                    view.item_viewer_filter_state
-                        .cached_indices
-                        .iter()
-                        .map(|&idx| view.files[idx].path.clone())
-                        .collect()
+                    view.shown_files().map(|file| file.path.clone()).collect()
                 };
                 let side = explorer.focused_split;
                 let view = explorer.active_tab_mut().view_mut(side);
@@ -2964,12 +3397,8 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
             ItemViewerAction::InvertSelection => {
                 let side = explorer.focused_split;
                 let view = explorer.active_tab_mut().view_mut(side);
-                let visible: Vec<PathBuf> = view
-                    .item_viewer_filter_state
-                    .cached_indices
-                    .iter()
-                    .map(|&idx| view.files[idx].path.clone())
-                    .collect();
+                let visible: Vec<PathBuf> =
+                    view.shown_files().map(|file| file.path.clone()).collect();
                 let selected = &mut view.explorer_state.selected_paths;
                 for path in visible {
                     if !selected.remove(&path) {
@@ -2987,68 +3416,12 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                     .clear();
             }
             ItemViewerAction::RangeSelect(paths) => {
-                // Set selection_focus to the edge of the range that is farthest from the anchor
-                let new_focus = {
-                    let view = explorer.active_tab().view(explorer.focused_split);
-                    if let Some(anchor_idx) = view.explorer_state.selection_anchor {
-                        if let (Some(first_path), Some(last_path)) = (paths.first(), paths.last()) {
-                            // Check if we're in a filtered view
-                            let is_filtered = (view.item_viewer_filter_state.active
-                                && !view.item_viewer_filter_state.query.is_empty())
-                                || view.item_viewer_filter_state.cached_indices.len()
-                                    != view.files.len();
-
-                            let (first_idx, last_idx) = if is_filtered {
-                                // Use filtered indices
-                                (
-                                    view.item_viewer_filter_state
-                                        .cached_indices
-                                        .iter()
-                                        .position(|&i| &view.files[i].path == first_path)
-                                        .unwrap_or(anchor_idx),
-                                    view.item_viewer_filter_state
-                                        .cached_indices
-                                        .iter()
-                                        .position(|&i| &view.files[i].path == last_path)
-                                        .unwrap_or(anchor_idx),
-                                )
-                            } else {
-                                // Use original file indices (unfiltered view)
-                                (
-                                    view.files
-                                        .iter()
-                                        .position(|f| &f.path == first_path)
-                                        .unwrap_or(anchor_idx),
-                                    view.files
-                                        .iter()
-                                        .position(|f| &f.path == last_path)
-                                        .unwrap_or(anchor_idx),
-                                )
-                            };
-
-                            // If moving down, focus the last item; if moving up, focus the first item
-                            Some(if anchor_idx <= first_idx {
-                                last_idx // moved down
-                            } else {
-                                first_idx // moved up
-                            })
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-
                 // Clear current selection and add all range-selected files
                 let side = explorer.focused_split;
                 let view = explorer.active_tab_mut().view_mut(side);
                 view.explorer_state.selected_paths.clear();
                 for path in &paths {
                     view.explorer_state.selected_paths.insert(path.clone());
-                }
-                if let Some(focus) = new_focus {
-                    view.explorer_state.selection_focus = Some(focus);
                 }
             }
             ItemViewerAction::Open(path) => {
@@ -3081,6 +3454,13 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
             }
             ItemViewerAction::Context(action) => {
                 explorer.handle_context_action(action);
+            }
+            ItemViewerAction::StartEdit(path)
+                if crate::core::launch::own_place_above(&path).is_some() => {}
+            ItemViewerAction::StartEdit(path) if explorer.selection_with(&path).len() > 1 => {
+                explorer.batch_rename = Some(crate::gui::windows::batch_rename::BatchRename::new(
+                    &explorer.selection_with(&path),
+                ));
             }
             ItemViewerAction::StartEdit(path) => {
                 let name = path
@@ -3164,6 +3544,21 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
     }
 }
 
+/* Shares and computers on the Network page stand for all that is in them; a slip of the
+finger there must not delete or move it. */
+pub(crate) fn changes_a_network_place(action: &ItemViewerContextAction) -> bool {
+    let paths = match action {
+        ItemViewerContextAction::Delete { paths, .. } | ItemViewerContextAction::Cut(paths) => {
+            paths.as_slice()
+        }
+        ItemViewerContextAction::RenameRequest(path, _) => std::slice::from_ref(path),
+        _ => return false,
+    };
+    paths
+        .iter()
+        .any(|path| crate::core::launch::own_place_above(path).is_some())
+}
+
 /* The dragged rows can disappear as soon as the drop runs, so every view's drag state
 is cleared first: a stale release must not queue the same paths twice. */
 fn clear_drag_states(explorer: &mut MainWindow) {
@@ -3209,8 +3604,8 @@ fn open_path_in_explorer(explorer: &mut MainWindow, path: PathBuf) {
 }
 
 fn open_file_locations_in_explorer(explorer: &mut MainWindow, paths: Vec<PathBuf>) {
-    let mut locations: std::collections::HashMap<PathBuf, Vec<PathBuf>> =
-        std::collections::HashMap::new();
+    /* In the order the items are given, so the tabs come in an order one expects. */
+    let mut locations: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
 
     for path in paths {
         let Some(target) = resolve_shortcut_target(&path) else {
@@ -3223,10 +3618,11 @@ fn open_file_locations_in_explorer(explorer: &mut MainWindow, paths: Vec<PathBuf
             continue;
         };
 
-        locations
-            .entry(parent.to_path_buf())
-            .or_default()
-            .push(target);
+        let parent = parent.to_path_buf();
+        match locations.iter_mut().find(|(folder, _)| *folder == parent) {
+            Some((_, targets)) => targets.push(target),
+            None => locations.push((parent, vec![target])),
+        }
     }
 
     for (index, (folder, targets)) in locations.into_iter().enumerate() {
@@ -3314,51 +3710,6 @@ pub fn handle_draw_customizetheme_window(
 
                 if mode == current_mode {
                     *theme_dirty = true;
-                }
-            }
-            ThemeCustomizerAction::ExportTheme(mode) => {
-                let palette_to_export = match mode {
-                    ThemeMode::Dark => &theme_customizer.dark_palette,
-                    ThemeMode::Light => &theme_customizer.light_palette,
-                };
-
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Theme JSON", &["json"])
-                    .set_file_name(match mode {
-                        ThemeMode::Dark => "eden_theme_dark.json",
-                        ThemeMode::Light => "eden_theme_light.json",
-                    })
-                    .save_file()
-                {
-                    if let Ok(json) = serde_json::to_string_pretty(palette_to_export) {
-                        let _ = std::fs::write(path, json);
-                    }
-                }
-            }
-            ThemeCustomizerAction::ImportTheme(mode) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Theme JSON", &["json"])
-                    .pick_file()
-                {
-                    if let Ok(json) = std::fs::read_to_string(path) {
-                        if let Ok(imported) = serde_json::from_str::<ThemePalette>(&json) {
-                            match mode {
-                                ThemeMode::Dark => theme_customizer.dark_palette = imported.clone(),
-                                ThemeMode::Light => {
-                                    theme_customizer.light_palette = imported.clone()
-                                }
-                            }
-                            set_palette(mode, imported);
-                            save_theme_settings(
-                                &theme_customizer.light_palette,
-                                &theme_customizer.dark_palette,
-                            );
-
-                            if mode == current_mode {
-                                *theme_dirty = true;
-                            }
-                        }
-                    }
                 }
             }
         }

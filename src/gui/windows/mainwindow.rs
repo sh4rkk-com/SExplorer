@@ -17,6 +17,7 @@ use crate::gui::theme::{
 use crate::gui::utils::{SortColumn, sort_files_by_keys};
 use crate::gui::windows::containers::enums::ItemViewerAction;
 use crate::gui::windows::containers::enums::ItemViewerContextAction;
+use crate::gui::windows::containers::enums::ItemViewerNavAction;
 use crate::gui::windows::containers::explorer::draw_tab_content;
 use crate::gui::windows::containers::explorer_chrome::{
     CommandBarOut, NavPaneDrag, NavPaneState, NavRowState, draw_command_bar, draw_nav_pane,
@@ -34,7 +35,7 @@ use crate::gui::windows::containers::tags::{
 };
 use crate::gui::windows::mainwindow_imp::{
     apply_directory_settings_to_view, font_needs_reload, handle_draw_customizetheme_window,
-    handle_pending_actions,
+    handle_pending_actions, hold_back_keys,
 };
 use crate::gui::windows::structs::{
     AboutWindow, AppSettings, Navigation, SettingsWindow, SidebarState, ThemeCustomizer,
@@ -78,6 +79,8 @@ pub struct MainWindow {
     pub(crate) theme_customizer: ThemeCustomizer,
     pub(crate) settings_window: SettingsWindow,
     pub(crate) about_window: AboutWindow,
+    pub(crate) go_to: Option<crate::gui::windows::go_to::GoTo>,
+    pub(crate) batch_rename: Option<crate::gui::windows::batch_rename::BatchRename>,
     pub(crate) update_window: UpdateWindow,
     pub(crate) dropped_files: Vec<PathBuf>,
     pub(crate) external_drag_to_internal_hover: bool,
@@ -103,6 +106,8 @@ pub struct MainWindow {
     pub(crate) pane_pictures: ThumbnailService,
     pub(crate) tags_state: TagsState,
     pub(crate) file_op: Option<FileOpState>,
+    /* Those that were still running when `file_op` was started. */
+    pub(crate) earlier_file_ops: Vec<FileOpState>,
     pub(crate) undo_history: crate::core::undo::UndoHistory,
     pub(crate) ole_drag_countdown: Option<u8>,
     pub(crate) clipboard_paths: Vec<PathBuf>,
@@ -123,6 +128,11 @@ pub struct MainWindow {
     // Misc. Variables
     pub(crate) icon_cache: Option<IconCache>,
     pub(crate) icon_cache_needs_invalidation: bool,
+    /* Newest last, each with its back and forward history. */
+    pub(crate) closed_tabs: Vec<crate::core::window_family::TabHandoff>,
+    /* Made when it is first opened: it holds the names of all files in memory. */
+    #[cfg(not(windows))]
+    pub(crate) everything: Option<crate::gui::windows::everything::EverythingPage>,
 
     // i18n
     pub(crate) i18n: I18n,
@@ -203,11 +213,7 @@ impl Default for MainWindow {
             item_viewer_drive_column_sizes,
             recycle_bin_column_sizes,
             directory_settings,
-            hotkey_values: if hotkey_values.len() == crate::gui::windows::settings::HOTKEYS.len() {
-                hotkey_values
-            } else {
-                crate::gui::windows::settings::default_hotkey_values()
-            },
+            hotkey_values: crate::gui::windows::settings::complete_hotkey_values(hotkey_values),
         };
 
         let system_locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
@@ -298,6 +304,9 @@ impl Default for MainWindow {
             dragdrop: None,
             icon_cache: None,
             icon_cache_needs_invalidation: false,
+            closed_tabs: Vec::new(),
+            #[cfg(not(windows))]
+            everything: None,
 
             file_type_cache: HashMap::new(),
             pane_pictures: ThumbnailService::for_pane(),
@@ -305,11 +314,14 @@ impl Default for MainWindow {
                 .map(TagsState::from_snapshot)
                 .unwrap_or_default(),
             file_op: None,
+            earlier_file_ops: Vec::new(),
             undo_history: Default::default(),
             ole_drag_countdown: None,
             theme_customizer: Default::default(),
             settings_window: Default::default(),
             about_window: Default::default(),
+            batch_rename: None,
+            go_to: None,
             update_window: Default::default(),
             dropped_files: Vec::new(), // Files dropped from external drag and drop
             external_drag_to_internal_hover: false, // Whether external drag is hovering over the item viewer
@@ -431,6 +443,19 @@ impl MainWindow {
             set_window_position(hwnd, bounds.x, bounds.y);
             return;
         }
+        #[cfg(not(windows))]
+        native::place_new_window(
+            hwnd,
+            &self.settings_window.current_settings.window_size_mode,
+            load_window_position_on_start(),
+            self.opens_maximized(),
+        );
+        #[cfg(windows)]
+        self.place_window_in_steps(hwnd);
+    }
+
+    #[cfg(windows)]
+    fn place_window_in_steps(&self, hwnd: HWND) {
         if self.opens_maximized() {
             return;
         }
@@ -552,6 +577,73 @@ impl MainWindow {
 
 #[cfg(not(windows))]
 impl MainWindow {
+    fn draw_everything(
+        &mut self,
+        ui: &mut egui::Ui,
+        icon_cache: &IconCache,
+        is_focused: bool,
+    ) -> Option<ItemViewerAction> {
+        use crate::gui::windows::everything::{EverythingPage, Wish};
+        let takes_keys = is_focused
+            && !self.settings_window.open
+            && !self.theme_customizer.open
+            && !self.about_window.open
+            && !self.update_window.open;
+        let settings = &self.settings_window.current_settings;
+        let page = self
+            .everything
+            .get_or_insert_with(|| EverythingPage::new(ui.ctx(), String::new()));
+        page.set_dates(settings.date_style, settings.time_format_24h);
+        let colors = xs::colors(self.theme == ThemeMode::Dark);
+        let rect = ui.max_rect();
+        let mut action = None;
+        let mut folders = Vec::new();
+        for wish in page.draw(ui, rect, &colors, icon_cache, self.hwnd, takes_keys) {
+            match wish {
+                Wish::OpenFolder(path) => folders.push(path),
+                Wish::Show(path) => action = Some(ItemViewerAction::OpenFileLocation(vec![path])),
+                Wish::Drag(paths) => {
+                    if let Some(backend) = self.dragdrop.as_ref() {
+                        native::set_moving_only_tab(false);
+                        backend.begin_file_drag(&paths);
+                    }
+                }
+                Wish::Close => {}
+            }
+        }
+        /* One folder opens here; the others of a selection get tabs of their own. */
+        let mut folders = folders.into_iter();
+        if let Some(first) = folders.next() {
+            action = Some(ItemViewerAction::Open(first));
+        }
+        for path in folders {
+            self.open_new_tab_in_background(path);
+        }
+        action
+    }
+
+    /* A network address that was opened has become a folder: go on to it. */
+    fn follow_network_arrivals(&mut self) {
+        for (address, folder) in crate::core::network::take_arrivals() {
+            for index in 0..self.tabs.len() {
+                for side in [SplitSide::Primary, SplitSide::Secondary] {
+                    if side == SplitSide::Secondary && self.tabs[index].split_view.is_none() {
+                        continue;
+                    }
+                    let view = self.tabs[index].view_mut(side);
+                    if view.nav.current != address {
+                        continue;
+                    }
+                    view.nav.current = folder.clone();
+                    self.mark_tab_infos_dirty();
+                    if index == self.active_tab {
+                        self.load_view(side);
+                    }
+                }
+            }
+        }
+    }
+
     /* Opened on the folder an item lies in, with the item selected. */
     pub fn showing(mut self, item: &std::path::Path) -> Self {
         let Some(dir) = item.parent() else {
@@ -591,12 +683,18 @@ impl eframe::App for MainWindow {
         #[cfg(not(windows))]
         {
             native::filter_input(_ctx, raw_input);
+            crate::gui::windows::file_dialogs::keep_back_buttons(raw_input);
+            crate::gui::windows::dragdrop::tell_pointer(raw_input);
             crate::gui::windows::containers::itemviewer_helper::add_paste_press(raw_input);
         }
         if crate::gui::windows::windowsoverrides::take_paste_press() {
             raw_input
                 .events
                 .push(crate::gui::windows::containers::itemviewer_helper::paste_event());
+        }
+        if self.takes_shortcuts(_ctx) {
+            let own = &self.settings_window.current_settings.hotkey_values;
+            crate::gui::windows::settings::follow_hotkeys(raw_input, own);
         }
     }
 
@@ -626,13 +724,19 @@ impl eframe::App for MainWindow {
         #[cfg(not(windows))]
         {
             self.watch_close(ctx);
-            if ctx.input_mut(|i| {
-                i.consume_key(
-                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                    egui::Key::F,
-                )
-            }) {
-                crate::core::window_family::open_everything();
+            self.follow_network_arrivals();
+            if !self.global_shortcuts_disabled(ctx)
+                && ctx.input_mut(|i| {
+                    i.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::F,
+                    )
+                })
+            {
+                self.go_to_place(PathBuf::from(crate::core::fs::EVERYTHING_PATH));
+                if let Some(page) = &mut self.everything {
+                    page.focus_search();
+                }
             }
         }
         if self.background_start == Some(true) {
@@ -651,7 +755,16 @@ impl eframe::App for MainWindow {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // The watcher thread wakes the UI on each event; no idle heartbeat.
         self.refresh_changed_directories(ui.ctx());
+        #[cfg(not(windows))]
+        if let Some(page) = &self.everything {
+            let tab = self.active_tab();
+            let mut views = std::iter::once(&tab.primary_view).chain(&tab.split_view);
+            page.set_in_view(views.any(|view| crate::core::fs::is_everything(&view.nav.current)));
+        }
         self.update_searches(ui.ctx());
+        /* Before anything is drawn: what a click or key chooses this frame then refers to
+        the same list as the action that follows from it. */
+        self.handle_directory_batch_recieve(ui.ctx());
         xs::set_window_focused(ui.ctx().input(|i| i.viewport().focused.unwrap_or(true)));
 
         if crate::gui::windows::windowsoverrides::consume_system_theme_changed() {
@@ -662,6 +775,8 @@ impl eframe::App for MainWindow {
             }
         }
         let palette = get_palette(self.theme);
+        #[cfg(not(windows))]
+        crate::gui::windows::file_dialogs::draw(ui.ctx());
 
         if self.hwnd.is_none() {
             if let Some(hwnd) = crate::gui::windows::windowsoverrides::get_hwnd_from_frame(frame) {
@@ -801,6 +916,11 @@ impl eframe::App for MainWindow {
             self.icon_cache_needs_invalidation = false;
         }
 
+        let key_owner = self.key_owner(ui.ctx());
+        let held_keys = ui
+            .ctx()
+            .input_mut(|i| hold_back_keys(&mut i.events, key_owner));
+
         // Main layout: sidebar + tabs column
         let mut topbar_action = None;
         let mut sidebar_action: Option<SidebarAction> = None;
@@ -909,6 +1029,7 @@ impl eframe::App for MainWindow {
                     self.hwnd,
                     drag_pointer,
                     self.incoming_tab_x(ui.ctx()),
+                    !self.closed_tabs.is_empty(),
                 ));
 
                 // ---- Navigation row (acts on the focused view) ----
@@ -1172,13 +1293,38 @@ impl eframe::App for MainWindow {
                 });
 
                 // ---- Status bar ----
-                status_mode = draw_status_bar(
-                    ui,
-                    status_rect,
-                    self.tabs[self.active_tab].view(focused_side),
-                    &xc,
-                );
+                let view = self.tabs[self.active_tab].view(focused_side);
+                #[cfg(not(windows))]
+                let page = self
+                    .everything
+                    .as_ref()
+                    .filter(|_| crate::core::fs::is_everything(&view.nav.current));
+                #[cfg(not(windows))]
+                if let Some(page) = page {
+                    page.draw_status(ui, status_rect, &xc);
+                    return;
+                }
+                status_mode = draw_status_bar(ui, status_rect, view, &xc);
             });
+
+        /* Explorer's other key for Back works on every page, but never while typing. */
+        let goes_back = self.rename_state.is_none()
+            && !ui.ctx().text_edit_focused()
+            && ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace));
+        let focused_action = match focused_side {
+            SplitSide::Primary => tabbar_action.as_mut(),
+            SplitSide::Secondary => secondary_tabbar_action.as_mut(),
+        };
+        if let Some(action) = focused_action
+            && goes_back
+            && action.nav.is_none()
+            && self.current_nav().can_go_back()
+        {
+            action.nav = Some(ItemViewerNavAction::Back);
+        }
+        ui.ctx().input_mut(|i| i.events.extend(held_keys));
 
         // Apply command-bar / status-bar requests that are not plain navigation actions.
         if let Some(mut out) = cmd_out {
@@ -1201,6 +1347,7 @@ impl eframe::App for MainWindow {
                 let options = crate::core::indexer::ViewOptions {
                     compact: xs::compact_view(),
                     side_pane,
+                    full_path: xs::full_path_shown(),
                 };
                 if let Err(err) = crate::core::indexer::save_view_options(options) {
                     eprintln!("Could not save view options: {err}");
@@ -1245,11 +1392,11 @@ impl eframe::App for MainWindow {
                 crate::gui::windows::containers::itemviewer_navbar::open_default_terminal(&dir);
             }
             if let Some(item) = out.item {
-                if pending_action.is_none() && focused_side == SplitSide::Primary {
-                    pending_action = Some(item);
-                } else if secondary_pending_action.is_none() {
-                    secondary_pending_action = Some(item);
-                }
+                let action = match focused_side {
+                    SplitSide::Primary => &mut pending_action,
+                    SplitSide::Secondary => &mut secondary_pending_action,
+                };
+                action.get_or_insert(item);
             }
             topbar_action = Some(out.topbar);
         }
@@ -1268,7 +1415,8 @@ impl eframe::App for MainWindow {
             backend.update_drop_targets(drop_targets.clone());
         }
 
-        if !native_drag_active && self.ole_drag_countdown.is_none() {
+        let returned = dragdrop_returned(self.dragdrop.as_deref());
+        if (!native_drag_active || returned) && self.ole_drag_countdown.is_none() {
             self.draw_internal_drag_image(
                 ui.ctx(),
                 &icon_cache,
@@ -1412,11 +1560,24 @@ impl eframe::App for MainWindow {
             }
         }
 
-        let primary_drag_active = self.tabs[self.active_tab].primary_view.drag_state.active;
-        if !primary_drag_active {
+        let dragged_side = {
+            let tab = &self.tabs[self.active_tab];
+            if tab.primary_view.drag_state.active {
+                Some(SplitSide::Primary)
+            } else {
+                tab.split_view
+                    .as_ref()
+                    .is_some_and(|view| view.drag_state.active)
+                    .then_some(SplitSide::Secondary)
+            }
+        };
+        if dragged_side.is_none() {
             self.ole_drag_countdown = None;
         }
-        if pending_action.is_none() && primary_drag_active && !native_drag_active {
+        if let Some(side) = dragged_side
+            && pending_action.is_none()
+            && !native_drag_active
+        {
             let pointer_inside = if let Some(hwnd) = self.hwnd {
                 native::cursor_is_inside(hwnd)
             } else {
@@ -1438,15 +1599,15 @@ impl eframe::App for MainWindow {
                 if let Some(backend) = self.dragdrop.as_ref() {
                     if backend.begin_file_drag(
                         &self.tabs[self.active_tab]
-                            .primary_view
+                            .view(side)
                             .drag_state
                             .source_items,
                     ) {
-                        let view = &mut self.tabs[self.active_tab].primary_view;
+                        let view = self.tabs[self.active_tab].view_mut(side);
                         view.drag_state.active = false;
                         view.drag_state.start_pos = None;
                         view.drag_state.source_items.clear();
-                        self.load_path();
+                        self.load_view(side);
                     }
                 }
             }
@@ -1501,7 +1662,6 @@ impl eframe::App for MainWindow {
             .and_then(|a| a.move_files_to_breadcrumb_dir.as_ref())
             .is_some();
 
-        self.handle_directory_batch_recieve(ui.ctx());
         self.handle_file_op_progress(ui.ctx());
         self.handle_directory_size_updates(ui.ctx());
         self.handle_throttle_size_requests(ui.ctx());
@@ -1511,7 +1671,6 @@ impl eframe::App for MainWindow {
         self.follow_pulled_tab(ui.ctx());
         #[cfg(not(windows))]
         {
-            crate::gui::windows::file_dialogs::draw(ui.ctx());
             if crate::core::file_dialogs::take_reload() {
                 self.load_path();
             }
@@ -1594,7 +1753,10 @@ impl eframe::App for MainWindow {
         );
         self.handle_draw_settings_window(ui.ctx(), &palette);
         self.handle_draw_about_window(ui.ctx(), &palette);
+        self.handle_draw_batch_rename(ui.ctx(), &palette);
+        self.handle_draw_go_to(ui.ctx());
         self.handle_draw_update_window(ui.ctx(), &palette);
+        self.forget_lost_waits();
         self.handle_global_shortcuts(ui.ctx());
 
         if tags_changed {
@@ -1632,6 +1794,10 @@ impl eframe::App for MainWindow {
 
         self.icon_cache = Some(icon_cache);
     }
+}
+
+fn dragdrop_returned(backend: Option<&dyn DragDropBackend>) -> bool {
+    backend.is_some_and(|backend| backend.returned_files().is_some())
 }
 
 // SExplorer: copies the command bar's requests into the navigation row's action.
@@ -1682,6 +1848,10 @@ impl MainWindow {
                 ui, rect, &xc, icon_cache,
             );
             return (None, a);
+        }
+        #[cfg(not(windows))]
+        if crate::core::fs::is_everything(&current) {
+            return (None, self.draw_everything(ui, icon_cache, is_focused));
         }
         // SExplorer: This PC shows Explorer's drive tiles.
         if current.to_string_lossy() == crate::core::fs::MY_PC_PATH {

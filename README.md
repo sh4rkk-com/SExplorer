@@ -49,16 +49,19 @@ does, and `sexplorer --undo-default` puts the old one back. `tools/install-linux
 uninstalls it.
 
 - **Address bar**: type a path, `~`, `$HOME/...` or a file to open it. Anything that is a
-  command runs in a terminal in the folder you are looking at, for example `git status`.
-- **Everything** (Ctrl+Shift+F, or `sexplorer --everything [text]`): finds any file or folder
-  on every mounted drive as you type. It understands `*.txt`, `a|b`, `!word`, `"exact words"`,
+  command runs in a terminal in the folder you are looking at, for example `git status` or
+  `ffmpeg -i input.png output.jpg`. Aliases and programs your shell adds to `PATH` work too.
+- **Everything** (in the navigation pane, or Ctrl+Shift+F): finds any file or folder on every
+  mounted drive as you type. It understands `*.txt`, `a|b`, `!word`, `"exact words"`,
   `ext:jpg;png`, `size:>1gb`, `dm:today`, `folder:`, `regex:` and more. The index stays on your
-  computer, in `~/.cache/sexplorer`, readable only by you.
+  computer, in `~/.cache/sexplorer`, readable only by you. `sexplorer --everything [text]` and
+  the application menu open it in a window of its own.
+- **Network** lists connected shares and computers that announce themselves. An address such as
+  `smb://server/share` or `sftp://host` in the address bar connects to it (this needs GVfs).
 - **Copying** works with other programs both ways, including Nemo, Nautilus and Dolphin.
 - Deleted files go to the normal desktop trash.
 
-Network places open in the desktop's own file manager, and the entries that Windows programs
-add to the right-click menu do not exist here.
+The entries that Windows programs add to the right-click menu do not exist here.
 
 ## Editions
 
@@ -87,6 +90,20 @@ Layouts were measured against Windows 11 Explorer pixel by pixel.
 
 What is still different is listed in [What is missing for a perfect 1:1](#what-is-missing-for-a-perfect-11).
 
+## More than Explorer
+
+- **Settings** at the bottom of the navigation pane, or Ctrl+comma: theme, shortcuts, updates
+  and more
+- **Always show the full path in the address bar**, a setting: the real path in place of
+  breadcrumbs, with every folder in it a link
+- Ctrl+Shift+T reopens a closed tab, Ctrl+Shift+D duplicates one, Ctrl+1 to Ctrl+9 go to one
+- F12 opens a terminal in the folder, Ctrl+H shows or hides hidden files, Ctrl+Shift+S splits
+  the tab in two
+- **Go to anything** (Ctrl+Shift+P): type a few letters of a folder, an open tab or a command
+- **Rename several items at once**: select them and press F2. Numbers, dates, find and replace
+  and letter case, with the new names shown first; one Ctrl+Z takes it all back
+- On Linux, copies never leave half a file behind: a cancelled or failed one is cleaned up
+
 ## What is missing for a perfect 1:1
 
 The goal is that nobody could tell the two apart, except that SExplorer is faster. This is what
@@ -101,22 +118,23 @@ still gives it away, most noticeable first. Tick a box when it is done.
 - [x] Ctrl + mouse wheel to change the icon size
 - [x] The Share button
 - [x] The Details pane
-- [ ] The info box when the pointer rests on a file: type, size, date
-- [ ] Right-click on a tab: Close other tabs, Close tabs to the right, Duplicate tab
+- [x] The info box when the pointer rests on a file: type, size, date
+- [x] Right-click on a tab: Close other tabs, Close tabs to the right, Duplicate tab
 - [x] Drag a tab out into its own window, or into another window
 
 **Home, Gallery and the navigation pane**
 
 - [ ] Favorites and Shared lists, the Activity column and the Filter button on Home
 - [ ] A real Gallery: all photos by date (today it opens the Pictures folder)
-- [ ] Network inside SExplorer, with its folder tree (today it opens File Explorer)
+- [ ] Network inside SExplorer, with its folder tree (done on Linux; on Windows it opens
+  File Explorer)
 - [ ] Phones, cameras and Control Panel inside SExplorer (today they open File Explorer)
 - [ ] Libraries, Linux and "Show all folders" in the navigation pane
 
 **Files and folders**
 
 - [ ] OneDrive: the cloud and tick icons and the Status column
-- [ ] Rename several selected files at once
+- [x] Rename several selected files at once
 - [ ] Every column Windows has (Dimensions, Length, Artists and so on)
 - [ ] The filter arrow on each column header
 - [ ] View > Show: Navigation pane, Item check boxes and File name extensions

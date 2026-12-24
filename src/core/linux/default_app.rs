@@ -8,7 +8,7 @@ const ID: &str = "sexplorer.desktop";
 const FOLDERS: &str = "inode/directory";
 
 fn previous_file() -> Option<PathBuf> {
-    let dir = dirs::data_local_dir()?.join("SExplorer");
+    let dir = crate::core::indexer::app_data_dir()?;
     Some(dir.join("previous-folder-app"))
 }
 
@@ -40,16 +40,15 @@ fn entry_file() -> Result<PathBuf> {
 }
 
 pub fn entry_text(exe: &Path) -> String {
-    let exe = exe.display().to_string();
-    let exe = exe.replace('\\', "\\\\").replace('"', "\\\"");
+    let exe = crate::core::desktop_entries::quoted_for_exec(&exe.display().to_string());
     format!(
         "[Desktop Entry]\nType=Application\nName=SExplorer\nGenericName=File Explorer\n\
-         Comment=Browse and search files\nExec=\"{exe}\" %F\nIcon=sexplorer\nTerminal=false\n\
+         Comment=Browse and search files\nExec={exe} %F\nIcon=sexplorer\nTerminal=false\n\
          StartupNotify=true\nStartupWMClass=SExplorer\n\
          Categories=System;FileTools;FileManager;\nMimeType=inode/directory;\n\
          Keywords=files;folders;explorer;search;everything;\nActions=new-window;everything;\n\n\
-         [Desktop Action new-window]\nName=New window\nExec=\"{exe}\" --new-window\n\n\
-         [Desktop Action everything]\nName=Search Everything\nExec=\"{exe}\" --everything\n"
+         [Desktop Action new-window]\nName=New window\nExec={exe} --new-window\n\n\
+         [Desktop Action everything]\nName=Search Everything\nExec={exe} --everything\n"
     )
 }
 

@@ -2,11 +2,12 @@
 mod common;
 
 use super::{DropEffect, copy_name_with, drop_effect, sources_outside};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[test]
 fn copy_names_follow_explorer() {
-    let none = |_: &str| false;
+    let none = |_: &OsStr| false;
     assert_eq!(
         copy_name_with(Path::new("C:/a/photo.png"), false, none).unwrap(),
         "photo - Copy.png"
@@ -31,7 +32,7 @@ fn copy_names_follow_explorer() {
 
 #[test]
 fn copy_names_skip_taken_ones() {
-    let taken = |name: &str| name == "photo - Copy.png" || name == "photo - Copy (2).png";
+    let taken = |name: &OsStr| name == "photo - Copy.png" || name == "photo - Copy (2).png";
     assert_eq!(
         copy_name_with(Path::new("C:/a/photo.png"), false, taken).unwrap(),
         "photo - Copy (3).png"

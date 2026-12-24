@@ -666,3 +666,21 @@ pub fn filename_has_valid_characters_realtime(name: &str) -> bool {
 
     true
 }
+
+/* Gives an item another name, never over something else that has it. */
+pub fn rename_path(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::HSTRING;
+    let (from, to) = (
+        HSTRING::from(from.as_os_str()),
+        HSTRING::from(to.as_os_str()),
+    );
+    unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }
+        .map_err(|_| std::io::Error::last_os_error())
+}
+
+/* Whether something else has the name `to`. An item answers to its own name in other letters. */
+pub fn name_taken(from: &Path, to: &Path) -> bool {
+    std::fs::symlink_metadata(to).is_ok()
+        && from.to_string_lossy().to_lowercase() != to.to_string_lossy().to_lowercase()
+}
