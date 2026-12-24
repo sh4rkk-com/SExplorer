@@ -665,6 +665,7 @@ impl eframe::App for MainWindow {
         #[cfg(not(windows))]
         {
             native::filter_input(_ctx, raw_input);
+            crate::gui::windows::file_dialogs::keep_back_buttons(raw_input);
             crate::gui::windows::dragdrop::tell_pointer(raw_input);
             crate::gui::windows::containers::itemviewer_helper::add_paste_press(raw_input);
         }
@@ -741,6 +742,8 @@ impl eframe::App for MainWindow {
             }
         }
         let palette = get_palette(self.theme);
+        #[cfg(not(windows))]
+        crate::gui::windows::file_dialogs::draw(ui.ctx());
 
         if self.hwnd.is_none() {
             if let Some(hwnd) = crate::gui::windows::windowsoverrides::get_hwnd_from_frame(frame) {
@@ -1611,7 +1614,6 @@ impl eframe::App for MainWindow {
         self.follow_pulled_tab(ui.ctx());
         #[cfg(not(windows))]
         {
-            crate::gui::windows::file_dialogs::draw(ui.ctx());
             if crate::core::file_dialogs::take_reload() {
                 self.load_path();
             }

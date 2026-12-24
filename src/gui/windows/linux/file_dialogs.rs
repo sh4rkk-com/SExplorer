@@ -94,7 +94,7 @@ fn name_of(path: &Path) -> String {
 }
 
 fn describe(path: &Path) -> String {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = std::fs::metadata(path).or_else(|_| std::fs::symlink_metadata(path)) else {
         return String::new();
     };
     let time = crate::core::fs::filetime_from(meta.modified())
@@ -108,6 +108,42 @@ fn describe(path: &Path) -> String {
     )
 }
 
+fn pressed_anew(input: &egui::InputState, wanted: Key) -> bool {
+    input.events.iter().any(|event| {
+        matches!(event, egui::Event::Key { key, pressed: true, repeat: false, .. } if *key == wanted)
+    })
+}
+
+/* A question is drawn before the rest of the window and leaves no key for it: the Enter that
+answers must not open the file behind, nor may Delete or Alt+Left reach the list. */
+fn is_typed(event: &egui::Event) -> bool {
+    use egui::Event;
+    matches!(
+        event,
+        Event::Key { .. }
+            | Event::Text(_)
+            | Event::Ime(_)
+            | Event::Copy
+            | Event::Cut
+            | Event::Paste(_)
+    )
+}
+
+pub fn keep_back_buttons(input: &mut egui::RawInput) {
+    use egui::{Event, PointerButton};
+    if dialogs::current().is_some() {
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                Event::PointerButton {
+                    button: PointerButton::Extra1 | PointerButton::Extra2,
+                    ..
+                }
+            )
+        });
+    }
+}
+
 pub fn draw(ctx: &egui::Context) {
     draw_operations(ctx);
     let Some(question) = dialogs::current() else {
@@ -119,6 +155,7 @@ pub fn draw(ctx: &egui::Context) {
         Question::ShortcutTarget { dir } => draw_shortcut(ctx, &c, dir),
         _ => draw_question(ctx, &c, &question),
     };
+    ctx.input_mut(|input| input.events.retain(|event| !is_typed(event)));
     if let Some(answer) = answered {
         if question == Question::CloseWhileBusy && answer.choice == Choice::Yes {
             for operation in dialogs::operations() {
@@ -254,12 +291,7 @@ fn draw_question(ctx: &egui::Context, c: &ExplorerColors, question: &Question) -
         });
         chosen
     });
-    let (enter, escape) = ctx.input_mut(|i| {
-        (
-            i.consume_key(egui::Modifiers::NONE, Key::Enter),
-            i.consume_key(egui::Modifiers::NONE, Key::Escape),
-        )
-    });
+    let (enter, escape) = ctx.input(|i| (pressed_anew(i, Key::Enter), i.key_pressed(Key::Escape)));
     if escape {
         chosen = Some(Choice::Cancel);
     } else if enter {
@@ -523,3 +555,7 @@ fn draw_operations(ctx: &egui::Context) {
     /* Shown time and speed go on while the worker is busy with one large file. */
     ctx.request_repaint_after(Duration::from_millis(100));
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/linux_file_dialogs.rs"]
+mod tests;
