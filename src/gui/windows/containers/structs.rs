@@ -21,12 +21,18 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver as StdReceiver;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct ExplorerState {
     pub selected_paths: HashSet<PathBuf>,
     pub selection_anchor: Option<usize>,
     pub selection_focus: Option<usize>,
+    /* What stands at the two rows above, to find them again in a changed list. */
+    pub anchor_item: Option<(usize, PathBuf)>,
+    pub focus_item: Option<(usize, PathBuf)>,
+    /* Shown around the row with the focus while Ctrl moves it apart from the selection. */
+    pub focus_ring: bool,
     pub pending_selection_paths: Option<Vec<PathBuf>>, // select after refresh
     pub non_ntfs_popup_path: Option<PathBuf>,
     pub windows_context_menu_cache: Option<WindowsContextMenuCache>,
@@ -76,6 +82,57 @@ pub enum SplitSide {
     Secondary,
 }
 
+/* What a folder's reader has found and the list does not show yet. A list that is new shows
+what there is after a moment and then grows in steps, so its rows are not reshuffled with
+every item; one that replaces an older list of the same folder waits until it is complete. */
+pub struct Arrivals {
+    items: Vec<FileItem>,
+    replaces: bool,
+    begun: Instant,
+    due: Instant,
+}
+
+impl Arrivals {
+    const FIRST_LOOK: Duration = Duration::from_millis(120);
+    const STEP: Duration = Duration::from_millis(300);
+    const SLOW: Duration = Duration::from_millis(400);
+
+    pub fn begin(replaces: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            items: Vec::new(),
+            replaces,
+            begun: now,
+            due: now + Self::FIRST_LOOK,
+        }
+    }
+
+    pub fn replaces(&self) -> bool {
+        self.replaces
+    }
+
+    /* Whether the wait is long enough to be worth a sign of it. */
+    pub fn is_slow(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.begun) >= Self::SLOW
+    }
+
+    /* Adds what was found and gives back everything the list should take in now. */
+    pub fn take_due(
+        &mut self,
+        found: Vec<FileItem>,
+        finished: bool,
+        now: Instant,
+    ) -> Option<Vec<FileItem>> {
+        self.items.extend(found);
+        let step = !self.replaces && !self.items.is_empty() && now >= self.due;
+        if !finished && !step {
+            return None;
+        }
+        self.due = now + Self::STEP;
+        Some(std::mem::take(&mut self.items))
+    }
+}
+
 // One directory view: its own navigation, sort/selection/filter, listing, and
 // async scan state. A tab always has a `primary_view`; if `split_view` is
 // `Some`, the tab shows both side by side.
@@ -100,10 +157,10 @@ pub struct TabView {
     pub drag_state: DragState,
     pub is_loading: bool,
     /* The folder `files` was listed from. Reloading that same folder (after a drop,
-    a rename, a change on disk) collects the new listing in `staged_files` and swaps
+    a rename, a change on disk) collects the new listing in `arrivals` and swaps
     it in once complete, so the view never empties and icons never flash. */
     pub loaded_path: Option<PathBuf>,
-    pub staged_files: Option<Vec<FileItem>>,
+    pub arrivals: Arrivals,
     pub rx: Option<Receiver<FileItem>>,
     /* Set while `files` holds search results from below the folder. */
     pub search: Option<crate::core::search::FolderSearch>,
@@ -147,7 +204,7 @@ impl TabView {
             drag_state: DragState::default(),
             is_loading: false,
             loaded_path: None,
-            staged_files: None,
+            arrivals: Arrivals::begin(false),
             search: None,
             rx: None,
             directory_change_rx: None,
@@ -1026,6 +1083,8 @@ pub struct FilterState {
     pub groups: Vec<crate::gui::windows::containers::grouping::GroupSpan>,
     pub collapsed_groups: HashSet<String>,
     pub last_group_by: Option<crate::gui::windows::containers::grouping::GroupBy>,
+    /* Counts the changes to the visible items, for what is worked out from them. */
+    pub generation: u64,
 }
 
 impl Default for FilterState {
@@ -1043,6 +1102,7 @@ impl Default for FilterState {
             groups: Vec::new(),
             collapsed_groups: HashSet::new(),
             last_group_by: None,
+            generation: 0,
         }
     }
 }
@@ -1411,3 +1471,7 @@ pub struct ItemViewerColumnWidths {
 #[cfg(test)]
 #[path = "../../../../tests/unit/tags.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/arrivals.rs"]
+mod arrival_tests;

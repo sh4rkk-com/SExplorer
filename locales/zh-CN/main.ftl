@@ -289,3 +289,6 @@ item_info_modified = 修改日期
 item_info_created = 创建日期
 item_info_folders = 文件夹
 item_info_files = 文件
+
+# File list
+folder_not_readable = 你没有权限打开此文件夹。

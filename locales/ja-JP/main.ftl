@@ -289,3 +289,6 @@ item_info_modified = 更新日時
 item_info_created = 作成日時
 item_info_folders = フォルダー
 item_info_files = ファイル
+
+# File list
+folder_not_readable = このフォルダーを開くアクセス許可がありません。

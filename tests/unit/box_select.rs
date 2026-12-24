@@ -52,3 +52,15 @@ fn the_list_scrolls_only_while_the_pointer_is_past_an_edge() {
         edge_scroll(20_000.0, 0.0, 100.0, 0.5)
     );
 }
+
+#[test]
+fn a_view_squeezed_to_nothing_still_takes_the_pointer() {
+    let crossed = Rect::from_min_max(egui::pos2(100.0, 50.0), egui::pos2(92.0, 40.0));
+    let inside = nearest_inside(crossed, egui::pos2(500.0, 500.0));
+    assert_eq!(inside, egui::pos2(100.0, 50.0));
+    let normal = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(10.0, 10.0));
+    assert_eq!(
+        nearest_inside(normal, egui::pos2(-5.0, 20.0)),
+        egui::pos2(0.0, 10.0)
+    );
+}

@@ -289,3 +289,6 @@ item_info_modified = Tanggal diubah
 item_info_created = Tanggal dibuat
 item_info_folders = Folder
 item_info_files = File
+
+# File list
+folder_not_readable = Anda tidak memiliki izin untuk membuka folder ini.

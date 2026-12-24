@@ -289,3 +289,6 @@ item_info_modified = Date modified
 item_info_created = Date created
 item_info_folders = Folders
 item_info_files = Files
+
+# File list
+folder_not_readable = You don't have permission to open this folder.
