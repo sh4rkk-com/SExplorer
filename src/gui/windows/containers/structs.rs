@@ -31,6 +31,8 @@ pub struct ExplorerState {
     /* What stands at the two rows above, to find them again in a changed list. */
     pub anchor_item: Option<(usize, PathBuf)>,
     pub focus_item: Option<(usize, PathBuf)>,
+    /* Shown around the row with the focus while Ctrl moves it apart from the selection. */
+    pub focus_ring: bool,
     pub pending_selection_paths: Option<Vec<PathBuf>>, // select after refresh
     pub non_ntfs_popup_path: Option<PathBuf>,
     pub windows_context_menu_cache: Option<WindowsContextMenuCache>,
@@ -1080,6 +1082,8 @@ pub struct FilterState {
     pub groups: Vec<crate::gui::windows::containers::grouping::GroupSpan>,
     pub collapsed_groups: HashSet<String>,
     pub last_group_by: Option<crate::gui::windows::containers::grouping::GroupBy>,
+    /* Counts the changes to the visible items, for what is worked out from them. */
+    pub generation: u64,
 }
 
 impl Default for FilterState {
@@ -1097,6 +1101,7 @@ impl Default for FilterState {
             groups: Vec::new(),
             collapsed_groups: HashSet::new(),
             last_group_by: None,
+            generation: 0,
         }
     }
 }

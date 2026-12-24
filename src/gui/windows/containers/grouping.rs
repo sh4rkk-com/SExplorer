@@ -355,10 +355,18 @@ pub fn header_row_height(group: usize) -> f32 {
     }
 }
 
-/* Row index of a visible item once headers are counted in. */
-pub fn display_index(groups: &[GroupSpan], position: usize) -> usize {
-    let headers_before = groups.iter().take_while(|g| g.start <= position).count();
-    position + headers_before
+/* Where a visible item is in a list with group headers. The first item of a group brings
+its header along, so scrolling up to it shows what it belongs to. */
+pub fn row_span(groups: &[GroupSpan], position: usize, row_height: f32) -> egui::Rangef {
+    let headers = groups.iter().take_while(|group| group.start <= position);
+    let above: f32 = (0..headers.clone().count()).map(header_row_height).sum();
+    let top = above + position as f32 * row_height;
+    let own_header = headers
+        .enumerate()
+        .last()
+        .filter(|(_, group)| group.start == position)
+        .map_or(0.0, |(index, _)| header_row_height(index));
+    egui::Rangef::new(top - own_header, top + row_height)
 }
 
 #[cfg(test)]

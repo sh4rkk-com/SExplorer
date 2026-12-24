@@ -19,7 +19,7 @@ use crate::gui::windows::containers::grouping::GroupSpan;
 use crate::gui::windows::containers::itemviewer_helper::{
     double_click_action, draw_background_context_menu, draw_empty_item_viewer_area,
     handle_context_menu_actions, handle_editing_file_name, handle_keyboard_navigation,
-    handle_row_click, note_name_click,
+    handle_row_click, note_name_click, scroll_to_show, take_wanted_selection,
 };
 use crate::gui::windows::containers::structs::{
     DragState, ExplorerState, GalleryState, GalleryThumbnailSize, RenameState,
@@ -31,6 +31,7 @@ use egui::{Color32, FontFamily, FontId, Pos2, Rect, Vec2, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 const LINE_HEIGHT: f32 = 16.0;
 const LEFT_MARGIN: f32 = 10.0;
@@ -141,21 +142,60 @@ struct Layout {
     position_band: Vec<(usize, usize)>,
 }
 
-fn label_lines(ctx: &egui::Context, text: &str, width: f32, font: &FontId) -> usize {
-    let galley = ctx.fonts_mut(|f| f.layout(text.to_owned(), font.clone(), Color32::WHITE, width));
-    galley.rows.len().clamp(1, MAX_LABEL_LINES)
+/* How many lines each name takes under its icon. Laying out every name of a big folder takes
+long, so names that surely fit on one line are only added up, and the counts are kept while
+the window is resized, which changes the rows but not the width of a name. */
+#[derive(Default)]
+struct LabelLines {
+    list: u64,
+    width: f32,
+    font_size: f32,
+    lines: Vec<u8>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_layout(
+fn label_lines(
     ctx: &egui::Context,
     files: &[FileItem],
     indices: &[usize],
+    width: f32,
+    font: &FontId,
+) -> Vec<u8> {
+    /* Below this share of the width a name surely fits, whatever rounding adds to it. */
+    const SURELY_FITS: f32 = 0.95;
+    ctx.fonts_mut(|fonts| {
+        indices
+            .iter()
+            .map(|&i| {
+                let name = shown_name(&files[i]);
+                let along: f32 = name.chars().map(|c| fonts.glyph_width(font, c)).sum();
+                if along < width * SURELY_FITS {
+                    return 1;
+                }
+                let job = label_job(name, font, Color32::WHITE, width);
+                fonts.layout_job(job).rows.len().max(1) as u8
+            })
+            .collect()
+    })
+}
+
+fn shown_name(file: &FileItem) -> String {
+    crate::core::shell_settings::display_name(&file.name, &file.path, file.is_dir)
+}
+
+fn label_job(name: String, font: &FontId, color: Color32, width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple(name, font.clone(), color, width);
+    job.halign = egui::Align::Center;
+    job.wrap.max_rows = MAX_LABEL_LINES;
+    job
+}
+
+fn build_layout(
+    count: usize,
+    lines: &[u8],
     groups: &[GroupSpan],
     m: &Metrics,
     avail_w: f32,
     viewport_h: f32,
-    font: &FontId,
     signature: u64,
 ) -> Layout {
     let columns = match m.flow {
@@ -172,7 +212,7 @@ fn build_layout(
     let mut layout = Layout {
         signature,
         columns,
-        position_band: vec![(0, 0); indices.len()],
+        position_band: vec![(0, 0); count],
         ..Default::default()
     };
     let mut y = TOP_MARGIN;
@@ -200,9 +240,12 @@ fn build_layout(
             let count = columns.min(start + len - row_start);
             let h = match m.flow {
                 Flow::Grid => {
-                    let lines = (row_start..row_start + count)
-                        .map(|p| label_lines(ctx, &files[indices[p]].name, m.tile_w - 6.0, font))
+                    let lines = lines
+                        .iter()
+                        .skip(row_start)
+                        .take(count)
                         .max()
+                        .copied()
                         .unwrap_or(1);
                     4.0 + m.icon + 2.0 + lines as f32 * LINE_HEIGHT
                 }
@@ -226,7 +269,7 @@ fn build_layout(
     };
 
     if groups.is_empty() {
-        push_items(&mut layout, &mut y, 0, indices.len());
+        push_items(&mut layout, &mut y, 0, count);
     } else {
         for (g, span) in groups.iter().enumerate() {
             layout
@@ -263,74 +306,75 @@ fn item_rect(layout: &Layout, m: &Metrics, origin: Pos2, pos: usize) -> Rect {
     }
 }
 
-/* Arrow keys move through the grid as in Explorer: left/right by one item,
-up/down by a row. Returns the new focus position and consumes the key. */
-fn grid_arrow_target(
-    ctx: &egui::Context,
-    layout: &Layout,
-    m: &Metrics,
-    focus: usize,
-    count: usize,
-) -> Option<(usize, egui::Modifiers)> {
-    if count == 0 {
-        return None;
+/* The first row of a group, or of the whole view, brings along what stands above it. */
+fn with_header_above(layout: &Layout, pos: usize, span: egui::Rangef) -> egui::Rangef {
+    let above = layout.position_band[pos].0.checked_sub(1);
+    match above.and_then(|band| layout.bands.get(band)) {
+        None => egui::Rangef::new(0.0, span.max),
+        Some((y, _, Band::Header { .. })) => egui::Rangef::new(*y, span.max),
+        _ => span,
     }
-    let (step_lr, step_ud): (isize, isize) = match m.flow {
-        Flow::Columns => (layout.columns as isize, 1),
-        Flow::Rows => (0, 1),
-        _ => (1, layout.columns as isize),
-    };
-    let mut result = None;
-    ctx.input_mut(|i| {
-        for (key, delta) in [
-            (egui::Key::ArrowLeft, -step_lr),
-            (egui::Key::ArrowRight, step_lr),
-            (egui::Key::ArrowUp, -step_ud),
-            (egui::Key::ArrowDown, step_ud),
-        ] {
-            if delta == 0 {
-                continue;
-            }
-            let mods = i.modifiers;
-            if i.consume_key(mods, key) && result.is_none() {
-                let target = focus.saturating_add_signed(delta).min(count - 1);
-                result = Some((target, mods));
-            }
-        }
-    });
-    result
 }
 
-fn select_by_keyboard(
-    target: usize,
-    mods: egui::Modifiers,
-    files: &[FileItem],
-    indices: &[usize],
-    explorer_state: &mut ExplorerState,
-) {
-    if mods.shift {
-        let anchor = explorer_state
-            .selection_anchor
-            .map_or(target, |anchor| anchor.min(indices.len() - 1));
-        let (lo, hi) = if anchor <= target {
-            (anchor, target)
-        } else {
-            (target, anchor)
-        };
-        explorer_state.selected_paths.clear();
-        for p in lo..=hi {
-            explorer_state
-                .selected_paths
-                .insert(files[indices[p]].path.clone());
+/* Where a key leads from the item at `from`: sideways by one item, up and down to the row
+above or below, also across a group's header. The List view runs down its columns instead. */
+fn grid_step(layout: &Layout, flow: Flow, page: f32, key: egui::Key, from: usize) -> Option<usize> {
+    use egui::Key;
+    let last = layout.position_band.len().checked_sub(1)?;
+    let &(band, column) = layout.position_band.get(from)?;
+    let &(top, _, Band::Items { start, count }) = layout.bands.get(band)? else {
+        return None;
+    };
+    let row = |band: usize| match layout.bands.get(band) {
+        Some(&(y, _, Band::Items { start, count })) => Some((y, start, count)),
+        _ => None,
+    };
+    let above = || (0..band).rev().find_map(row);
+    let below = || (band + 1..layout.bands.len()).find_map(row);
+    let beside = |(_, start, count): (f32, usize, usize)| start + column.min(count - 1);
+    match key {
+        Key::Home => Some(0),
+        Key::End => Some(last),
+        Key::ArrowUp if flow == Flow::Columns => Some(from.saturating_sub(1)),
+        Key::ArrowDown if flow == Flow::Columns => Some((from + 1).min(last)),
+        Key::ArrowLeft if flow == Flow::Columns => Some(
+            from.checked_sub(layout.columns)
+                .filter(|&to| to >= start)
+                .unwrap_or(from),
+        ),
+        Key::ArrowRight if flow == Flow::Columns => {
+            let end = start + count - 1;
+            let last_column = (count - 1) / layout.columns;
+            Some(if column < last_column {
+                (from + layout.columns).min(end)
+            } else {
+                from
+            })
         }
-    } else if !mods.ctrl {
-        explorer_state.selected_paths.clear();
-        explorer_state
-            .selected_paths
-            .insert(files[indices[target]].path.clone());
-        explorer_state.selection_anchor = Some(target);
+        Key::ArrowLeft if flow != Flow::Rows => Some(from.saturating_sub(1)),
+        Key::ArrowRight if flow != Flow::Rows => Some((from + 1).min(last)),
+        Key::ArrowUp => Some(above().map_or(from, beside)),
+        Key::ArrowDown => Some(below().map_or(from, beside)),
+        /* The List's pages lie beside each other, as many columns as the view shows. */
+        Key::PageUp if flow == Flow::Columns => {
+            Some(from.saturating_sub(layout.columns * (page as usize).max(1)))
+        }
+        Key::PageDown if flow == Flow::Columns => {
+            Some((from + layout.columns * (page as usize).max(1)).min(last))
+        }
+        Key::PageUp => {
+            let furthest = (0..band).filter_map(row).find(|(y, ..)| *y >= top - page);
+            Some(furthest.or_else(above).map_or(from, beside))
+        }
+        Key::PageDown => {
+            let furthest = (band + 1..layout.bands.len())
+                .rev()
+                .filter_map(row)
+                .find(|(y, ..)| *y <= top + page);
+            Some(furthest.or_else(below).map_or(from, beside))
+        }
+        _ => None,
     }
-    explorer_state.selection_focus = Some(target);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -340,6 +384,7 @@ pub fn draw_gallery_view(
     files: &[FileItem],
     filtered_indices: &[usize],
     groups: &[GroupSpan],
+    generation: u64,
     toggle_group: &mut Option<String>,
     explorer_state: &mut ExplorerState,
     rename_state: &mut Option<RenameState>,
@@ -365,6 +410,7 @@ pub fn draw_gallery_view(
     loading: Option<bool>,
     modal_input_blocked: bool,
     is_focused: bool,
+    takes_keys: bool,
     active_tab_id: u64,
     current_dir: PathBuf,
 ) -> Option<ItemViewerAction> {
@@ -406,102 +452,87 @@ pub fn draw_gallery_view(
     let view_rect = ui.available_rect_before_wrap();
     let m = metrics(gallery_state.thumbnail_size, view_rect.width());
 
-    let signature = {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+    let hash_of = |what: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        what(&mut hasher);
+        hasher.finish()
+    };
+    let list = hash_of(&|h| (&current_dir, generation).hash(h));
+    let signature = hash_of(&|h| {
         (
+            list,
             gallery_state.thumbnail_size as u8,
-            view_rect.width() as i32,
-            view_rect.height() as i32,
+            view_rect.width().to_bits(),
+            view_rect.height().to_bits(),
+            font.size.to_bits(),
         )
-            .hash(&mut h);
-        current_dir.hash(&mut h);
-        filtered_indices.hash(&mut h);
-        for g in groups {
-            (&g.label, g.start, g.len, g.collapsed).hash(&mut h);
-        }
-        filtered_indices
-            .first()
-            .map(|&i| &files[i].name)
-            .hash(&mut h);
-        filtered_indices
-            .last()
-            .map(|&i| &files[i].name)
-            .hash(&mut h);
-        h.finish()
-    };
+            .hash(h)
+    });
     let layout_id = egui::Id::new(("sx_icon_layout", active_tab_id));
-    let layout: Layout = match ui
+    let known = ui
         .ctx()
-        .data(|d| d.get_temp::<std::sync::Arc<Layout>>(layout_id))
-    {
-        Some(l) if l.signature == signature => (*l).clone(),
-        _ => {
-            let l = build_layout(
-                ui.ctx(),
-                files,
-                filtered_indices,
-                groups,
-                &m,
-                view_rect.width(),
-                view_rect.height(),
-                &font,
-                signature,
-            );
+        .data(|d| d.get_temp::<Arc<Layout>>(layout_id))
+        .filter(|l| l.signature == signature && l.position_band.len() == filtered_indices.len());
+    let layout = known.unwrap_or_else(|| {
+        let width = m.tile_w - 6.0;
+        let lines = if m.flow == Flow::Grid {
+            let id = layout_id.with("lines");
             ui.ctx()
-                .data_mut(|d| d.insert_temp(layout_id, std::sync::Arc::new(l.clone())));
-            l
-        }
-    };
+                .data(|d| d.get_temp::<Arc<LabelLines>>(id))
+                .filter(|l| (l.list, l.width, l.font_size) == (list, width, font.size))
+                .unwrap_or_else(|| {
+                    let lines = Arc::new(LabelLines {
+                        list,
+                        width,
+                        font_size: font.size,
+                        lines: label_lines(ui.ctx(), files, filtered_indices, width, &font),
+                    });
+                    ui.ctx().data_mut(|d| d.insert_temp(id, lines.clone()));
+                    lines
+                })
+        } else {
+            Arc::default()
+        };
+        let layout = Arc::new(build_layout(
+            filtered_indices.len(),
+            &lines.lines,
+            groups,
+            &m,
+            view_rect.width(),
+            view_rect.height(),
+            signature,
+        ));
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(layout_id, layout.clone()));
+        layout
+    });
 
-    let mut scroll_to: Option<Rect> = None;
     let mut box_began: Option<Pos2> = None;
-    if !modal_input_blocked && is_focused && rename_state.is_none() && !ui.ctx().text_edit_focused()
-    {
-        let focus = explorer_state
-            .selection_focus
-            .unwrap_or(0)
-            .min(filtered_indices.len().saturating_sub(1));
-        if let Some((target, mods)) =
-            grid_arrow_target(ui.ctx(), &layout, &m, focus, filtered_indices.len())
-        {
-            select_by_keyboard(target, mods, files, filtered_indices, explorer_state);
-            scroll_to = Some(item_rect(&layout, &m, Pos2::ZERO, target));
-        }
-        let rows_in_view = layout.columns
-            * ((view_rect.height() / (m.base_h.max(m.icon) + LINE_HEIGHT))
-                .floor()
-                .max(1.0) as usize);
-        if let Some(a) = handle_keyboard_navigation(
+    let mut reveal = None;
+    if takes_keys {
+        /* A page is what the view shows less one row, or for the List its columns. */
+        let page = if m.flow == Flow::Columns {
+            (view_rect.width() / m.pitch_x).floor()
+        } else {
+            let row = layout.bands.iter().map(|(_, h, _)| *h).fold(0.0, f32::max);
+            view_rect.height() - row
+        };
+        let moved = handle_keyboard_navigation(
             ui.ctx(),
             filtered_indices,
-            &files.to_vec(),
+            files,
             false,
-            rows_in_view,
+            |key, from| grid_step(&layout, m.flow, page, key, from),
             explorer_state,
-        ) {
-            action = Some(a);
-            if let Some(f) = explorer_state
-                .selection_focus
-                .filter(|&f| f < filtered_indices.len())
-            {
-                scroll_to = Some(item_rect(&layout, &m, Pos2::ZERO, f));
-            }
-        }
+        );
+        action = moved.action.or(action);
+        reveal = moved.reveal.map(|row| (row, false));
     }
-
-    /* A new or renamed item asks to be selected and shown. */
-    if let Some(paths) = explorer_state.pending_selection_paths.clone() {
-        let found: Vec<usize> = paths
-            .iter()
-            .filter_map(|p| filtered_indices.iter().position(|&i| &files[i].path == p))
-            .collect();
-        if found.len() == paths.len() && !found.is_empty() {
-            explorer_state.selected_paths = paths.into_iter().collect();
-            explorer_state.selection_anchor = found.iter().min().copied();
-            explorer_state.selection_focus = found.iter().max().copied();
-            explorer_state.pending_selection_paths = None;
-            scroll_to = Some(item_rect(&layout, &m, Pos2::ZERO, found[0]));
-        }
+    let was_wanted = explorer_state.navigation_selection.is_some();
+    if let Some(row) =
+        take_wanted_selection(explorer_state, files, filtered_indices, loading.is_some())
+    {
+        reveal = Some((row, was_wanted));
     }
 
     let mut current_hovered_drop_target: Option<PathBuf> = None;
@@ -510,37 +541,33 @@ pub fn draw_gallery_view(
 
     /* Only an ungrouped List runs sideways; groups always stack downward. */
     let horizontal = m.flow == Flow::Columns && groups.is_empty();
+    let scroll_salt =
+        egui::IdSalt::new(("item_viewer_gallery_scroll", active_tab_id, &current_dir));
     let mut scroll = if horizontal {
         egui::ScrollArea::horizontal()
     } else {
         egui::ScrollArea::vertical()
     }
-    .id_salt(("item_viewer_gallery_scroll", active_tab_id, &current_dir))
+    .id_salt(scroll_salt)
     .auto_shrink([false, false]);
-    if let Some(r) = scroll_to {
+    if let Some((row, in_the_middle)) = reveal
+        && row < layout.position_band.len()
+    {
         /* Offsets are relative to the content, so scroll by the item's own position. */
-        let offset = if horizontal {
-            r.left() - view_rect.width() * 0.4
-        } else {
-            r.top() - view_rect.height() * 0.4
-        };
-        let id = ui
-            .id()
-            .with(("item_viewer_gallery_scroll", active_tab_id, &current_dir));
-        let current = egui::scroll_area::State::load(ui.ctx(), id)
-            .map(|s| s.offset)
+        let item = item_rect(&layout, &m, Pos2::ZERO, row);
+        let offset = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(scroll_salt))
+            .map(|state| state.offset)
             .unwrap_or_default();
-        let visible = if horizontal {
-            r.left() >= current.x && r.right() <= current.x + view_rect.width()
+        if horizontal {
+            let span = item.x_range().expand(LEFT_MARGIN);
+            if let Some(to) = scroll_to_show(span, offset.x, view_rect.width(), in_the_middle) {
+                scroll = scroll.horizontal_scroll_offset(to);
+            }
         } else {
-            r.top() >= current.y && r.bottom() <= current.y + view_rect.height()
-        };
-        if !visible {
-            scroll = if horizontal {
-                scroll.horizontal_scroll_offset(offset.max(0.0))
-            } else {
-                scroll.vertical_scroll_offset(offset.max(0.0))
-            };
+            let span = with_header_above(&layout, row, item.y_range());
+            if let Some(to) = scroll_to_show(span, offset.y, view_rect.height(), in_the_middle) {
+                scroll = scroll.vertical_scroll_offset(to);
+            }
         }
     }
 
@@ -1085,7 +1112,7 @@ fn draw_tile(
     if let Some(fill) = fill {
         painter.rect_filled(rect, 4.0, fill);
     }
-    if is_selected && is_focus && is_focused {
+    if is_focus && is_focused && (is_selected || explorer_state.focus_ring) {
         painter.rect_stroke(
             rect,
             4.0,
@@ -1095,16 +1122,32 @@ fn draw_tile(
     }
 
     let text_color = c.text;
-    let type_text = || -> String {
+    let mut type_text = || -> String {
         if file.is_dir {
             folder_type_name().to_string()
         } else {
             let ext = file.path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            get_file_type_name(ext, &mut file_type_cache.clone()).to_string()
+            get_file_type_name(ext, file_type_cache).to_string()
         }
     };
 
     let (picture, text_rect) = tile_parts(rect, m);
+    let size_text = match file.file_size {
+        Some(size) if !file.is_dir => format_size(size),
+        _ => String::new(),
+    };
+    /* Tiles and Content have more lines than the name; the block is centered on the icon. */
+    let lines = match m.flow {
+        Flow::Cells if m.icon > 20.0 => 2 + usize::from(!size_text.is_empty()),
+        Flow::Rows => 2,
+        _ => 1,
+    };
+    let line_y =
+        |line: usize| text_rect.center().y + LINE_HEIGHT * (line as f32 - (lines - 1) as f32 / 2.0);
+    let name_width = match m.flow {
+        Flow::Rows => text_rect.width() * 0.55,
+        _ => text_rect.width(),
+    };
     paint_picture(
         ui,
         &painter,
@@ -1120,16 +1163,9 @@ fn draw_tile(
             Flow::Grid => {
                 Rect::from_min_size(text_rect.min, vec2(text_rect.width(), LINE_HEIGHT + 4.0))
             }
-            _ => Rect::from_center_size(
-                pos2(
-                    text_rect.center().x,
-                    if m.flow == Flow::Cells && m.icon > 20.0 {
-                        text_rect.top() + 14.0
-                    } else {
-                        text_rect.center().y
-                    },
-                ),
-                vec2(text_rect.width(), LINE_HEIGHT + 4.0),
+            _ => Rect::from_min_size(
+                pos2(text_rect.left(), line_y(0) - (LINE_HEIGHT + 4.0) / 2.0),
+                vec2(name_width, LINE_HEIGHT + 4.0),
             ),
         };
         let a = handle_editing_file_name(
@@ -1147,14 +1183,7 @@ fn draw_tile(
 
     match m.flow {
         Flow::Grid => {
-            let mut job = egui::text::LayoutJob::simple(
-                crate::core::shell_settings::display_name(&file.name, &file.path, file.is_dir),
-                font.clone(),
-                text_color,
-                text_rect.width(),
-            );
-            job.halign = egui::Align::Center;
-            job.wrap.max_rows = MAX_LABEL_LINES;
+            let job = label_job(shown_name(file), font, text_color, text_rect.width());
             let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
             painter.galley(
                 pos2(text_rect.center().x, text_rect.top()),
@@ -1164,30 +1193,21 @@ fn draw_tile(
         }
         Flow::Cells if m.icon > 20.0 => {
             /* Tiles: name, type, size. */
-            let size = if file.is_dir {
-                String::new()
-            } else {
-                file.file_size.map(format_size).unwrap_or_default()
-            };
-            let lines = [
-                (file.name.clone(), text_color),
+            let texts = [
+                (shown_name(file), text_color),
                 (type_text(), c.text_secondary),
-                (size, c.text_secondary),
+                (size_text, c.text_secondary),
             ];
-            let mut y = text_rect.center().y - 24.0;
-            for (line, color) in lines {
-                if !line.is_empty() {
-                    paint_clipped_line(
-                        &painter,
-                        ui,
-                        pos2(text_rect.left(), y),
-                        &line,
-                        text_rect.width(),
-                        font,
-                        color,
-                    );
-                }
-                y += LINE_HEIGHT;
+            for (line, (text, color)) in texts.into_iter().take(lines).enumerate() {
+                paint_clipped_line(
+                    &painter,
+                    ui,
+                    pos2(text_rect.left(), line_y(line)),
+                    &text,
+                    name_width,
+                    font,
+                    color,
+                );
             }
         }
         Flow::Rows => {
@@ -1197,46 +1217,43 @@ fn draw_tile(
                 rect.bottom() - 0.5,
                 egui::Stroke::new(1.0, c.divider),
             );
-            let half = text_rect.width() * 0.55;
             paint_clipped_line(
                 &painter,
                 ui,
-                pos2(text_rect.left(), rect.center().y - 9.0),
-                &crate::core::shell_settings::display_name(&file.name, &file.path, file.is_dir),
-                half,
+                pos2(text_rect.left(), line_y(0)),
+                &shown_name(file),
+                name_width,
                 font,
                 text_color,
             );
             paint_clipped_line(
                 &painter,
                 ui,
-                pos2(text_rect.left(), rect.center().y + 9.0),
+                pos2(text_rect.left(), line_y(1)),
                 &format!("Type: {}", type_text()),
-                half,
+                name_width,
                 font,
                 c.text_secondary,
             );
-            let right = text_rect.left() + half + 16.0;
+            let right = text_rect.left() + name_width + 16.0;
             let rw = text_rect.right() - right;
             if let Some(date) = &file.modified_time {
                 paint_clipped_line(
                     &painter,
                     ui,
-                    pos2(right, rect.center().y - 9.0),
+                    pos2(right, line_y(0)),
                     &format!("Date modified: {date}"),
                     rw,
                     font,
                     c.text_secondary,
                 );
             }
-            if !file.is_dir
-                && let Some(size) = file.file_size
-            {
+            if !size_text.is_empty() {
                 paint_clipped_line(
                     &painter,
                     ui,
-                    pos2(right, rect.center().y + 9.0),
-                    &format!("Size: {}", format_size(size)),
+                    pos2(right, line_y(1)),
+                    &format!("Size: {size_text}"),
                     rw,
                     font,
                     c.text_secondary,
@@ -1248,7 +1265,7 @@ fn draw_tile(
                 &painter,
                 ui,
                 pos2(text_rect.left(), text_rect.center().y),
-                &crate::core::shell_settings::display_name(&file.name, &file.path, file.is_dir),
+                &shown_name(file),
                 text_rect.width(),
                 font,
                 text_color,
@@ -1286,3 +1303,7 @@ fn fit_rect(image_size: egui::Vec2, bounds: egui::Rect) -> egui::Rect {
         .min(1.0);
     egui::Rect::from_center_size(bounds.center(), image_size * scale)
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/itemviewer_gallery.rs"]
+mod tests;

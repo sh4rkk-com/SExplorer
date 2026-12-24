@@ -1682,43 +1682,43 @@ pub fn handle_global_actions(
 
     if !start_filter.is_empty() {
         if crate::gui::explorer_style::EXPLORER_SEARCH_BOX {
-            // Explorer type-ahead: typing selects the next item whose name starts
-            // with what was typed in the last second.
+            /* What was typed less than a second ago still counts. */
             let now = ui.input(|i| i.time);
             let id = egui::Id::new("sx_type_ahead");
-            let (mut buffer, last): (String, f64) =
+            let (mut typed, last): (String, f64) =
                 ui.ctx().data_mut(|d| d.get_temp(id)).unwrap_or_default();
             if now - last > 1.0 {
-                buffer.clear();
+                typed.clear();
             }
-            buffer.push_str(&start_filter.to_lowercase());
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(id, (buffer.clone(), now)));
-
-            let order: Vec<usize> = if filter_state.cached_indices.is_empty() {
-                (0..files.len()).collect()
-            } else {
-                filter_state.cached_indices.clone()
-            };
-            let current = explorer_state.selected_paths.iter().next().cloned();
-            let start = current
-                .as_ref()
-                .and_then(|p| order.iter().position(|&i| &files[i].path == p))
-                .map(|pos| {
-                    if buffer.chars().count() == 1 {
-                        pos + 1
-                    } else {
-                        pos
+            let visible = &filter_state.cached_indices;
+            let focus = explorer_state.selection_focus;
+            /* A space that begins nothing selects what has the focus. */
+            if typed.is_empty() && start_filter == " " {
+                return match focus.and_then(|row| files.get(*visible.get(row)?)) {
+                    Some(file) if !explorer_state.selected_paths.contains(&file.path) => {
+                        Some(ItemViewerAction::Select(file.path.clone()))
                     }
-                })
-                .unwrap_or(0);
-            let n = order.len();
-            for k in 0..n {
-                let idx = order[(start + k) % n];
-                if files[idx].name.to_lowercase().starts_with(&buffer) {
-                    explorer_state.pending_selection_paths = Some(vec![files[idx].path.clone()]);
-                    break;
-                }
+                    _ => action,
+                };
+            }
+            typed.push_str(&start_filter);
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(id, (typed.clone(), now)));
+            let names: Vec<&str> = visible
+                .iter()
+                .filter_map(|&i| files.get(i))
+                .map(|file| file.name.as_str())
+                .collect();
+            let current = focus.filter(|&row| {
+                visible
+                    .get(row)
+                    .and_then(|&i| files.get(i))
+                    .is_some_and(|file| explorer_state.selected_paths.contains(&file.path))
+            });
+            if let Some(row) = type_ahead_target(&typed, &names, current)
+                && let Some(file) = visible.get(row).and_then(|&i| files.get(i))
+            {
+                explorer_state.pending_selection_paths = Some(vec![file.path.clone()]);
             }
             return action;
         }
@@ -2111,318 +2111,275 @@ pub fn filtered_row_index(
     cached_indices.iter().position(|&i| files[i].path == path)
 }
 
+/* What pressing keys did: the selection it asks for, and the row to bring into view. */
+#[derive(Default)]
+pub struct KeyMove {
+    pub action: Option<ItemViewerAction>,
+    pub reveal: Option<usize>,
+}
+
+/* Where a key leads in a list with one item per row. */
+pub fn list_step(key: egui::Key, from: usize, count: usize, page: usize) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let to = match key {
+        egui::Key::ArrowUp => from.saturating_sub(1),
+        egui::Key::ArrowDown => from + 1,
+        egui::Key::PageUp => from.saturating_sub(page.max(1)),
+        egui::Key::PageDown => from.saturating_add(page.max(1)),
+        egui::Key::Home => 0,
+        egui::Key::End => last,
+        _ => return None,
+    };
+    Some(to.min(last))
+}
+
+/* Moves through a list as Explorer does: alone a key takes the selection along, Shift
+stretches it from where it began, Ctrl moves only the focus, and Ctrl with Space selects or
+deselects what has the focus. `step` knows how the view is laid out. */
 pub fn handle_keyboard_navigation(
     ctx: &egui::Context,
-    filtered_indices: &[usize],
-    files: &Vec<FileItem>,
+    visible: &[usize],
+    files: &[FileItem],
     is_drive_view: bool,
-    page_size: usize,
-    explorer_state: &mut ExplorerState,
-) -> Option<ItemViewerAction> {
-    if filtered_indices.is_empty() {
-        return None;
+    step: impl Fn(egui::Key, usize) -> Option<usize>,
+    state: &mut ExplorerState,
+) -> KeyMove {
+    let mut result = KeyMove::default();
+    let item = |row: usize| visible.get(row).and_then(|&i| files.get(i));
+    let selectable = |row: usize| {
+        item(row).is_some_and(|f| !is_drive_view || !is_raw_physical_drive_path(&f.path))
+    };
+    /* Every press counts: a slow frame can hold several of a key that repeats. */
+    let presses: Vec<(egui::Key, egui::Modifiers)> = ctx.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.alt => Some((*key, *modifiers)),
+                _ => None,
+            })
+            .collect()
+    });
+    if presses.is_empty() || visible.is_empty() {
+        return result;
     }
 
-    let is_selectable = |row_idx: usize| -> bool {
-        if !is_drive_view {
-            return true;
+    let mut focus = state
+        .selection_focus
+        .filter(|&row| item(row).is_some())
+        .or_else(|| {
+            let selected = &state.selected_paths;
+            (0..visible.len()).find(|&r| item(r).is_some_and(|f| selected.contains(&f.path)))
+        });
+    for (key, modifiers) in presses {
+        let command = modifiers.ctrl || modifiers.command;
+        if key == egui::Key::Space && command {
+            let Some(file) = focus.and_then(item) else {
+                continue;
+            };
+            result.action = Some(if state.selected_paths.contains(&file.path) {
+                ItemViewerAction::Deselect(file.path.clone())
+            } else {
+                ItemViewerAction::Select(file.path.clone())
+            });
+            state.selection_anchor = focus;
+            state.selection_focus = focus;
+            state.focus_ring = true;
+            continue;
         }
-        let file_idx = filtered_indices[row_idx];
-        !is_raw_physical_drive_path(&files[file_idx].path)
-    };
-
-    let next_selectable = |start: usize, dir: i32| -> Option<usize> {
-        let mut i = start as i32;
-        loop {
-            i += dir;
-            if i < 0 || i >= filtered_indices.len() as i32 {
-                return None;
-            }
-            let idx = i as usize;
-            if is_selectable(idx) {
-                return Some(idx);
-            }
-        }
-    };
-
-    let first_selectable = || (0..filtered_indices.len()).find(|&i| is_selectable(i));
-    let last_selectable = || {
-        (0..filtered_indices.len())
-            .rev()
-            .find(|&i| is_selectable(i))
-    };
-
-    let mut action: Option<ItemViewerAction> = None;
-    let home_pressed = ctx.input(|i| i.key_pressed(egui::Key::Home));
-    let end_pressed = ctx.input(|i| i.key_pressed(egui::Key::End));
-    let page_up_pressed = ctx.input(|i| i.key_pressed(egui::Key::PageUp));
-    let page_down_pressed = ctx.input(|i| i.key_pressed(egui::Key::PageDown));
-
-    let page_target = |current: usize, direction: i32| {
-        let amount = page_size.max(1);
-        let target = if direction < 0 {
-            current.saturating_sub(amount)
+        let backwards = matches!(
+            key,
+            egui::Key::ArrowUp | egui::Key::ArrowLeft | egui::Key::PageUp | egui::Key::Home
+        );
+        let from_end = matches!(key, egui::Key::ArrowUp | egui::Key::End);
+        let target = match focus {
+            Some(row) => step(key, row),
+            None => step(key, 0).map(|_| if from_end { visible.len() - 1 } else { 0 }),
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        let ahead = || (target..visible.len()).find(|&row| selectable(row));
+        let behind = || (0..=target).rev().find(|&row| selectable(row));
+        let target = if backwards {
+            behind().or_else(ahead)
         } else {
-            current
-                .saturating_add(amount)
-                .min(filtered_indices.len() - 1)
+            ahead().or_else(behind)
+        };
+        let Some(target) = target else {
+            continue;
         };
 
-        if is_selectable(target) {
-            Some(target)
-        } else {
-            next_selectable(target, direction).or_else(|| next_selectable(target, -direction))
+        if modifiers.shift {
+            let anchor = state
+                .selection_anchor
+                .filter(|&row| item(row).is_some())
+                .or(focus)
+                .unwrap_or(target);
+            let mut paths = paths_between(visible, files, anchor, target);
+            if is_drive_view {
+                paths.retain(|path| !is_raw_physical_drive_path(path));
+            }
+            if command {
+                paths.extend(state.selected_paths.iter().cloned());
+            }
+            result.action = Some(ItemViewerAction::RangeSelect(paths));
+            state.selection_anchor = Some(anchor);
+        } else if !command {
+            result.action =
+                item(target).map(|file| ItemViewerAction::ReplaceSelection(file.path.clone()));
+            state.selection_anchor = Some(target);
         }
-    };
+        state.focus_ring = command;
+        state.selection_focus = Some(target);
+        focus = Some(target);
+        result.reveal = Some(target);
+    }
+    result
+}
 
-    let current_index = explorer_state
-        .selected_paths
+fn paths_between(visible: &[usize], files: &[FileItem], a: usize, b: usize) -> Vec<PathBuf> {
+    let (first, last) = (a.min(b), a.max(b));
+    visible
         .iter()
-        .next()
-        .and_then(|selected| {
-            filtered_indices
-                .iter()
-                .position(|&i| &files[i].path == selected)
-        });
+        .skip(first)
+        .take(last - first + 1)
+        .filter_map(|&i| files.get(i))
+        .map(|file| file.path.clone())
+        .collect()
+}
 
-    let current_idx = match current_index {
-        Some(idx) => idx,
-        None => {
-            if home_pressed {
-                let first_idx = first_selectable()?;
-                let first = files[filtered_indices[first_idx]].path.clone();
+/* Where to scroll so that `row` shows, or nothing when it already does. The list moves no
+further than it must, except for an item it was asked to show, which it puts in the middle. */
+pub fn scroll_to_show(
+    row: egui::Rangef,
+    offset: f32,
+    view: f32,
+    in_the_middle: bool,
+) -> Option<f32> {
+    if row.min >= offset && row.max <= offset + view {
+        return None;
+    }
+    Some(if in_the_middle {
+        (row.center() - view / 2.0).max(0.0)
+    } else if row.min < offset || row.span() > view {
+        row.min.max(0.0)
+    } else {
+        row.max - view
+    })
+}
 
-                explorer_state.selection_anchor = Some(first_idx);
-                explorer_state.selection_focus = Some(first_idx);
-
-                return Some(ItemViewerAction::ReplaceSelection(first));
-            }
-
-            if end_pressed {
-                let last_idx = last_selectable()?;
-                let last = files[filtered_indices[last_idx]].path.clone();
-
-                explorer_state.selection_anchor = Some(last_idx);
-                explorer_state.selection_focus = Some(last_idx);
-
-                return Some(ItemViewerAction::ReplaceSelection(last));
-            }
-
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                let first_idx = first_selectable()?;
-                let first = files[filtered_indices[first_idx]].path.clone();
-
-                explorer_state.selection_anchor = Some(first_idx);
-                explorer_state.selection_focus = Some(first_idx);
-
-                return Some(ItemViewerAction::ReplaceSelection(first));
-            }
-
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                let last_idx = last_selectable()?;
-                let last = files[filtered_indices[last_idx]].path.clone();
-
-                explorer_state.selection_anchor = Some(last_idx);
-                explorer_state.selection_focus = Some(last_idx);
-
-                return Some(ItemViewerAction::ReplaceSelection(last));
-            }
-
-            return None;
-        }
-    };
-
-    // SHIFT RANGE
-    if ctx.input(|i| i.modifiers.shift) {
-        // Only act when a navigation key was pressed this frame; otherwise merely
-        // holding Shift would emit a RangeSelect every frame and clobber other actions.
-        let nav_pressed = home_pressed
-            || end_pressed
-            || ctx.input(|i| {
-                i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp)
-            });
-        if !nav_pressed {
-            return None;
-        }
-
-        let anchor = explorer_state.selection_anchor.unwrap_or(current_idx);
-        let focus = explorer_state.selection_focus.unwrap_or(current_idx);
-
-        // Validate that anchor and focus are within bounds
-        let anchor_valid = anchor < filtered_indices.len();
-        let focus_valid = focus < filtered_indices.len();
-
-        if !anchor_valid || !focus_valid {
-            // Reset to current position if indices are invalid
-            explorer_state.selection_anchor = Some(current_idx);
-            explorer_state.selection_focus = Some(current_idx);
-            return None;
-        }
-
-        let mut new_focus = focus;
-
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-            if let Some(next) = next_selectable(focus, 1) {
-                new_focus = next;
-            }
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-            if let Some(prev) = next_selectable(focus, -1) {
-                new_focus = prev;
-            }
-        }
-
-        if page_down_pressed {
-            if let Some(next) = page_target(focus, 1) {
-                new_focus = next;
-            }
-        }
-
-        if page_up_pressed {
-            if let Some(prev) = page_target(focus, -1) {
-                new_focus = prev;
-            }
-        }
-
-        if home_pressed {
-            if let Some(first) = first_selectable() {
-                new_focus = first;
-            }
-        }
-
-        if end_pressed {
-            if let Some(last) = last_selectable() {
-                new_focus = last;
-            }
-        }
-
-        explorer_state.selection_anchor = Some(anchor);
-        explorer_state.selection_focus = Some(new_focus);
-
-        let range_start = anchor.min(new_focus);
-        let range_end = anchor.max(new_focus);
-
-        let range_paths: Vec<PathBuf> = filtered_indices[range_start..=range_end]
+/* Selects what the app asked for: a new, renamed or pasted item, or the folder that was
+just left. Returns its row once it is there. */
+pub fn take_wanted_selection(
+    state: &mut ExplorerState,
+    files: &[FileItem],
+    visible: &[usize],
+    is_loading: bool,
+) -> Option<usize> {
+    let rows_of = |wanted: &[PathBuf]| -> Vec<(usize, PathBuf)> {
+        let wanted: std::collections::HashSet<&Path> =
+            wanted.iter().map(PathBuf::as_path).collect();
+        visible
             .iter()
-            .filter(|&&i| {
-                if !is_drive_view {
-                    true
-                } else {
-                    !is_raw_physical_drive_path(&files[i].path)
-                }
-            })
-            .map(|&i| files[i].path.clone())
-            .collect();
-
-        action = Some(ItemViewerAction::RangeSelect(range_paths));
-    }
-    // 🔹 NORMAL NAV
-    else {
-        let mut new_idx = current_idx;
-
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-            if let Some(next) = next_selectable(current_idx, 1) {
-                new_idx = next;
-            }
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-            if let Some(prev) = next_selectable(current_idx, -1) {
-                new_idx = prev;
-            }
-        }
-
-        if page_down_pressed {
-            if let Some(next) = page_target(current_idx, 1) {
-                new_idx = next;
-            }
-        }
-
-        if page_up_pressed {
-            if let Some(prev) = page_target(current_idx, -1) {
-                new_idx = prev;
-            }
-        }
-
-        if home_pressed && let Some(first) = first_selectable() {
-            new_idx = first;
-        }
-
-        if end_pressed && let Some(last) = last_selectable() {
-            new_idx = last;
-        }
-
-        if new_idx != current_idx {
-            let new_path = files[filtered_indices[new_idx]].path.clone();
-
-            explorer_state.selection_anchor = Some(new_idx);
-            explorer_state.selection_focus = Some(new_idx);
-
-            action = Some(ItemViewerAction::ReplaceSelection(new_path));
+            .filter_map(|&i| files.get(i))
+            .enumerate()
+            .filter(|(_, file)| wanted.contains(file.path.as_path()))
+            .map(|(row, file)| (row, file.path.clone()))
+            .collect()
+    };
+    if let Some(wanted) = &state.pending_selection_paths {
+        let found = rows_of(wanted);
+        let complete = found.len() >= wanted.len() || !is_loading;
+        if let (true, Some(first), Some(last)) = (complete, found.first(), found.last()) {
+            let (first, last) = (first.0, last.0);
+            state.selected_paths = found.into_iter().map(|(_, path)| path).collect();
+            state.selection_anchor = Some(first);
+            state.selection_focus = Some(last);
+            state.focus_ring = false;
+            state.pending_selection_paths = None;
+            return Some(first);
         }
     }
-
-    action
+    let wanted = state.navigation_selection.clone()?;
+    let chosen_meanwhile = state.selected_paths.iter().any(|path| *path != wanted);
+    if !is_loading || chosen_meanwhile {
+        state.navigation_selection = None;
+    }
+    if chosen_meanwhile {
+        return None;
+    }
+    let (row, path) = rows_of(&[wanted]).pop()?;
+    let is_new = state.selected_paths.insert(path) || state.selection_focus != Some(row);
+    state.selection_anchor = Some(row);
+    state.selection_focus = Some(row);
+    is_new.then_some(row)
 }
 
 pub fn handle_row_click(
-    row_idx: usize,
+    row: usize,
     file: &FileItem,
     modifiers: egui::Modifiers,
-    filtered_indices: &[usize],
+    visible: &[usize],
     files: &[FileItem],
     drag_state: &DragState,
-    explorer_state: &mut ExplorerState,
+    state: &mut ExplorerState,
 ) -> Option<ItemViewerAction> {
     if drag_state.active {
         return None;
     }
-
+    state.focus_ring = false;
     if modifiers.shift {
-        if let Some(anchor_idx) = explorer_state.selection_anchor {
-            let current_idx = row_idx;
-
-            // Validate that anchor_idx is still within bounds of filtered_indices
-            if anchor_idx < filtered_indices.len() {
-                let range_start = anchor_idx.min(current_idx);
-                let range_end = anchor_idx.max(current_idx);
-
-                let range_paths: Vec<PathBuf> = filtered_indices[range_start..=range_end]
-                    .iter()
-                    .map(|&i| files[i].path.clone())
-                    .collect();
-
-                explorer_state.selection_focus = Some(current_idx);
-                Some(ItemViewerAction::RangeSelect(range_paths))
-            } else {
-                // Anchor is out of bounds, treat as simple selection
-                explorer_state.selection_anchor = Some(row_idx);
-                explorer_state.selection_focus = Some(row_idx);
-                Some(ItemViewerAction::Select(file.path.clone()))
-            }
-        } else {
-            explorer_state.selection_anchor = Some(row_idx);
-            explorer_state.selection_focus = Some(row_idx);
-
-            Some(ItemViewerAction::Select(file.path.clone()))
+        /* Without a click before it, Shift starts at the top, as in Explorer. */
+        let anchor = state
+            .selection_anchor
+            .or(state.selection_focus)
+            .filter(|&anchor| anchor < visible.len())
+            .unwrap_or(0);
+        let mut paths = paths_between(visible, files, anchor, row);
+        if modifiers.ctrl {
+            paths.extend(state.selected_paths.iter().cloned());
         }
-    } else if modifiers.ctrl {
-        explorer_state.selection_anchor = Some(row_idx);
-        explorer_state.selection_focus = Some(row_idx);
-
-        // Ctrl+click toggles, like Windows Explorer
-        Some(if explorer_state.selected_paths.contains(&file.path) {
-            ItemViewerAction::Deselect(file.path.clone())
-        } else {
-            ItemViewerAction::Select(file.path.clone())
-        })
-    } else {
-        explorer_state.selection_anchor = Some(row_idx);
-        explorer_state.selection_focus = Some(row_idx);
-
-        Some(ItemViewerAction::ReplaceSelection(file.path.clone()))
+        state.selection_anchor = Some(anchor);
+        state.selection_focus = Some(row);
+        return Some(ItemViewerAction::RangeSelect(paths));
     }
+    state.selection_anchor = Some(row);
+    state.selection_focus = Some(row);
+    let path = file.path.clone();
+    Some(if !modifiers.ctrl {
+        ItemViewerAction::ReplaceSelection(path)
+    } else if state.selected_paths.contains(&path) {
+        ItemViewerAction::Deselect(path)
+    } else {
+        ItemViewerAction::Select(path)
+    })
+}
+
+/* The next item whose name begins with what was typed, starting below the one in use.
+Pressing one letter again and again walks through everything that begins with it. */
+pub fn type_ahead_target(typed: &str, names: &[&str], current: Option<usize>) -> Option<usize> {
+    let typed = typed.to_lowercase();
+    let first = typed.chars().next()?;
+    let starts = |wanted: &str, row: usize| names[row].to_lowercase().starts_with(wanted);
+    let from = |start: usize| (0..names.len()).map(move |k| (start + k) % names.len());
+    let next = current.map_or(0, |row| row + 1);
+    let one_letter = typed.chars().count() == 1;
+    let start = if one_letter {
+        next
+    } else {
+        current.unwrap_or(0)
+    };
+    from(start).find(|&row| starts(&typed, row)).or_else(|| {
+        let repeated = typed.chars().all(|c| c == first);
+        repeated
+            .then(|| from(next).find(|&row| starts(&first.to_string(), row)))
+            .flatten()
+    })
 }
 
 // Action for a plain (unmodified) double-click on a row. Opening requires a
@@ -3095,5 +3052,6 @@ pub fn draw_empty_item_viewer_area(
     action
 }
 
+#[cfg(test)]
 #[path = "../../../../tests/unit/itemviewer_helper.rs"]
 mod tests;

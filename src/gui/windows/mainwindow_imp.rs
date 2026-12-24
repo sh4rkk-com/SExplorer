@@ -3172,68 +3172,12 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                     .clear();
             }
             ItemViewerAction::RangeSelect(paths) => {
-                // Set selection_focus to the edge of the range that is farthest from the anchor
-                let new_focus = {
-                    let view = explorer.active_tab().view(explorer.focused_split);
-                    if let Some(anchor_idx) = view.explorer_state.selection_anchor {
-                        if let (Some(first_path), Some(last_path)) = (paths.first(), paths.last()) {
-                            // Check if we're in a filtered view
-                            let is_filtered = (view.item_viewer_filter_state.active
-                                && !view.item_viewer_filter_state.query.is_empty())
-                                || view.item_viewer_filter_state.cached_indices.len()
-                                    != view.files.len();
-
-                            let (first_idx, last_idx) = if is_filtered {
-                                // Use filtered indices
-                                (
-                                    view.item_viewer_filter_state
-                                        .cached_indices
-                                        .iter()
-                                        .position(|&i| &view.files[i].path == first_path)
-                                        .unwrap_or(anchor_idx),
-                                    view.item_viewer_filter_state
-                                        .cached_indices
-                                        .iter()
-                                        .position(|&i| &view.files[i].path == last_path)
-                                        .unwrap_or(anchor_idx),
-                                )
-                            } else {
-                                // Use original file indices (unfiltered view)
-                                (
-                                    view.files
-                                        .iter()
-                                        .position(|f| &f.path == first_path)
-                                        .unwrap_or(anchor_idx),
-                                    view.files
-                                        .iter()
-                                        .position(|f| &f.path == last_path)
-                                        .unwrap_or(anchor_idx),
-                                )
-                            };
-
-                            // If moving down, focus the last item; if moving up, focus the first item
-                            Some(if anchor_idx <= first_idx {
-                                last_idx // moved down
-                            } else {
-                                first_idx // moved up
-                            })
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-
                 // Clear current selection and add all range-selected files
                 let side = explorer.focused_split;
                 let view = explorer.active_tab_mut().view_mut(side);
                 view.explorer_state.selected_paths.clear();
                 for path in &paths {
                     view.explorer_state.selected_paths.insert(path.clone());
-                }
-                if let Some(focus) = new_focus {
-                    view.explorer_state.selection_focus = Some(focus);
                 }
             }
             ItemViewerAction::Open(path) => {
