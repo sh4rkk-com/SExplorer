@@ -54,6 +54,11 @@ pub fn own_place_named(name: &str) -> Option<PathBuf> {
     Some(PathBuf::from(place))
 }
 
+/* The path a "file:" address stands for. */
+pub fn path_of_url(url: &str) -> Option<PathBuf> {
+    crate::core::utils::clipboard::parse_uris(url).pop()
+}
+
 /* Up from a share or a computer is the Network page rather than the folder it hangs in. */
 pub fn own_place_above(path: &Path) -> Option<PathBuf> {
     let on_network = is_address(path) || share_root(path).is_some_and(|root| root == path);

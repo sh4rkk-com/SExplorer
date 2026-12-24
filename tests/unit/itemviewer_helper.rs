@@ -467,11 +467,9 @@ fn typing_finds_names_and_one_letter_walks_through_them() {
 #[test]
 fn the_list_scrolls_no_further_than_it_must() {
     let row = |top: f32| egui::Rangef::new(top, top + 20.0);
-    assert_eq!(scroll_to_show(row(40.0), 0.0, 100.0, false), None);
-    assert_eq!(scroll_to_show(row(90.0), 0.0, 100.0, false), Some(10.0));
-    assert_eq!(scroll_to_show(row(30.0), 50.0, 100.0, false), Some(30.0));
-    assert_eq!(scroll_to_show(row(500.0), 0.0, 100.0, true), Some(460.0));
-    assert_eq!(scroll_to_show(row(5.0), 50.0, 100.0, true), Some(0.0));
+    assert_eq!(scroll_to_show(row(40.0), 0.0, 100.0), None);
+    assert_eq!(scroll_to_show(row(90.0), 0.0, 100.0), Some(10.0));
+    assert_eq!(scroll_to_show(row(30.0), 50.0, 100.0), Some(30.0));
 }
 
 #[test]

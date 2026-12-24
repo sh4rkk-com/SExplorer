@@ -216,6 +216,22 @@ fn a_menu_list_is_read_once_while_it_is_open() {
             }
         });
     };
-    [true, true, true, false, false, true].map(&mut frame);
+    for open in [true, true, true, false, false, true] {
+        frame(open);
+    }
     assert_eq!(reads, 2);
+}
+
+#[test]
+fn the_open_tab_stays_in_sight_among_more_tabs_than_fit() {
+    use super::first_shown_tab;
+    /* A new tab at the end, the first one again, one that is already in sight. */
+    assert_eq!(first_shown_tab(0, 0, 12, 16, Some(15)), 4);
+    assert_eq!(first_shown_tab(4, 0, 12, 16, Some(0)), 0);
+    assert_eq!(first_shown_tab(4, 0, 12, 16, Some(8)), 4);
+    /* The wheel stops at both ends, and closing tabs leaves no gap. */
+    assert_eq!(first_shown_tab(0, -1, 12, 16, None), 0);
+    assert_eq!(first_shown_tab(3, 5, 12, 16, None), 4);
+    assert_eq!(first_shown_tab(4, 0, 12, 13, None), 1);
+    assert_eq!(first_shown_tab(4, 0, 3, 3, None), 0);
 }

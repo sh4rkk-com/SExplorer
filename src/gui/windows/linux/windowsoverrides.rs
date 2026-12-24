@@ -43,6 +43,8 @@ static SYSTEM_THEME_CHANGED: AtomicBool = AtomicBool::new(false);
 static TAB_OVER_X: AtomicI32 = AtomicI32::new(NO_TAB);
 static DROPPED_ON_STRIP: Mutex<Option<(u32, i32)>> = Mutex::new(None);
 static MOVED_BY_SYSTEM: AtomicBool = AtomicBool::new(false);
+/* As the window manager last said, whoever asked for it. */
+static FULL_SCREEN: AtomicBool = AtomicBool::new(false);
 static OWN: AtomicU32 = AtomicU32::new(0);
 static FLOATING: Mutex<Option<Bounds>> = Mutex::new(None);
 
@@ -395,6 +397,12 @@ fn listen(window: Window) -> Answer<()> {
                 );
                 request_repaint();
             }
+            Event::PropertyNotify(change)
+                if change.window == window && change.atom == x.a._NET_WM_STATE =>
+            {
+                let on = x.has_state(window, &[x.a._NET_WM_STATE_FULLSCREEN]);
+                FULL_SCREEN.store(on, Ordering::Release);
+            }
             Event::PropertyNotify(change) if change.window == settings => {
                 SYSTEM_THEME_CHANGED.store(true, Ordering::Release);
                 request_repaint();
@@ -527,8 +535,23 @@ pub fn set_maximized(hwnd: HWND, on: bool) {
     });
 }
 
+fn is_full_screen(hwnd: HWND) -> bool {
+    with(|x| Ok(x.has_state(hwnd.x11(), &[x.a._NET_WM_STATE_FULLSCREEN]))).unwrap_or(false)
+}
+
+/* The caption button: out of full screen first, as a maximised window would not show. */
 pub fn toggle_window_fullscreen(hwnd: HWND) {
-    set_maximized(hwnd, !is_maximized(hwnd));
+    if is_full_screen(hwnd) {
+        toggle_full_screen(hwnd);
+    } else {
+        set_maximized(hwnd, !is_maximized(hwnd));
+    }
+}
+
+/* The whole monitor, panels included. */
+pub fn toggle_full_screen(hwnd: HWND) {
+    let on = !is_full_screen(hwnd);
+    set_state(hwnd, on, |a| (a._NET_WM_STATE_FULLSCREEN, 0));
 }
 
 pub fn minimize_window(hwnd: HWND) {
@@ -646,22 +669,26 @@ pub fn take_drop_on_strip() -> Option<(HWND, i32)> {
     Some((HWND::from_x11(window), x))
 }
 
-/* Like File Explorer, a new window never lies exactly over another one. */
-pub fn cascade_window(hwnd: HWND) {
-    const STEP: f32 = 26.0;
-    let Some((bounds, _)) = normal_bounds(hwnd) else {
-        return;
-    };
-    let taken: Vec<(i32, i32)> = window_family::other_windows_in_use()
+const CASCADE_STEP: f32 = 26.0;
+
+fn window_places() -> Vec<(i32, i32)> {
+    window_family::other_windows_in_use()
         .into_iter()
         .filter(|other| !is_maximized(*other))
         .filter_map(client_origin)
-        .collect();
+        .collect()
+}
+
+/* Like File Explorer, a new window never lies exactly over another one. */
+pub fn cascade_window(hwnd: HWND) {
+    let Some((bounds, _)) = normal_bounds(hwnd) else {
+        return;
+    };
     let Some(work) = with(|x| x.work_area(bounds.x, bounds.y)) else {
         return;
     };
-    let step = (STEP * pixels_per_point()).round() as i32;
-    let (x, y) = free_spot(bounds, step, &taken, work);
+    let step = (CASCADE_STEP * pixels_per_point()).round() as i32;
+    let (x, y) = free_spot(bounds, step, &window_places(), work);
     if (x, y) != (bounds.x, bounds.y) {
         set_window_position(hwnd, x, y);
     }
@@ -732,6 +759,88 @@ pub fn set_window_mode(hwnd: HWND, mode: &WindowSizeMode) {
     configure(hwnd, &change);
 }
 
+/* Where a new window goes, in one request: the window manager answers later, so a size read
+back in between would still be the old one. */
+pub fn place_new_window(
+    hwnd: HWND,
+    mode: &WindowSizeMode,
+    position: Option<(i32, i32)>,
+    maximized: bool,
+) {
+    let size = match mode {
+        WindowSizeMode::Custom { width, height } => (*width, *height),
+        WindowSizeMode::FullScreen => DEFAULT_WINDOW_SIZE,
+    };
+    let Some(work) = with(|x| {
+        let (left, top) = match position {
+            Some(position) => position,
+            None => {
+                let pointer = x.c.query_pointer(x.root)?.reply()?;
+                (pointer.root_x.into(), pointer.root_y.into())
+            }
+        };
+        x.work_area(left, top)
+    }) else {
+        return;
+    };
+    let mut bounds = start_bounds(size, position, work);
+    if !maximized {
+        let step = (CASCADE_STEP * pixels_per_point()).round() as i32;
+        (bounds.x, bounds.y) = free_spot(bounds, step, &window_places(), work);
+    }
+    configure(
+        hwnd,
+        &ConfigureWindowAux::new()
+            .x(bounds.x)
+            .y(bounds.y)
+            .width(bounds.width as u32)
+            .height(bounds.height as u32),
+    );
+    if maximized {
+        open_maximized(hwnd);
+    }
+}
+
+/* Window managers only listen to requests about windows they already show. One that is still to
+appear carries its state with it instead. */
+fn open_maximized(hwnd: HWND) {
+    let shown = with(|x| {
+        let window = hwnd.x11();
+        let shown = x.c.get_window_attributes(window)?.reply()?.map_state != MapState::UNMAPPED;
+        if !shown {
+            x.c.change_property32(
+                PropMode::REPLACE,
+                window,
+                x.a._NET_WM_STATE,
+                AtomEnum::ATOM,
+                &[
+                    x.a._NET_WM_STATE_MAXIMIZED_HORZ,
+                    x.a._NET_WM_STATE_MAXIMIZED_VERT,
+                ],
+            )?;
+        }
+        Ok(shown)
+    });
+    if shown.unwrap_or(false) {
+        set_maximized(hwnd, true);
+    }
+}
+
+fn start_bounds(size: (f32, f32), position: Option<(i32, i32)>, work: Rect) -> Bounds {
+    let width = (size.0.round() as i32).min(work.width()).max(1);
+    let height = (size.1.round() as i32).min(work.height()).max(1);
+    let (x, y) = position.unwrap_or((
+        work.left + (work.width() - width) / 2,
+        work.top + (work.height() - height) / 2,
+    ));
+    Bounds {
+        x: x.clamp(work.left, (work.right - width).max(work.left)),
+        y: y.clamp(work.top, (work.bottom - height).max(work.top)),
+        width,
+        height,
+    }
+}
+
 /* A place and size remembered from another monitor must not put the window out of reach. */
 pub fn clamp_window_to_monitor_work_area(hwnd: HWND) {
     let Some((rect, work)) = with(|x| {
@@ -764,7 +873,8 @@ pub fn save_manual_window_size(hwnd: HWND) {
     };
     let maximized = is_maximized(hwnd);
     save_window_was_maximized(maximized);
-    if !maximized && rect.width() > 0 && rect.height() > 0 {
+    let fills_screen = maximized || is_full_screen(hwnd);
+    if !fills_screen && rect.width() > 0 && rect.height() > 0 {
         save_window_position(rect.left, rect.top);
         save_window_size(rect.width() as f32, rect.height() as f32);
     }
@@ -817,6 +927,11 @@ pub fn resize_direction(size: egui::Vec2, at: egui::Pos2) -> Option<ResizeDirect
     })
 }
 
+/* A window that fills the screen cannot be resized by its edges. */
+fn has_edges(window: &egui::ViewportInfo) -> bool {
+    !window.maximized.unwrap_or(false) && !FULL_SCREEN.load(Ordering::Acquire)
+}
+
 /* Runs before egui sees the input. A press on the edge resizes the window and is kept from
 whatever is drawn there. */
 pub fn filter_input(ctx: &Context, input: &mut egui::RawInput) {
@@ -858,8 +973,7 @@ pub fn filter_input(ctx: &Context, input: &mut egui::RawInput) {
         .screen_rect
         .unwrap_or_else(|| ctx.content_rect())
         .size();
-    let maximized = input.viewport().maximized.unwrap_or(false);
-    if maximized {
+    if !has_edges(input.viewport()) {
         return;
     }
     input.events.retain(|event| {
@@ -884,14 +998,14 @@ pub fn filter_input(ctx: &Context, input: &mut egui::RawInput) {
 
 /* Runs at the end of a frame, so the edge's cursor wins over what lies below. */
 pub fn show_resize_cursor(ctx: &Context) {
-    let (maximized, down, at) = ctx.input(|i| {
+    let (edges, down, at) = ctx.input(|i| {
         (
-            i.viewport().maximized.unwrap_or(false),
+            has_edges(i.viewport()),
             i.pointer.any_down(),
             i.pointer.hover_pos(),
         )
     });
-    if maximized || down {
+    if !edges || down {
         return;
     }
     if let Some(direction) = at.and_then(|at| resize_direction(ctx.content_rect().size(), at)) {

@@ -130,7 +130,8 @@ fn main() -> eframe::Result<()> {
 
     // Supplying normal-window geometry alongside a maximized viewport can
     // make Windows briefly realize the restore rectangle before maximizing.
-    if !should_maximize {
+    // Linux needs it as the place to go back to.
+    if !should_maximize || cfg!(not(windows)) {
         viewport = viewport
             .with_inner_size(window_size)
             .with_position(initial_position);

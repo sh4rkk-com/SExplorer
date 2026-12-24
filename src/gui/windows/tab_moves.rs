@@ -153,8 +153,13 @@ impl MainWindow {
         let rects: TabRects = ctx
             .data(|data| data.get_temp(egui::Id::new(TAB_RECTS)))
             .unwrap_or_default();
+        /* Tabs scrolled out of the strip on the left. */
+        let before = rects
+            .first()
+            .and_then(|(id, _)| self.tabs.iter().position(|tab| tab.id == *id))
+            .unwrap_or(0);
         self.strip_x(ctx, screen_x)
-            .map_or(self.tabs.len(), |x| tab_insertion(&rects, x))
+            .map_or(self.tabs.len(), |x| before + tab_insertion(&rects, x))
     }
 
     fn strip_x(&self, ctx: &egui::Context, screen_x: i32) -> Option<f32> {

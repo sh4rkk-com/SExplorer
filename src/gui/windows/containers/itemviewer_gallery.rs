@@ -526,13 +526,13 @@ pub fn draw_gallery_view(
             explorer_state,
         );
         action = moved.action.or(action);
-        reveal = moved.reveal.map(|row| (row, false));
+        reveal = moved.reveal;
     }
-    let was_wanted = explorer_state.navigation_selection.is_some();
     if let Some(row) =
         take_wanted_selection(explorer_state, files, filtered_indices, loading.is_some())
     {
-        reveal = Some((row, was_wanted));
+        /* Only as far as needed: a folder come back to keeps its place. */
+        reveal = Some(row);
     }
 
     let mut current_hovered_drop_target: Option<PathBuf> = None;
@@ -550,7 +550,7 @@ pub fn draw_gallery_view(
     }
     .id_salt(scroll_salt)
     .auto_shrink([false, false]);
-    if let Some((row, in_the_middle)) = reveal
+    if let Some(row) = reveal
         && row < layout.position_band.len()
     {
         /* Offsets are relative to the content, so scroll by the item's own position. */
@@ -560,12 +560,12 @@ pub fn draw_gallery_view(
             .unwrap_or_default();
         if horizontal {
             let span = item.x_range().expand(LEFT_MARGIN);
-            if let Some(to) = scroll_to_show(span, offset.x, view_rect.width(), in_the_middle) {
+            if let Some(to) = scroll_to_show(span, offset.x, view_rect.width()) {
                 scroll = scroll.horizontal_scroll_offset(to);
             }
         } else {
             let span = with_header_above(&layout, row, item.y_range());
-            if let Some(to) = scroll_to_show(span, offset.y, view_rect.height(), in_the_middle) {
+            if let Some(to) = scroll_to_show(span, offset.y, view_rect.height()) {
                 scroll = scroll.vertical_scroll_offset(to);
             }
         }

@@ -321,16 +321,16 @@ pub fn draw_item_viewer(
                 explorer_state,
             );
             action = moved.action.or(action);
-            reveal = moved.reveal.map(|row| (row, false));
+            reveal = moved.reveal;
         }
-        let was_wanted = explorer_state.navigation_selection.is_some();
         if let Some(row) = take_wanted_selection(
             explorer_state,
             files,
             &filter_state.cached_indices,
             is_loading,
         ) {
-            reveal = Some((row, was_wanted));
+            /* Only as far as needed: a folder come back to keeps its place. */
+            reveal = Some(row);
         }
         // IMPORTANT: register background interaction before TableBuilder.
         let bg_response = table_background_response(ui);
@@ -386,11 +386,11 @@ pub fn draw_item_viewer(
                 pointer.is_none_or(|pos| pos.y <= header_bottom)
             });
 
-            let scroll_to = reveal.and_then(|(row, in_the_middle)| {
+            let scroll_to = reveal.and_then(|row| {
                 let offset = egui::scroll_area::State::load(ui.ctx(), scroll_id)
                     .map_or(0.0, |state| state.offset.y);
                 let span = grouping::row_span(&filter_state.groups, row, layout.row_height);
-                scroll_to_show(span, offset, list_height, in_the_middle)
+                scroll_to_show(span, offset, list_height)
             });
             let mut table = TableBuilder::new(ui)
                 .vscroll(true)

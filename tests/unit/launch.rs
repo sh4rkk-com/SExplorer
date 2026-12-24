@@ -182,3 +182,15 @@ fn folders_with_names_that_are_no_text_can_be_opened() {
     assert_eq!(options.paths, [std::path::Path::new(name)]);
     assert_eq!(options.select.as_deref(), Some(std::path::Path::new(name)));
 }
+
+#[cfg(not(windows))]
+#[test]
+fn a_typed_file_address_is_the_path_it_stands_for() {
+    assert_eq!(
+        path_of_url("file:///home/with%20space"),
+        Some(PathBuf::from("/home/with space"))
+    );
+    for other in ["https://example.org/a", "/home", "file name", "files:/x"] {
+        assert_eq!(path_of_url(other), None);
+    }
+}

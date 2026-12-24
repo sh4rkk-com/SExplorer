@@ -34,7 +34,7 @@ use crate::gui::windows::settings::{HOTKEYS, draw_settings_window, hotkey_presse
 use crate::gui::windows::structs::{AppSettings, Navigation, ThemeCustomizer};
 use crate::gui::windows::tab_moves::{hand_off_tab, received_tab};
 use crate::gui::windows::updates::{draw_update_window, start_update_check};
-use crate::gui::windows::windowsoverrides::toggle_window_fullscreen;
+use crate::gui::windows::windowsoverrides::toggle_full_screen;
 use crate::gui::windows::windowsoverrides::{mark_clipboard_dirty, save_manual_window_size};
 use crossbeam_channel::Receiver;
 use crossbeam_channel::{Sender, unbounded};
@@ -249,7 +249,61 @@ pub(crate) fn swap_in_relisted_files(view: &mut TabView, files: Vec<FileItem>) {
         .retain(|path| present.contains(path.as_path()));
     drop(present);
     view.files = files;
+    forget_positions(view);
+}
+
+/* Positions in a list mean nothing in the next one, which may be shorter. */
+fn forget_positions(view: &mut TabView) {
+    view.item_viewer_filter_state.cached_indices.clear();
     view.item_viewer_filter_state.dirty = true;
+}
+
+/* Keeps what is selected in the folder a view shows, for when the view comes back to it. */
+fn remember_selection(view: &mut TabView) {
+    /* Finding a selection again takes time with every item in it. */
+    const MOST: usize = 200;
+    let state = &mut view.explorer_state;
+    /* Left again before the list was there to select anything. */
+    if state.pending_selection_paths.is_some() && state.selected_paths.is_empty() {
+        return;
+    }
+    let Some(folder) = view.loaded_path.clone() else {
+        return;
+    };
+    if state.selected_paths.is_empty() || state.selected_paths.len() > MOST {
+        state.left_selections.remove(&folder);
+    } else {
+        let selected = state.selected_paths.iter().cloned().collect();
+        state.left_selections.insert(folder, selected);
+    }
+}
+
+/* Going up selects the folder one comes from; going back what was selected there before. */
+fn selection_on_return(view: &TabView, going_up: bool) -> Option<Vec<PathBuf>> {
+    let state = &view.explorer_state;
+    let folder = &view.nav.current;
+    let come_from = state
+        .navigation_history
+        .get(folder)
+        .map(|child| vec![child.clone()]);
+    if going_up {
+        return come_from;
+    }
+    state.left_selections.get(folder).cloned().or(come_from)
+}
+
+/* The part of a selection to come that a finished list can still fulfil. */
+fn settle_pending_selection(view: &mut TabView) {
+    if !view.is_settled() {
+        return;
+    }
+    let Some(mut pending) = view.explorer_state.pending_selection_paths.take() else {
+        return;
+    };
+    let present: std::collections::HashSet<&Path> =
+        view.shown_files().map(|file| file.path.as_path()).collect();
+    pending.retain(|path| present.contains(path.as_path()));
+    view.explorer_state.pending_selection_paths = Some(pending).filter(|paths| !paths.is_empty());
 }
 
 impl Drop for MainWindow {
@@ -311,13 +365,15 @@ impl MainWindow {
             &current_settings,
         );
         self.active_tab = self.tabs.len() - 1;
+        self.focused_split = SplitSide::Primary;
         self.mark_tab_infos_dirty();
     }
 
     pub fn open_new_tab_in_background(&mut self, path: PathBuf) {
-        let active_tab = self.active_tab;
+        let (active_tab, focused_split) = (self.active_tab, self.focused_split);
         self.open_new_tab(path);
         self.active_tab = active_tab;
+        self.focused_split = focused_split;
     }
 
     pub fn open_startup_paths(&mut self, paths: &[PathBuf]) {
@@ -860,7 +916,7 @@ impl MainWindow {
         if !again {
             let query = crate::core::search::NameQuery::new(&search.request.query);
             view.files.retain(|file| query.matches(&file.name));
-            view.item_viewer_filter_state.dirty = true;
+            forget_positions(view);
         }
         view.search = Some(search);
         view.rx = Some(rx);
@@ -888,6 +944,7 @@ impl MainWindow {
             && self.active_tab().view(side).loaded_path.as_deref() == Some(current_path.as_path());
         if !in_place {
             self.sync_directory_settings();
+            remember_selection(self.active_tab_mut().view_mut(side));
         }
         let current_settings = self.settings_window.current_settings.clone();
 
@@ -910,8 +967,7 @@ impl MainWindow {
                 view.explorer_state.selected_paths.clear();
                 view.explorer_state.selection_anchor = None;
                 view.explorer_state.selection_focus = None;
-                view.item_viewer_filter_state.dirty = true;
-                view.item_viewer_filter_state.cached_indices.clear();
+                forget_positions(view);
             }
         }
         if !in_place {
@@ -1709,7 +1765,9 @@ impl MainWindow {
     }
 
     pub fn handle_draw_settings_window(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+        if !self.global_shortcuts_disabled(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
+        {
             self.settings_window.open = true;
         }
         if !self.settings_window.open {
@@ -1923,21 +1981,17 @@ impl MainWindow {
                 }
             }
             self.mark_tab_infos_dirty();
+            let side = self.focused_split;
+            let view = self.active_tab_mut().view_mut(side);
+            let selection = selection_on_return(view, matches!(action, ItemViewerNavAction::Up));
+            view.explorer_state.pending_selection_paths = selection;
             self.load_path();
 
-            // Restore selection for Back and Up actions
-            if matches!(action, ItemViewerNavAction::Back | ItemViewerNavAction::Up) {
-                let current_path = self.current_nav().current.clone();
-                let side = self.focused_split;
-                let explorer_state = &mut self.active_tab_mut().view_mut(side).explorer_state;
-                if let Some(last_visited) = explorer_state.navigation_history.get(&current_path) {
-                    explorer_state.navigation_selection = Some(last_visited.clone());
-                } else {
-                    explorer_state.navigation_selection = None;
-                }
-                explorer_state.selection_anchor = None;
-                explorer_state.selected_paths.clear();
-                explorer_state.selection_focus = None;
+            /* The tiles of This PC are there at once; lists select when they are complete. */
+            let view = self.active_tab_mut().view_mut(side);
+            if view.nav.is_root() {
+                let selection = view.explorer_state.pending_selection_paths.take();
+                view.explorer_state.selected_paths = selection.into_iter().flatten().collect();
             }
         } else {
             if let Some(path) = tabbar_action.as_ref().and_then(|t| t.nav_to.as_ref()) {
@@ -2443,7 +2497,61 @@ impl MainWindow {
         }
     }
 
-    fn global_shortcuts_disabled(&self, ctx: &egui::Context) -> bool {
+    fn dialog_is_open(&self) -> bool {
+        #[cfg(not(windows))]
+        if crate::core::file_dialogs::current().is_some() {
+            return true;
+        }
+        self.theme_customizer.open
+            || self.settings_window.open
+            || self.about_window.open
+            || self.update_window.open
+            || self.batch_rename.is_some()
+            || self.go_to.is_some()
+            || self.tags_state.picker.is_some()
+    }
+
+    pub(crate) fn key_owner(&self, ctx: &egui::Context) -> KeyOwner {
+        if self.dialog_is_open() {
+            KeyOwner::Dialog
+        } else if egui::Popup::is_any_open(ctx) || self.tags_state.delete_confirmation.is_some() {
+            /* Drawn together with the list, like the menus. */
+            KeyOwner::Menu
+        } else {
+            KeyOwner::Window
+        }
+    }
+
+    /* What waited for the list just drawn and did not come with it. */
+    pub(crate) fn forget_lost_waits(&mut self) {
+        let tab = self.active_tab_mut();
+        for view in std::iter::once(&mut tab.primary_view).chain(tab.split_view.as_mut()) {
+            settle_pending_selection(view);
+        }
+        self.forget_lost_rename();
+    }
+
+    /* A name being typed belongs to an item on screen. When the item is gone, because the
+    folder was left or something else removed it, so is the typing. */
+    fn forget_lost_rename(&mut self) {
+        let Some(path) = self.rename_state.as_ref().map(|state| &state.path) else {
+            return;
+        };
+        let tab = self.active_tab();
+        let mut views = std::iter::once(&tab.primary_view).chain(tab.split_view.as_ref());
+        let lost = views.all(|view| {
+            if crate::core::launch::is_virtual_path(&view.nav.current) {
+                /* Nothing on a page can be given another name. */
+                return true;
+            }
+            view.is_settled() && !view.shown_files().any(|file| &file.path == path)
+        });
+        if lost {
+            self.rename_state = None;
+        }
+    }
+
+    pub(crate) fn global_shortcuts_disabled(&self, ctx: &egui::Context) -> bool {
         let topbar_menu_open = ctx.memory(|mem| {
             mem.data
                 .get_temp::<bool>(egui::Id::new("topbar_hamburger_menu"))
@@ -2451,14 +2559,7 @@ impl MainWindow {
         });
 
         let active_tab = self.active_tab();
-        self.theme_customizer.open
-            || self.settings_window.open
-            || self.about_window.open
-            || self.batch_rename.is_some()
-            || self.go_to.is_some()
-            || self.update_window.open
-            || self.tags_state.picker.is_some()
-            || self.tags_state.delete_confirmation.is_some()
+        self.key_owner(ctx) != KeyOwner::Window
             || self
                 .rename_state
                 .as_ref()
@@ -2681,7 +2782,7 @@ impl MainWindow {
 
     fn toggle_fullscreen(&mut self) {
         if let Some(hwnd) = self.hwnd {
-            toggle_window_fullscreen(hwnd);
+            toggle_full_screen(hwnd);
         }
     }
 
@@ -2869,6 +2970,40 @@ pub(crate) fn numbered_tab(number: usize, count: usize) -> Option<usize> {
     }
 }
 
+/* Who the keyboard belongs to: whatever lies over the window comes first. */
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum KeyOwner {
+    Window,
+    Menu,
+    Dialog,
+}
+
+/* Takes out of a frame's input what the window under a dialog or an open menu must not see.
+The caller puts it back before the dialogs are drawn. */
+pub(crate) fn hold_back_keys(events: &mut Vec<egui::Event>, owner: KeyOwner) -> Vec<egui::Event> {
+    use egui::{Event, Key};
+    if owner == KeyOwner::Window {
+        return Vec::new();
+    }
+    let (held, kept) = std::mem::take(events)
+        .into_iter()
+        .partition(|event| match event {
+            Event::Key {
+                key: Key::Escape | Key::Enter | Key::Space,
+                ..
+            } => owner == KeyOwner::Dialog,
+            Event::Key { .. }
+            | Event::Text(_)
+            | Event::Copy
+            | Event::Cut
+            | Event::Paste(_)
+            | Event::Ime(_) => true,
+            _ => false,
+        });
+    *events = kept;
+    held
+}
+
 fn tab_by_number(ctx: &egui::Context, count: usize) -> Option<usize> {
     use egui::Key;
     let keys = [
@@ -2895,7 +3030,7 @@ pub(crate) fn active_tab_after_close(active: usize, closed: usize, remaining: us
     if closed < active {
         active - 1
     } else {
-        active.min(remaining - 1)
+        active.min(remaining.saturating_sub(1))
     }
 }
 // Index of the tab with `id`. Ids come from a cached list that can be stale,
@@ -2903,6 +3038,10 @@ pub(crate) fn active_tab_after_close(active: usize, closed: usize, remaining: us
 fn tab_index_for_id(mut tab_ids: impl Iterator<Item = u64>, id: u64) -> Option<usize> {
     tab_ids.position(|t| t == id)
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/window_state.rs"]
+mod window_state_tests;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/tabs_and_shell.rs"]
@@ -3008,7 +3147,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                     (new_order, is_drive_view, is_recycle_bin_view, snapshot)
                 };
 
-                if let Some(order) = new_order {
+                if let (Some(order), Some(snapshot)) = (new_order, snapshot) {
                     explorer.apply_item_viewer_column_order(
                         side,
                         is_drive_view,
@@ -3017,7 +3156,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
                     );
                     let _ = persist_directory_settings_snapshot(
                         &mut explorer.settings_window.current_settings,
-                        snapshot.expect("changed column visibility must have a snapshot"),
+                        snapshot,
                     );
                     explorer.save_app_settings_to_disk();
                 }
@@ -3213,10 +3352,8 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
             ItemViewerAction::Select(path) => {
                 let idx = {
                     let view = explorer.active_tab().view(explorer.focused_split);
-                    view.item_viewer_filter_state
-                        .cached_indices
-                        .iter()
-                        .position(|&i| view.files[i].path == path)
+                    view.shown_files()
+                        .position(|file| file.path == path)
                         .or_else(|| view.files.iter().position(|f| f.path == path))
                 };
 
@@ -3240,11 +3377,7 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
             ItemViewerAction::SelectAll => {
                 let selected: Vec<PathBuf> = {
                     let view = explorer.active_tab().view(explorer.focused_split);
-                    view.item_viewer_filter_state
-                        .cached_indices
-                        .iter()
-                        .map(|&idx| view.files[idx].path.clone())
-                        .collect()
+                    view.shown_files().map(|file| file.path.clone()).collect()
                 };
                 let side = explorer.focused_split;
                 let view = explorer.active_tab_mut().view_mut(side);
@@ -3256,12 +3389,8 @@ pub fn handle_pending_actions(pending_action: Option<ItemViewerAction>, explorer
             ItemViewerAction::InvertSelection => {
                 let side = explorer.focused_split;
                 let view = explorer.active_tab_mut().view_mut(side);
-                let visible: Vec<PathBuf> = view
-                    .item_viewer_filter_state
-                    .cached_indices
-                    .iter()
-                    .map(|&idx| view.files[idx].path.clone())
-                    .collect();
+                let visible: Vec<PathBuf> =
+                    view.shown_files().map(|file| file.path.clone()).collect();
                 let selected = &mut view.explorer_state.selected_paths;
                 for path in visible {
                     if !selected.remove(&path) {
@@ -3467,8 +3596,8 @@ fn open_path_in_explorer(explorer: &mut MainWindow, path: PathBuf) {
 }
 
 fn open_file_locations_in_explorer(explorer: &mut MainWindow, paths: Vec<PathBuf>) {
-    let mut locations: std::collections::HashMap<PathBuf, Vec<PathBuf>> =
-        std::collections::HashMap::new();
+    /* In the order the items are given, so the tabs come in an order one expects. */
+    let mut locations: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
 
     for path in paths {
         let Some(target) = resolve_shortcut_target(&path) else {
@@ -3481,10 +3610,11 @@ fn open_file_locations_in_explorer(explorer: &mut MainWindow, paths: Vec<PathBuf
             continue;
         };
 
-        locations
-            .entry(parent.to_path_buf())
-            .or_default()
-            .push(target);
+        let parent = parent.to_path_buf();
+        match locations.iter_mut().find(|(folder, _)| *folder == parent) {
+            Some((_, targets)) => targets.push(target),
+            None => locations.push((parent, vec![target])),
+        }
     }
 
     for (index, (folder, targets)) in locations.into_iter().enumerate() {

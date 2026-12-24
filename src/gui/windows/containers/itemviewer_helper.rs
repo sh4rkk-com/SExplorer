@@ -1479,6 +1479,10 @@ pub fn handle_global_actions(
     if rename_state.is_some() || is_text_edit_active || ui.ctx().text_edit_focused() {
         return None;
     }
+    /* Enter and Escape are the open menu's own. */
+    if Popup::is_any_open(ui.ctx()) {
+        return None;
+    }
 
     if is_cut_mode {
         let cancel_called = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1580,6 +1584,20 @@ pub fn handle_global_actions(
     ui.input(|i| {
         for event in &i.events {
             match event {
+                /* egui calls Ctrl+Shift+C a copy too; the press itself never arrives. */
+                egui::Event::Copy if i.modifiers.shift => {
+                    if !is_recycle_bin_view
+                        && !is_drive_view
+                        && !explorer_state.selected_paths.is_empty()
+                    {
+                        let mut paths: Vec<PathBuf> =
+                            explorer_state.selected_paths.iter().cloned().collect();
+                        paths.sort();
+                        action = Some(ItemViewerAction::Context(
+                            ItemViewerContextAction::CopyPath(paths),
+                        ));
+                    }
+                }
                 egui::Event::Copy => {
                     if !is_recycle_bin_view
                         && !is_drive_view
@@ -1665,6 +1683,7 @@ pub fn handle_global_actions(
                 return;
             }
 
+            /* With Shift the press only arrives where egui does not make a Cut of it. */
             action = Some(ItemViewerAction::Context(ItemViewerContextAction::Delete {
                 paths,
                 permanent,
@@ -2289,18 +2308,11 @@ fn paths_between(visible: &[usize], files: &[FileItem], a: usize, b: usize) -> V
 
 /* Where to scroll so that `row` shows, or nothing when it already does. The list moves no
 further than it must, except for an item it was asked to show, which it puts in the middle. */
-pub fn scroll_to_show(
-    row: egui::Rangef,
-    offset: f32,
-    view: f32,
-    in_the_middle: bool,
-) -> Option<f32> {
+pub fn scroll_to_show(row: egui::Rangef, offset: f32, view: f32) -> Option<f32> {
     if row.min >= offset && row.max <= offset + view {
         return None;
     }
-    Some(if in_the_middle {
-        (row.center() - view / 2.0).max(0.0)
-    } else if row.min < offset || row.span() > view {
+    Some(if row.min < offset || row.span() > view {
         row.min.max(0.0)
     } else {
         row.max - view
@@ -2339,19 +2351,7 @@ pub fn take_wanted_selection(
             return Some(first);
         }
     }
-    let wanted = state.navigation_selection.clone()?;
-    let chosen_meanwhile = state.selected_paths.iter().any(|path| *path != wanted);
-    if !is_loading || chosen_meanwhile {
-        state.navigation_selection = None;
-    }
-    if chosen_meanwhile {
-        return None;
-    }
-    let (row, path) = rows_of(&[wanted]).pop()?;
-    let is_new = state.selected_paths.insert(path) || state.selection_focus != Some(row);
-    state.selection_anchor = Some(row);
-    state.selection_focus = Some(row);
-    is_new.then_some(row)
+    None
 }
 
 pub fn handle_row_click(

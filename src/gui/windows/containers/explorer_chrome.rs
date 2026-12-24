@@ -689,6 +689,25 @@ pub fn draw_tab_strip(
         .floor();
     let visible = ((avail / tab_w).floor() as usize).max(1).min(tabs.len());
 
+    /* Tabs that do not fit are reached with the wheel; the open one is always in sight. */
+    let all_tabs = tabs;
+    let scroll_id = egui::Id::new("sx_tab_scroll");
+    let layout = (active_id, all_tabs.len(), visible);
+    let (first, shown_layout): (usize, (u64, usize, usize)) =
+        ui.ctx().data(|d| d.get_temp(scroll_id)).unwrap_or_default();
+    let kept_in_sight = (layout != shown_layout)
+        .then(|| all_tabs.iter().position(|t| t.id == active_id))
+        .flatten();
+    let notches = if ui.rect_contains_pointer(rect) {
+        ui.input(|i| wheel_notches(&i.events))
+    } else {
+        0
+    };
+    let first = first_shown_tab(first, notches, visible, all_tabs.len(), kept_in_sight);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(scroll_id, (first, layout)));
+    let tabs = &all_tabs[first..first + visible];
+
     let reorder_key = egui::Id::new("sx_tab_reorder");
     let mut tab_rects: TabRects = Vec::with_capacity(visible);
     let active_index = tabs.iter().position(|t| t.id == active_id);
@@ -843,7 +862,11 @@ pub fn draw_tab_strip(
         focus_ring(ui, resp, r.shrink(2.0), c);
         egui::Popup::context_menu(resp)
             .frame(menu_frame(c))
-            .show(|ui| menu_body(ui, 240.0, |ui| draw_tab_menu(ui, c, tabs, i, &mut action)));
+            .show(|ui| {
+                menu_body(ui, 240.0, |ui| {
+                    draw_tab_menu(ui, c, all_tabs, first + i, &mut action)
+                })
+            });
 
         if resp.middle_clicked() {
             action.close = Some(tab.id);
@@ -851,7 +874,7 @@ pub fn draw_tab_strip(
             action.activate = Some(tab.id);
         }
         if resp.drag_started() {
-            if tabs.len() == 1 {
+            if all_tabs.len() == 1 {
                 /* The only tab takes its window along. */
                 crate::gui::windows::windowsoverrides::set_moving_only_tab(true);
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -889,7 +912,7 @@ pub fn draw_tab_strip(
             {
                 insertion_line(&painter, rect, &tab_rects, insertion, c);
                 if released {
-                    action.reorder = Some((dragged_id, insertion));
+                    action.reorder = Some((dragged_id, first + insertion));
                 }
             }
         }
@@ -943,6 +966,32 @@ pub fn draw_tab_strip(
         hwnd,
     );
     action
+}
+
+fn wheel_notches(events: &[egui::Event]) -> isize {
+    events
+        .iter()
+        .map(|event| match event {
+            egui::Event::MouseWheel { delta, .. } if delta.x + delta.y > 0.0 => -1,
+            egui::Event::MouseWheel { delta, .. } if delta.x + delta.y < 0.0 => 1,
+            _ => 0,
+        })
+        .sum()
+}
+
+fn first_shown_tab(
+    first: usize,
+    notches: isize,
+    visible: usize,
+    count: usize,
+    kept_in_sight: Option<usize>,
+) -> usize {
+    let first = first.saturating_add_signed(notches);
+    let first = match kept_in_sight {
+        Some(index) => first.max((index + 1).saturating_sub(visible)).min(index),
+        None => first,
+    };
+    first.min(count.saturating_sub(visible))
 }
 
 fn draw_tab_menu(
@@ -1229,12 +1278,6 @@ fn clean_path(path: &Path) -> PathBuf {
     clean
 }
 
-/* Where a history entry leads: a folder, or one of SExplorer's virtual places. */
-fn launch_target(path: &str) -> PathBuf {
-    let expanded = PathBuf::from(expand_environment_variables(path));
-    crate::core::launch::normalize_path(expanded)
-}
-
 fn known_folder_roots() -> Vec<PathBuf> {
     [
         dirs::home_dir(),
@@ -1253,6 +1296,13 @@ fn known_folder_roots() -> Vec<PathBuf> {
 fn is_everything_page(_path: &Path) -> bool {
     #[cfg(not(windows))]
     return crate::core::fs::is_everything(_path);
+    #[cfg(windows)]
+    false
+}
+
+fn message_is_open() -> bool {
+    #[cfg(not(windows))]
+    return crate::core::file_dialogs::current().is_some();
     #[cfg(windows)]
     false
 }
@@ -1506,6 +1556,16 @@ fn draw_address_bar(
         if !view.breadcrumb_just_started_editing {
             resp.request_focus();
             view.breadcrumb_just_started_editing = true;
+        } else if view.breadcrumb_path_error
+            && !resp.has_focus()
+            && !resp.lost_focus()
+            && !message_is_open()
+        {
+            /* Back from the message about what was typed, to correct it. */
+            resp.request_focus();
+        }
+        if resp.changed() {
+            view.breadcrumb_path_error = false;
         }
         action.is_breadcrumb_path_edit_active = resp.has_focus();
         /* Taken away from the file list, which would open what is selected. */
@@ -1516,6 +1576,7 @@ fn draw_address_bar(
             )
         });
         let mut exit = false;
+        let mut picked: Option<String> = None;
         /* Explorer's history dropdown: typed paths, filtered once the text changes. */
         let typed = view.breadcrumb_path_buffer.trim().to_string();
         let unchanged = typed.eq_ignore_ascii_case(&editable_path(&view.nav.current));
@@ -1566,14 +1627,16 @@ fn draw_address_bar(
                         );
                         /* Picked on press: the text box loses focus on the same click. */
                         if over && pressed {
-                            action.nav_to = Some(launch_target(path));
-                            exit = true;
+                            picked = Some(path.clone());
                         }
                     }
                 });
         }
-        if exit {
-        } else if enter {
+        let enter = enter || picked.is_some();
+        if let Some(path) = picked {
+            view.breadcrumb_path_buffer = path;
+        }
+        if enter {
             let input = view
                 .breadcrumb_path_buffer
                 .trim()
@@ -1591,7 +1654,10 @@ fn draw_address_bar(
                 exit = true;
             } else {
                 /* A relative path starts at the open folder, as in Explorer. */
-                let expanded = PathBuf::from(expand_environment_variables(&input));
+                let url = crate::core::launch::path_of_url(&input);
+                let is_file_url = url.is_some();
+                let expanded =
+                    url.unwrap_or_else(|| PathBuf::from(expand_environment_variables(&input)));
                 let base = &view.nav.current;
                 let expanded = if crate::core::launch::is_virtual_path(base) {
                     expanded
@@ -1616,7 +1682,7 @@ fn draw_address_bar(
                     remember_address(&input);
                     action.nav_to = Some(place);
                     exit = true;
-                } else if input.contains("://") || input.starts_with("shell:") {
+                } else if !is_file_url && (input.contains("://") || input.starts_with("shell:")) {
                     // URLs and shell: commands go to Windows, like Explorer does.
                     native_ops::open_shell_place(&input);
                     exit = true;
@@ -1638,7 +1704,7 @@ fn draw_address_bar(
                     );
                 }
             }
-        } else if escape || resp.lost_focus() {
+        } else if escape || (resp.lost_focus() && !message_is_open()) {
             exit = true;
         }
         if exit {

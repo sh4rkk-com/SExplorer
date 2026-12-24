@@ -126,5 +126,5 @@ impl Navigation {
 
 fn is_bare_drive_path(path: &std::path::Path) -> bool {
     let text = path.to_string_lossy();
-    text.len() == 2 && text.as_bytes()[1] == b':'
+    matches!(text.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
 }
