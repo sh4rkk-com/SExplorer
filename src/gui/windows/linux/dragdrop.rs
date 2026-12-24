@@ -27,6 +27,8 @@ struct Inbound {
     at: Option<(i32, i32)>,
     /* Where egui was last told that the pointer is. */
     told: Option<(i32, i32)>,
+    /* The same for the frame that the drop targets are from. */
+    drawn: Option<(i32, i32)>,
     files: Vec<PathBuf>,
     may_move: bool,
     /* Ctrl and Shift at the moment of the drop. */
@@ -36,6 +38,7 @@ struct Inbound {
 static INBOUND: Mutex<Inbound> = Mutex::new(Inbound {
     at: None,
     told: None,
+    drawn: None,
     files: Vec::new(),
     may_move: false,
     dropped: None,
@@ -172,6 +175,7 @@ impl DragDropBackend for NativeDragDropBackend {
         if let Ok(mut current) = self.targets.write() {
             *current = targets;
         }
+        inbound(|inbound| inbound.drawn = inbound.told);
     }
 
     /* Decided here and not where the drop arrives: by now the window has been drawn with the
@@ -516,16 +520,27 @@ impl Source {
             inbound.files.clone()
         })
         .unwrap_or_default();
-        native::request_animation_frame();
+        native::request_repaint();
         if files.is_empty() || crate::core::file_dialogs::current().is_some() {
             return Ok(None);
         }
+        wait_until_drawn(at);
         let targets = targets.read().map_err(|_| "poisoned")?;
         let effect = in_points(at).and_then(|at| effect_at(&targets, at, &files, may_move, keys));
         Ok(effect.map(|(_, effect)| match effect {
             DropEffect::Move => self.a.XdndActionMove,
             DropEffect::Copy => self.a.XdndActionCopy,
         }))
+    }
+}
+
+/* Which row lies under the pointer is known once the window has been drawn with it there. A
+pointer that rests does not ask again, so an answer from the frame before would stay. */
+fn wait_until_drawn(at: (i32, i32)) {
+    const PATIENCE: Duration = Duration::from_millis(200);
+    let asked = Instant::now();
+    while inbound(|inbound| inbound.drawn) != Some(Some(at)) && asked.elapsed() < PATIENCE {
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
