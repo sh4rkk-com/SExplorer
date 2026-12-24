@@ -436,6 +436,19 @@ impl MainWindow {
             set_window_position(hwnd, bounds.x, bounds.y);
             return;
         }
+        #[cfg(not(windows))]
+        native::place_new_window(
+            hwnd,
+            &self.settings_window.current_settings.window_size_mode,
+            load_window_position_on_start(),
+            self.opens_maximized(),
+        );
+        #[cfg(windows)]
+        self.place_window_in_steps(hwnd);
+    }
+
+    #[cfg(windows)]
+    fn place_window_in_steps(&self, hwnd: HWND) {
         if self.opens_maximized() {
             return;
         }
