@@ -19,7 +19,7 @@ use eframe::{NativeOptions, egui};
 fn main() -> eframe::Result<()> {
     #[cfg(not(windows))]
     crate::gui::windows::windowsoverrides::prefer_x11();
-    let launch_options = match parse_args(std::env::args()) {
+    let launch_options = match parse_args(std::env::args_os()) {
         Ok(options) => options,
         Err(error) => {
             show_launch_error(&error);

@@ -36,10 +36,51 @@ pub fn parse(text: &str) -> Option<HashMap<String, String>> {
             && !line.starts_with('#')
             && let Some((key, value)) = line.split_once('=')
         {
-            entry.insert(key.trim().to_string(), value.trim().to_string());
+            entry.insert(key.trim().to_string(), unescape(value.trim()));
         }
     }
     inside.then_some(entry).filter(|entry| !entry.is_empty())
+}
+
+/* Every value may hold these; the quoting of an Exec line comes on top of it. */
+fn unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let meant = match (ch, chars.peek()) {
+            ('\\', Some('s')) => ' ',
+            ('\\', Some('n')) => '\n',
+            ('\\', Some('t')) => '\t',
+            ('\\', Some('r')) => '\r',
+            ('\\', Some('\\')) => '\\',
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        };
+        chars.next();
+        out.push(meant);
+    }
+    out
+}
+
+/* One word of an Exec line that stands for exactly this text. */
+pub fn quoted_for_exec(text: &str) -> String {
+    let mut quoted = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            /* Once for the quoting, and each backslash of that once more for the value. */
+            '\\' => quoted.push_str("\\\\\\\\"),
+            '"' | '`' | '$' => {
+                quoted.push_str("\\\\");
+                quoted.push(ch);
+            }
+            '%' => quoted.push_str("%%"),
+            ch => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 pub fn app_from(id: &str, text: &str) -> Option<App> {
@@ -179,6 +220,10 @@ pub fn type_of(path: &Path) -> String {
     if path.is_dir() {
         return "inode/directory".to_string();
     }
+    /* Reading from a pipe or a device can wait for ever. */
+    if std::fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return "application/octet-stream".to_string();
+    }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     type_from_name(&name).unwrap_or_else(|| {
         let mut start = Vec::new();
@@ -310,20 +355,35 @@ pub fn exec_args(app: &App, files: &[PathBuf]) -> Vec<std::ffi::OsString> {
             }
             "%c" => out.push(app.name.clone().into()),
             "%i" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
-            _ => {
-                let first = files
-                    .first()
-                    .map(|f| f.to_string_lossy())
-                    .unwrap_or_default();
-                let word = word
-                    .replace("%%", "\0")
-                    .replace("%f", &first)
-                    .replace("%u", &first)
-                    .replace("%c", &app.name)
-                    .replace('\0', "%");
-                out.push(word.into());
+            _ => out.push(filled_in(&word, app, files.first())),
+        }
+    }
+    out
+}
+
+/* Goes through the word once, so that a file name with a % in it stays as it is. */
+fn filled_in(word: &str, app: &App, file: Option<&PathBuf>) -> std::ffi::OsString {
+    let mut out = std::ffi::OsString::new();
+    let mut parts = word.split('%');
+    out.push(parts.next().unwrap_or_default());
+    while let Some(part) = parts.next() {
+        let mut rest = part.chars();
+        match rest.next() {
+            /* Two in a row: the second one is meant. */
+            None => {
+                out.push("%");
+                out.push(parts.next().unwrap_or_default());
+                continue;
+            }
+            Some('f' | 'u' | 'F' | 'U') => out.push(file.map_or("".as_ref(), |f| f.as_os_str())),
+            Some('c') => out.push(&app.name),
+            Some('i' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm') => {}
+            Some(_) => {
+                out.push("%");
+                rest = part.chars();
             }
         }
+        out.push(rest.as_str());
     }
     out
 }
@@ -584,7 +644,8 @@ pub fn recognise(line: &str, dir: &Path) -> Option<Typed> {
             .is_some_and(|other| other == program)
     };
     /* A shell line or a program without a window belongs in a terminal. */
-    let plain = !line.contains(['|', '>', '<', ';', '&', '$', '`', '*', '?']);
+    let plain = !line.contains(['|', '>', '<', ';', '&', '$', '`', '*', '?'])
+        && words.first() == Some(first);
     match apps().into_iter().find(same) {
         Some(app) if plain && !app.terminal => Some(Typed::App(app)),
         _ => Some(Typed::InTerminal),
