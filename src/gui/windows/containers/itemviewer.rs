@@ -278,14 +278,16 @@ pub fn draw_item_viewer(
 
     {
         let modifiers = ui.ctx().input(|i| i.modifiers);
-        let arrow_nav = ui.ctx().input(|i| {
-            i.key_pressed(egui::Key::ArrowDown)
-                || i.key_pressed(egui::Key::ArrowUp)
-                || i.key_pressed(egui::Key::Home)
-                || i.key_pressed(egui::Key::End)
-                || i.key_pressed(egui::Key::PageUp)
-                || i.key_pressed(egui::Key::PageDown)
-        });
+        let typing = rename_state.is_some() || ui.ctx().text_edit_focused();
+        let arrow_nav = !typing
+            && ui.ctx().input(|i| {
+                i.key_pressed(egui::Key::ArrowDown)
+                    || i.key_pressed(egui::Key::ArrowUp)
+                    || i.key_pressed(egui::Key::Home)
+                    || i.key_pressed(egui::Key::End)
+                    || i.key_pressed(egui::Key::PageUp)
+                    || i.key_pressed(egui::Key::PageDown)
+            });
 
         let column_layout = compute_item_viewer_column_layout(
             ui,
@@ -313,7 +315,7 @@ pub fn draw_item_viewer(
         let available_height = ui.available_height();
         let page_size = (available_height / layout.row_height).floor().max(1.0) as usize;
 
-        if !modal_input_blocked && is_focused {
+        if !modal_input_blocked && is_focused && !typing {
             if let Some(a) = handle_keyboard_navigation(
                 ui.ctx(),
                 &filter_state.cached_indices,
