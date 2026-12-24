@@ -236,3 +236,31 @@ fn pasted_text_also_counts_as_the_paste_key() {
     super::add_paste_press(&mut input);
     assert!(input.events.contains(&super::paste_event()));
 }
+
+#[test]
+fn shift_delete_deletes_for_good_however_the_system_sends_it() {
+    let asked = |event: egui::Event, modifiers: egui::Modifiers| {
+        let ctx = egui::Context::default();
+        let mut answer = None;
+        let input = egui::RawInput {
+            modifiers,
+            events: vec![event],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| answer = ui.input(super::asked_to_delete));
+        answer
+    };
+    let delete = |modifiers| egui::Event::Key {
+        key: egui::Key::Delete,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let (none, shift) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
+
+    assert_eq!(asked(delete(none), none), Some(false));
+    assert_eq!(asked(delete(shift), shift), Some(true));
+    assert_eq!(asked(egui::Event::Cut, shift), Some(true));
+    assert_eq!(asked(egui::Event::Cut, egui::Modifiers::COMMAND), None);
+}
