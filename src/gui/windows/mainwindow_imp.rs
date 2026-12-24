@@ -2407,13 +2407,13 @@ impl MainWindow {
             || self.about_window.open
             || self.update_window.open
             || self.tags_state.picker.is_some()
-            || self.tags_state.delete_confirmation.is_some()
     }
 
     pub(crate) fn key_owner(&self, ctx: &egui::Context) -> KeyOwner {
         if self.dialog_is_open() {
             KeyOwner::Dialog
-        } else if egui::Popup::is_any_open(ctx) {
+        } else if egui::Popup::is_any_open(ctx) || self.tags_state.delete_confirmation.is_some() {
+            /* Drawn together with the list, like the menus. */
             KeyOwner::Menu
         } else {
             KeyOwner::Window
@@ -2881,12 +2881,8 @@ pub(crate) fn hold_back_keys(events: &mut Vec<egui::Event>, owner: KeyOwner) -> 
     let (held, kept) = std::mem::take(events)
         .into_iter()
         .partition(|event| match event {
-            /* Closes menus, and dialogs that are drawn together with the list. */
             Event::Key {
-                key: Key::Escape, ..
-            } => false,
-            Event::Key {
-                key: Key::Enter | Key::Space,
+                key: Key::Escape | Key::Enter | Key::Space,
                 ..
             } => owner == KeyOwner::Dialog,
             Event::Key { .. }

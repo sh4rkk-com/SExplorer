@@ -135,6 +135,11 @@ pub fn own_place_named(_name: &str) -> Option<PathBuf> {
     None
 }
 
+/* Windows opens such an address itself. */
+pub fn path_of_url(_url: &str) -> Option<PathBuf> {
+    None
+}
+
 pub fn own_place_above(_path: &Path) -> Option<PathBuf> {
     None
 }

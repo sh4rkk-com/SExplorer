@@ -170,3 +170,15 @@ fn a_typed_file_is_opened_and_a_typed_folder_is_browsed() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(not(windows))]
+#[test]
+fn a_typed_file_address_is_the_path_it_stands_for() {
+    assert_eq!(
+        path_of_url("file:///home/with%20space"),
+        Some(PathBuf::from("/home/with space"))
+    );
+    for other in ["https://example.org/a", "/home", "file name", "files:/x"] {
+        assert_eq!(path_of_url(other), None);
+    }
+}

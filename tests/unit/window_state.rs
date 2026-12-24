@@ -67,7 +67,7 @@ fn a_dialog_keeps_the_keyboard_from_the_window_below() {
 
     let mut events = typed.clone();
     let held = hold_back_keys(&mut events, KeyOwner::Dialog);
-    assert_eq!(events, [press(Key::Escape), Event::PointerGone]);
+    assert_eq!(events, [Event::PointerGone]);
     assert_eq!(held.len(), typed.len() - events.len());
 
     let mut events = typed.clone();
