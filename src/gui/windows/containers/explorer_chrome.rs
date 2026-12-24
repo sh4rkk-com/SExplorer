@@ -152,7 +152,7 @@ pub(crate) fn paint_texture(painter: &egui::Painter, texture: &egui::TextureHand
 }
 
 fn tooltip(resp: egui::Response, text: &str) -> egui::Response {
-    resp.on_hover_text(text)
+    resp.on_hover_text(xs::tooltip_text(text))
 }
 
 /* Explorer-style popup menu frame. */
@@ -772,7 +772,13 @@ pub fn draw_tab_strip(
             ),
             vec2(16.0, 16.0),
         );
-        icon_image(&painter, icon_cache, &tab.full_path, true, icon_rect);
+        if is_active {
+            xs::paint_tab_outline(&painter, r);
+        }
+        let look = crate::gui::theme::own_look_in_use();
+        let icon_box =
+            Rect::from_center_size(icon_rect.center(), Vec2::splat(xs::tab_icon_size(&look)));
+        icon_image(&painter, icon_cache, &tab.full_path, true, icon_box);
 
         // Close button (active or hovered tab)
         let close_rect = Rect::from_center_size(
@@ -3119,6 +3125,7 @@ pub fn draw_nav_pane(
         external: cfg!(windows).then_some(NETWORK_PATH),
     });
 
+    let nav_icon = xs::nav_icon_size(&crate::gui::theme::own_look_in_use());
     let rows_height = density.nav_top + 8.0 + entries.len() as f32 * density.nav_row;
     let track = if rows_height > rect.height() {
         xs::NAV_SCROLLBAR_WIDTH
@@ -3268,8 +3275,11 @@ pub fn draw_nav_pane(
                                 }
                             }
                             let icon_rect = Rect::from_min_size(
-                                pos2(r.left() + density.nav_icon_x + indent_x, r.center().y - 8.0),
-                                vec2(16.0, 16.0),
+                                pos2(
+                                    r.left() + density.nav_icon_x + indent_x,
+                                    r.center().y - nav_icon / 2.0,
+                                ),
+                                Vec2::splat(nav_icon),
                             );
                             icon_image(painter, icon_cache, icon_path, true, icon_rect);
                             let text_left = icon_rect.right() + 4.0;

@@ -107,6 +107,26 @@ pub fn nav_icon_size(look: &OwnLook) -> f32 {
     look.sidebar_icon_size.unwrap_or(ICON_SIZE)
 }
 
+/* Around the open tab, but not between it and the navigation row it belongs to. */
+pub fn paint_tab_outline(painter: &egui::Painter, tab: egui::Rect) {
+    let Some(color) = own_look_in_use().tab_outline else {
+        return;
+    };
+    let radius = f32::from(TAB_RADIUS);
+    let tab = tab.shrink(0.5);
+    let arc = |x: f32, from: f32| {
+        (0..=6).map(move |step| {
+            let angle = from + step as f32 / 6.0 * std::f32::consts::FRAC_PI_2;
+            egui::pos2(x, tab.top() + radius) + radius * egui::Vec2::angled(angle)
+        })
+    };
+    let mut line = vec![tab.left_bottom()];
+    line.extend(arc(tab.left() + radius, std::f32::consts::PI));
+    line.extend(arc(tab.right() - radius, 1.5 * std::f32::consts::PI));
+    line.push(tab.right_bottom());
+    painter.add(egui::Shape::line(line, egui::Stroke::new(1.0, color)));
+}
+
 pub fn tab_icon_size(look: &OwnLook) -> f32 {
     look.tab_icon_size
         .unwrap_or(ICON_SIZE)
