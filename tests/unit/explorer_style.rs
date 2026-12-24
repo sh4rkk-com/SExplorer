@@ -64,3 +64,43 @@ fn a_double_click_counts_once_also_right_after_a_click_elsewhere() {
     assert_eq!(double_clicks(&[(1.0, bottom), (1.15, top), (1.3, top)]), 1);
     assert_eq!(double_clicks(&[(1.0, top), (1.15, top), (1.3, top)]), 1);
 }
+
+/* Every icon of the bundled font sits in the middle of its square. */
+#[cfg(not(windows))]
+#[test]
+fn the_bundled_icons_are_centred() {
+    use super::{fluent_font, glyph, register_fluent_icons};
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    assert!(register_fluent_icons(&mut fonts));
+    ctx.set_fonts(fonts);
+    let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+    for icon in [
+        glyph::BACK,
+        glyph::REFRESH,
+        glyph::CHEVRON_RIGHT,
+        glyph::CHEVRON_DOWN,
+        glyph::SEARCH,
+        glyph::ADD,
+        glyph::NEW,
+        glyph::CUT,
+        glyph::DELETE,
+        glyph::PREVIEW,
+        glyph::CLOSE,
+        glyph::MINIMIZE,
+        glyph::MAXIMIZE,
+        glyph::RESTORE,
+        glyph::SETTINGS,
+    ] {
+        let size = 64.0;
+        let drawn = ctx.fonts_mut(|fonts| {
+            fonts.layout_no_wrap(icon.to_string(), fluent_font(size), egui::Color32::WHITE)
+        });
+        let away = drawn.mesh_bounds.center() - egui::Pos2::new(size / 2.0, size / 2.0);
+        assert!(
+            away.abs().max_elem() < size / 16.0,
+            "{:04X} is {away:?} off",
+            icon as u32
+        );
+    }
+}

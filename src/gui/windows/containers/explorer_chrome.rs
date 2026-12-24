@@ -1647,7 +1647,7 @@ fn draw_address_bar(
             painter.rect_stroke(
                 rect,
                 xs::INPUT_RADIUS as f32,
-                Stroke::new(1.0, crate::gui::theme::error_color(true)),
+                Stroke::new(1.0, crate::gui::theme::error_color(ui.visuals().dark_mode)),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2438,11 +2438,7 @@ pub fn draw_command_bar(
         (glyph::CUT, can_edit, "Cut (Ctrl+X)"),
         (glyph::COPY, has_sel && !is_recycle, "Copy (Ctrl+C)"),
         (glyph::PASTE, can_paste, "Paste (Ctrl+V)"),
-        (
-            glyph::RENAME,
-            can_edit && selected.len() == 1,
-            "Rename (F2)",
-        ),
+        (glyph::RENAME, can_edit, "Rename (F2)"),
         (glyph::SHARE, can_share, "Share"),
         (glyph::DELETE, has_sel && !is_root, "Delete (Delete)"),
     ];
@@ -2469,7 +2465,7 @@ pub fn draw_command_bar(
                 0 => out.nav.context_action = Some(ItemViewerContextAction::Cut(selected.clone())),
                 1 => out.nav.context_action = Some(ItemViewerContextAction::Copy(selected.clone())),
                 2 => out.nav.context_action = Some(ItemViewerContextAction::Paste),
-                3 => out.nav.rename_path = selected.first().cloned(),
+                3 => out.item = selected.first().cloned().map(ItemViewerAction::StartEdit),
                 4 => out.share = Some(selected.clone()),
                 _ => {
                     let permanent = is_recycle || ui.input(|i| i.modifiers.shift);
