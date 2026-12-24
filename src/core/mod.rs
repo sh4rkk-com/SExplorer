@@ -4,7 +4,8 @@ pub mod app_commands;
 #[path = "macos/apple.rs"]
 pub mod apple;
 pub mod batch_rename;
-#[cfg_attr(not(windows), path = "linux/default_app.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/default_app.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/default_app.rs")]
 pub mod default_app;
 #[cfg_attr(not(windows), path = "linux/drives.rs")]
 pub mod drives;

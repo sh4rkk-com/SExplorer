@@ -24,7 +24,7 @@ use egui::{Context, ViewportCommand, ViewportId};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -466,8 +466,9 @@ pub fn get_hwnd_from_frame(frame: &eframe::Frame) -> Option<HWND> {
         .map(HWND::from_x11)
 }
 
+/* This window counts before macOS lists it, while it is still being placed. */
 pub fn window_exists(hwnd: HWND) -> bool {
-    rect_of(hwnd).is_some()
+    is_own(hwnd) || rect_of(hwnd).is_some()
 }
 
 pub fn attach(hwnd: HWND) {
@@ -481,6 +482,7 @@ pub fn attach_alone(hwnd: HWND) {
         return;
     }
     listen(hwnd.x11());
+    deliver_waiting();
     watch_system();
     crate::core::drives::watch_mounts(request_repaint);
 }
@@ -728,6 +730,165 @@ pub fn save_manual_window_size(hwnd: HWND) {
         let s = startup_scale();
         save_window_position(rect.left, rect.top);
         save_window_size(rect.width() as f32 / s, rect.height() as f32 / s);
+    }
+}
+
+/* Folders that macOS asks this app to open: a double-click where SExplorer opens folders,
+`open -a SExplorer folder`, or "Show in Finder" from another program once SExplorer is the
+file viewer. They come as an Apple Event, not on the command line. The first ones, while the
+window that was started for them is still new, go into that window; later ones get a window
+of their own, as a new process does on Linux. */
+mod open_documents {
+    use super::*;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+    use objc2::{AnyThread, define_class, msg_send, sel};
+    use std::time::Instant;
+
+    const CORE_EVENTS: u32 = u32::from_be_bytes(*b"aevt");
+    const OPEN_DOCUMENTS: u32 = u32::from_be_bytes(*b"odoc");
+    const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+    const FILE_URL: u32 = u32::from_be_bytes(*b"furl");
+    /* Long enough for macOS to hand over what it started the app for. */
+    const STARTING: Duration = Duration::from_secs(5);
+
+    pub(super) static STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+    /* Folders for this window that came before the window was known. */
+    pub(super) static WAITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "SExplorerOpenDocuments"]
+        pub(super) struct Handler;
+
+        unsafe impl NSObjectProtocol for Handler {}
+
+        impl Handler {
+            /* AppKit puts its own handlers in place while it starts; ours goes over them
+            right after, before any event is handed out. */
+            #[unsafe(method(willFinishLaunching:))]
+            fn will_finish_launching(&self, _note: &AnyObject) {
+                let manager: Retained<AnyObject> =
+                    unsafe { msg_send![objc2::class!(NSAppleEventManager), sharedAppleEventManager] };
+                let _: () = unsafe {
+                    msg_send![&*manager,
+                        setEventHandler: self,
+                        andSelector: sel!(openDocuments:withReply:),
+                        forEventClass: CORE_EVENTS,
+                        andEventID: OPEN_DOCUMENTS]
+                };
+            }
+
+            #[unsafe(method(openDocuments:withReply:))]
+            fn open_documents(&self, event: &AnyObject, _reply: &AnyObject) {
+                let paths = paths_in(event);
+                if !paths.is_empty() {
+                    arrived(paths);
+                }
+            }
+        }
+    );
+
+    fn paths_in(event: &AnyObject) -> Vec<PathBuf> {
+        let list: Option<Retained<AnyObject>> =
+            unsafe { msg_send![event, paramDescriptorForKeyword: DIRECT_OBJECT] };
+        let Some(list) = list else {
+            return Vec::new();
+        };
+        let count: isize = unsafe { msg_send![&*list, numberOfItems] };
+        /* A single item comes without a list around it. */
+        let items: Vec<Retained<AnyObject>> = if count == 0 {
+            vec![list]
+        } else {
+            (1..=count)
+                .filter_map(|at| unsafe { msg_send![&*list, descriptorAtIndex: at] })
+                .collect()
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                let url: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&**item, coerceToDescriptorType: FILE_URL] };
+                /* The address as UTF-8 bytes; macOS sends a bookmark that turns into it. */
+                let data: Retained<objc2_foundation::NSData> = unsafe { msg_send![&*url?, data] };
+                let text = String::from_utf8(data.to_vec()).ok()?;
+                crate::core::utils::clipboard::parse_uris(&text).pop()
+            })
+            .collect()
+    }
+
+    /* Folders are opened; a file ("Show in Finder") is shown in its folder. */
+    fn arrived(paths: Vec<PathBuf>) {
+        let starting = STARTED
+            .lock()
+            .ok()
+            .and_then(|mut started| started.take())
+            .is_some_and(|started| started.elapsed() < STARTING);
+        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) =
+            paths.into_iter().partition(|path| path.is_dir());
+        if !starting {
+            for file in &files {
+                window_family::open_window_at(file);
+            }
+            if !folders.is_empty() {
+                window_family::open_window(folders);
+            }
+            return;
+        }
+        /* The window that was started for them is new and still empty. */
+        let mut paths = folders;
+        paths.extend(
+            files
+                .iter()
+                .filter_map(|file| file.parent().map(Path::to_path_buf)),
+        );
+        paths.dedup();
+        match own_window() {
+            Some(_) => window_family::open_here(paths),
+            None => {
+                if let Ok(mut waiting) = WAITING.lock() {
+                    waiting.extend(paths);
+                }
+            }
+        }
+    }
+
+    pub(super) fn listen(started_with_folders: bool) {
+        if !started_with_folders && let Ok(mut started) = STARTED.lock() {
+            *started = Some(Instant::now());
+        }
+        let handler: Retained<Handler> = unsafe { msg_send![Handler::alloc(), init] };
+        let center: Retained<AnyObject> =
+            unsafe { msg_send![objc2::class!(NSNotificationCenter), defaultCenter] };
+        let name =
+            objc2_foundation::NSString::from_str("NSApplicationWillFinishLaunchingNotification");
+        let nothing: Option<&AnyObject> = None;
+        let _: () = unsafe {
+            msg_send![&*center,
+                addObserver: &*handler,
+                selector: sel!(willFinishLaunching:),
+                name: &*name,
+                object: nothing]
+        };
+        /* Needed for as long as the app runs. */
+        std::mem::forget(handler);
+    }
+}
+
+/* Before the event loop starts. Folders given on the command line are opened already;
+then later requests each get a window of their own. */
+pub fn listen_for_open_documents(started_with_folders: bool) {
+    open_documents::listen(started_with_folders);
+}
+
+/* Folders that arrived before this window was known go into it now. */
+fn deliver_waiting() {
+    let paths = open_documents::WAITING
+        .lock()
+        .map(|mut waiting| std::mem::take(&mut *waiting))
+        .unwrap_or_default();
+    if !paths.is_empty() {
+        window_family::open_here(paths);
     }
 }
 

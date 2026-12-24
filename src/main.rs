@@ -33,6 +33,9 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     };
+    /* macOS hands over the folders to open as an Apple Event, not on the command line. */
+    #[cfg(target_os = "macos")]
+    crate::gui::windows::windowsoverrides::listen_for_open_documents(!launch_paths.is_empty());
 
     if let Some(on) = launch_options.set_default {
         std::process::exit(apply_default(on));
