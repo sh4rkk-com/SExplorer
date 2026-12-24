@@ -516,6 +516,13 @@ fn folders_to_watch(index: &Index) -> Vec<(u32, PathBuf)> {
     list
 }
 
+#[cfg(target_os = "macos")]
+#[path = "fsevents.rs"]
+mod fsevents;
+#[cfg(target_os = "macos")]
+pub(super) use fsevents::Watches;
+
+#[cfg(target_os = "linux")]
 pub(super) struct Watches {
     descriptor: std::os::fd::OwnedFd,
     folders: HashMap<i32, (u32, PathBuf)>,
@@ -525,6 +532,7 @@ pub(super) struct Watches {
     overflowed: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl Watches {
     fn new() -> Option<Self> {
         use std::os::fd::FromRawFd;
@@ -738,8 +746,25 @@ pub(super) fn tidy_up(engine: &Engine, watches: &mut Option<Watches>) {
 }
 
 /* Tells when a drive is mounted or removed. */
+#[cfg(target_os = "macos")]
+struct MountWatch(std::cell::RefCell<Vec<drives::Mount>>);
+
+#[cfg(target_os = "macos")]
+impl MountWatch {
+    fn new() -> Option<Self> {
+        Some(Self(std::cell::RefCell::new(drives::mounts())))
+    }
+
+    fn changed(&self) -> bool {
+        let now = drives::mounts();
+        now != self.0.replace(now.clone())
+    }
+}
+
+#[cfg(target_os = "linux")]
 struct MountWatch(std::fs::File);
 
+#[cfg(target_os = "linux")]
 impl MountWatch {
     fn new() -> Option<Self> {
         std::fs::File::open("/proc/self/mounts").ok().map(Self)

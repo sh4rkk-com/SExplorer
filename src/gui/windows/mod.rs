@@ -3,7 +3,8 @@ pub mod containers; // small reusable components
 pub mod about;
 pub mod batch_rename;
 pub mod customizetheme;
-#[cfg_attr(not(windows), path = "linux/dragdrop.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/dragdrop.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/dragdrop.rs")]
 pub mod dragdrop;
 pub mod enums;
 pub mod go_to;
@@ -19,7 +20,8 @@ pub mod shell_context_menu;
 pub mod structs;
 pub mod tab_moves;
 pub mod updates;
-#[cfg_attr(not(windows), path = "linux/windowsoverrides.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/windowsoverrides.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/windowsoverrides.rs")]
 pub mod windowsoverrides;
 
 #[cfg(not(windows))]

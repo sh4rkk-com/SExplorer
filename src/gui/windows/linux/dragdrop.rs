@@ -5,7 +5,7 @@ stands in for the main window (XdndProxy) and answers for it; winit only hears f
 that do not know about such a proxy. */
 
 use crate::core::utils::clipboard;
-use crate::core::utils::files::{DropEffect, drop_effect};
+use crate::core::utils::files::DropEffect;
 use crate::core::window_handle::HWND;
 use crate::gui::dragdrop::{DragDropBackend, DropTargets, NativeDropCommand};
 use crate::gui::windows::windowsoverrides as native;
@@ -19,6 +19,10 @@ use x11rb::protocol::Event;
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
+
+#[path = "drop_rules.rs"]
+mod rules;
+pub(crate) use rules::effect_at;
 
 /* What is being dragged over this window, or was just let go there. */
 #[derive(Default)]
@@ -94,23 +98,6 @@ pub fn tell_pointer(input: &mut egui::RawInput) {
             inbound.told = inbound.at;
         }
     });
-}
-
-/* What a drop does at this place, if anything. A program that only lends its files keeps
-them: they are copied where Explorer's rule would move. */
-pub(crate) fn effect_at(
-    targets: &DropTargets,
-    at: egui::Pos2,
-    files: &[PathBuf],
-    may_move: bool,
-    (ctrl, shift): (bool, bool),
-) -> Option<(PathBuf, DropEffect)> {
-    let dir = targets.at(at)?;
-    if crate::core::launch::is_virtual_path(&dir) || !dir.is_dir() {
-        return None;
-    }
-    let effect = drop_effect(files, &dir, ctrl, shift)?;
-    Some((dir, if may_move { effect } else { DropEffect::Copy }))
 }
 
 /* A drop that came by way of winit. */
@@ -749,7 +736,3 @@ fn carry(source: &Source, paths: &[PathBuf], cursors: &mut Option<Cursors>) -> A
         std::thread::sleep(Duration::from_millis(8));
     }
 }
-
-#[cfg(test)]
-#[path = "../../../../tests/unit/linux_dragdrop.rs"]
-mod tests;

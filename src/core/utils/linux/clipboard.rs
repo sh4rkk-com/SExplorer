@@ -1,7 +1,6 @@
 /* Files on the clipboard, in the forms Linux file managers exchange them: GNOME's list with
 "copy" or "cut" on top, KDE's mark for cut files, a plain URI list and the paths as text. */
 
-use crate::core::trash::{decode_path, encode_path};
 use crate::core::window_handle::HWND;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -11,6 +10,10 @@ use x11rb::protocol::Event;
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
+
+#[path = "clipboard_text.rs"]
+mod text;
+pub use text::*;
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
@@ -92,26 +95,6 @@ fn connect() -> Result<Owner, Box<dyn std::error::Error>> {
         atoms,
         content: Mutex::new(None),
     })
-}
-
-pub fn uri_of(path: &Path) -> String {
-    format!("file://{}", encode_path(path))
-}
-
-pub fn parse_uris(text: &str) -> Vec<PathBuf> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
-        .filter_map(|line| {
-            let rest = line.strip_prefix("file:")?;
-            /* "file:/path", "file:///path" and "file://host/path" all occur. */
-            let path = match rest.strip_prefix("//") {
-                Some(rest) => &rest[rest.find('/')?..],
-                None => rest,
-            };
-            path.starts_with('/').then(|| decode_path(path))
-        })
-        .collect()
 }
 
 fn lines(paths: &[PathBuf], line: impl Fn(&Path) -> String, separator: &str) -> String {
@@ -369,30 +352,6 @@ fn fetch_one(
     Ok(Fetched::Nothing)
 }
 
-fn text_of(data: Option<Vec<u8>>) -> Option<String> {
-    /* Some programs count the zero that ends a text in C as part of it. */
-    let text = String::from_utf8(data?).ok()?;
-    Some(text.trim_end_matches('\0').to_string())
-}
-
-/* The files of a list of addresses, as a drop brings it. */
-pub fn files_from(data: Option<Vec<u8>>) -> Vec<PathBuf> {
-    text_of(data).map_or_else(Vec::new, |text| parse_uris(&text))
-}
-
-pub(crate) fn parse_copied(text: &str) -> Option<(Vec<PathBuf>, bool)> {
-    let text = text
-        .strip_prefix("x-special/nautilus-clipboard\n")
-        .unwrap_or(text);
-    let (verb, list) = text.split_once('\n')?;
-    let cut = match verb.trim() {
-        "cut" => true,
-        "copy" => false,
-        _ => return None,
-    };
-    Some((parse_uris(list), cut)).filter(|(paths, _)| !paths.is_empty())
-}
-
 fn read() -> Option<(Vec<PathBuf>, bool)> {
     let owner = (*OWNER)?;
     match owner.content.lock().ok()?.as_ref() {
@@ -471,7 +430,3 @@ pub fn hand_over_clipboard() {
     };
     let _ = save();
 }
-
-#[cfg(test)]
-#[path = "../../../../tests/unit/linux_clipboard.rs"]
-mod tests;

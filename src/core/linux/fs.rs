@@ -22,10 +22,34 @@ fn statvfs(path: &Path) -> Option<libc::statvfs> {
     (unsafe { libc::statvfs(path.as_ptr(), &mut info) } == 0).then_some(info)
 }
 
+/* FSEvents also hands over what happened shortly before the watch began. Those reports are
+told by the item itself: it last changed before then. What is gone counts as new. */
+pub fn is_replayed(paths: &[PathBuf], since: std::time::SystemTime) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let changed_before = |path: &PathBuf| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                let changed = std::time::UNIX_EPOCH
+                    + Duration::new(meta.ctime().max(0) as u64, meta.ctime_nsec().max(0) as u32);
+                changed < since
+            })
+        };
+        !paths.is_empty() && paths.iter().all(changed_before)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (paths, since);
+        false
+    }
+}
+
 /* Total and free bytes. */
 pub fn get_drive_space(path: &Path) -> Option<(u64, u64)> {
     let info = statvfs(path)?;
-    Some((info.f_blocks * info.f_frsize, info.f_bavail * info.f_frsize))
+    /* Plain u64 on Linux; macOS counts blocks in 32 bits. */
+    #[allow(clippy::unnecessary_cast)]
+    let frame = info.f_frsize as u64;
+    Some((info.f_blocks as u64 * frame, info.f_bavail as u64 * frame))
 }
 
 /* Folders that are only a view into the kernel; their sizes mean nothing. */

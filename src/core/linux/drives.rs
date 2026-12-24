@@ -39,6 +39,7 @@ pub fn consume_drive_list_dirty() -> bool {
     DRIVE_LIST_DIRTY.swap(false, Ordering::AcqRel)
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_mounts(text: &str) -> Vec<Mount> {
     text.lines()
         .filter_map(|line| {
@@ -77,14 +78,74 @@ fn unescape(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(target_os = "linux")]
 pub fn mounts() -> Vec<Mount> {
     std::fs::read_to_string("/proc/self/mounts")
         .map(|text| parse_mounts(&text))
         .unwrap_or_default()
 }
 
+/* macOS keeps no mount table in a file; the kernel hands it over. getfsstat is used over
+getmntinfo because it fills a buffer of our own, which other threads do not overwrite. */
+#[cfg(target_os = "macos")]
+pub fn mounts() -> Vec<Mount> {
+    let wanted = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    let Ok(room) = usize::try_from(wanted) else {
+        return Vec::new();
+    };
+    /* Room for a few more, in case something is mounted between the two calls. */
+    let mut found: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; room + 4];
+    let size = (found.len() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
+    let count = unsafe { libc::getfsstat(found.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+    found.truncate(usize::try_from(count).unwrap_or(0));
+    let text = |field: &[libc::c_char]| {
+        unsafe { std::ffi::CStr::from_ptr(field.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    found
+        .iter()
+        .map(|info| {
+            let flags = info.f_flags as libc::c_int;
+            let mut options = vec![if flags & libc::MNT_RDONLY != 0 {
+                "ro"
+            } else {
+                "rw"
+            }];
+            if flags & libc::MNT_LOCAL != 0 {
+                options.push("local");
+            }
+            if flags & libc::MNT_DONTBROWSE != 0 {
+                options.push("nobrowse");
+            }
+            Mount {
+                device: text(&info.f_mntfromname),
+                path: PathBuf::from(text(&info.f_mntonname)),
+                kind: text(&info.f_fstypename),
+                options: options.join(","),
+            }
+        })
+        .collect()
+}
+
 pub fn is_network(mount: &Mount) -> bool {
-    ["nfs", "nfs4", "cifs", "smb3", "fuse.sshfs"].contains(&mount.kind.as_str())
+    /* Linux names first, then those of macOS. */
+    [
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb3",
+        "fuse.sshfs",
+        "smbfs",
+        "afpfs",
+        "webdav",
+    ]
+    .contains(&mount.kind.as_str())
+}
+
+/* macOS's own volumes (system, data, VM) carry this and are not for browsing. */
+fn is_hidden_by_system(mount: &Mount) -> bool {
+    mount.options.split(',').any(|option| option == "nobrowse")
 }
 
 /* Real storage, as opposed to the kernel's own and packaged file systems. */
@@ -92,12 +153,14 @@ pub fn is_storage(mount: &Mount) -> bool {
     let on_disk = mount.device.starts_with("/dev/")
         && !mount.device.starts_with("/dev/loop")
         && mount.kind != "squashfs";
-    on_disk || is_network(mount) || ["zfs", "9p", "virtiofs"].contains(&mount.kind.as_str())
+    let storage =
+        on_disk || is_network(mount) || ["zfs", "9p", "virtiofs"].contains(&mount.kind.as_str());
+    storage && !is_hidden_by_system(mount)
 }
 
 /* What Explorer would show as a drive: no boot partitions or system folders. */
 fn is_shown(mount: &Mount) -> bool {
-    let places = ["/media", "/run/media", "/mnt", "/home"];
+    let places = ["/media", "/run/media", "/mnt", "/home", "/Volumes"];
     mount.path == Path::new("/")
         || (is_storage(mount) && places.iter().any(|place| mount.path.starts_with(place)))
 }
@@ -137,6 +200,15 @@ fn mount_name(options: &str) -> Option<String> {
     )
 }
 
+/* Finder offers to eject everything mounted under /Volumes. */
+#[cfg(target_os = "macos")]
+fn is_removable(device: &str) -> bool {
+    mounts()
+        .iter()
+        .any(|mount| mount.device == device && mount.path.starts_with("/Volumes"))
+}
+
+#[cfg(target_os = "linux")]
 fn is_removable(device: &str) -> bool {
     let Some(name) = Path::new(device).file_name() else {
         return false;
@@ -241,7 +313,26 @@ pub fn is_raw_physical_drive_path(_path: &Path) -> bool {
     false
 }
 
+/* Wakes the window when something is plugged in, mounted or removed. macOS has no file
+that tells, so the list is compared every second; it costs one call into the kernel. */
+#[cfg(target_os = "macos")]
+pub fn watch_mounts(changed: impl Fn() + Send + 'static) {
+    std::thread::spawn(move || {
+        let mut known = mounts();
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let now = mounts();
+            if now != known {
+                known = now;
+                mark_drive_cache_dirty();
+                changed();
+            }
+        }
+    });
+}
+
 /* Wakes the window when something is plugged in, mounted or removed. */
+#[cfg(target_os = "linux")]
 pub fn watch_mounts(changed: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         use std::os::fd::AsRawFd;

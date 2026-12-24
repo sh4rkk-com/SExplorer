@@ -1,4 +1,5 @@
-#[cfg_attr(not(windows), path = "linux/clipboard.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/clipboard.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/clipboard.rs")]
 pub mod clipboard;
 pub mod colors;
 #[cfg_attr(not(windows), path = "linux/dialogs.rs")]

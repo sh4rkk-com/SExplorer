@@ -343,9 +343,24 @@ pub fn newest_for(path: &Path) -> Option<TrashedItem> {
         .and_then(|dir| fs::canonicalize(dir).ok())
         .zip(path.file_name())
         .map(|(dir, name)| dir.join(name));
+    /* The same folder by another way: a link, or on macOS /var and /tmp, which lead into
+    /private. */
+    let same_place = |original: &Path| {
+        original.file_name() == path.file_name()
+            && original
+                .parent()
+                .and_then(|dir| fs::canonicalize(dir).ok())
+                .zip(original.file_name())
+                .map(|(dir, name)| dir.join(name))
+                == real
+    };
     list()
         .into_iter()
-        .filter(|item| item.original == path || Some(&item.original) == real.as_ref())
+        .filter(|item| {
+            item.original == path
+                || Some(&item.original) == real.as_ref()
+                || same_place(&item.original)
+        })
         .max_by_key(|item| {
             let written = fs::metadata(&item.info).and_then(|meta| meta.modified());
             (item.deleted, written.ok())

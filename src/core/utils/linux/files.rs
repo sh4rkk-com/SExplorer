@@ -1,4 +1,6 @@
 use super::*;
+#[path = "sys.rs"]
+pub(crate) mod sys;
 use crate::core::file_dialogs::{self as dialogs, Answer, Choice, Operation, Question};
 use crate::core::trash;
 use std::cell::Cell;
@@ -134,15 +136,7 @@ pub fn rename_new(from: &Path, to: &Path) -> Result<()> {
 
 fn rename_once(from: &Path, to: &Path) -> Result<()> {
     let (c_from, c_to) = (c_path(from)?, c_path(to)?);
-    let done = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            c_from.as_ptr(),
-            libc::AT_FDCWD,
-            c_to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
+    let done = sys::rename_no_replace(&c_from, &c_to);
     if done == 0 {
         return Ok(());
     }
@@ -713,7 +707,7 @@ impl<'a> Engine<'a> {
     pub fn finish(&mut self) -> Result<()> {
         let leaving = std::mem::take(&mut self.leaving);
         for (dir, unplugs) in self.drives.values() {
-            if (*unplugs || !leaving.is_empty()) && unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+            if (*unplugs || !leaving.is_empty()) && sys::sync_drive(dir.as_raw_fd()) != 0 {
                 return Err(Error::last_os_error());
             }
         }
@@ -847,7 +841,7 @@ impl Pump<'_, '_> {
     fn run(&self, meta: &Metadata) -> Result<()> {
         let (from, to) = (self.from.as_raw_fd(), self.to.as_raw_fd());
         /* File systems that can share the contents have the copy at once. */
-        if unsafe { libc::ioctl(to, libc::FICLONE, from) } == 0 {
+        if sys::share_contents(from, to) {
             self.count(meta.len());
             return Ok(());
         }
@@ -868,7 +862,7 @@ impl Pump<'_, '_> {
     /* Leaves the holes out. Returns how far it came; the rest is read as usual. */
     fn data_only(&self, length: u64) -> Result<u64> {
         let seek = |at: u64, what| {
-            let found = unsafe { libc::lseek64(self.from.as_raw_fd(), at as i64, what) };
+            let found = sys::seek(self.from.as_raw_fd(), at, what);
             u64::try_from(found).map_err(|_| Error::last_os_error())
         };
         let mut at = 0;
@@ -900,16 +894,13 @@ impl Pump<'_, '_> {
             let wanted = Self::STEP.min(end - at);
             let count = if in_kernel {
                 let (mut read_at, mut write_at) = (at as i64, at as i64);
-                let moved = unsafe {
-                    libc::copy_file_range(
-                        self.from.as_raw_fd(),
-                        &mut read_at,
-                        self.to.as_raw_fd(),
-                        &mut write_at,
-                        wanted as usize,
-                        0,
-                    )
-                };
+                let moved = sys::copy_range(
+                    self.from.as_raw_fd(),
+                    &mut read_at,
+                    self.to.as_raw_fd(),
+                    &mut write_at,
+                    wanted as usize,
+                );
                 /* Not every pair of drives can; reading and writing goes on from here. An
                 empty answer is checked by reading, too: some files only claim to be empty. */
                 if moved <= 0 {
@@ -940,11 +931,7 @@ impl Pump<'_, '_> {
     }
 
     fn write_through(&self, at: u64, count: u64) -> Result<()> {
-        let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE
-            | libc::SYNC_FILE_RANGE_WRITE
-            | libc::SYNC_FILE_RANGE_WAIT_AFTER;
-        let done =
-            unsafe { libc::sync_file_range(self.to.as_raw_fd(), at as i64, count as i64, flags) };
+        let done = sys::write_through(self.to.as_raw_fd(), at, count);
         /* A drive that cannot do this is waited for at the end all the same. */
         let err = Error::last_os_error();
         if done != 0 && matches!(err.raw_os_error(), Some(libc::EIO | libc::ENOSPC)) {
@@ -1070,15 +1057,13 @@ fn unused_part_name(dir: &Path) -> PathBuf {
     }
 }
 
-const FAT: i64 = 0x4d44;
-const EXFAT: i64 = 0x2011_bab0;
-const NTFS: [i64; 2] = [0x5346_544e, 0x7366_746e];
+use sys::{EXFAT, FAT, NTFS};
 
 fn file_system_at(path: &Path) -> Option<i64> {
     let path = c_path(path).ok()?;
     let mut found = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     (unsafe { libc::statfs(path.as_ptr(), found.as_mut_ptr()) } == 0)
-        .then(|| unsafe { found.assume_init() }.f_type)
+        .then(|| sys::file_system_kind(&unsafe { found.assume_init() }))
 }
 
 /* Before four gigabytes have been written in vain. */
@@ -1104,17 +1089,9 @@ fn explain_name(err: Error, target: &Path) -> Error {
     err
 }
 
-/* USB drives and memory cards, by where the kernel has them. */
+/* USB drives and memory cards. */
 fn can_be_unplugged(device: u64) -> bool {
-    let link = format!(
-        "/sys/dev/block/{}:{}",
-        libc::major(device),
-        libc::minor(device)
-    );
-    fs::canonicalize(link).is_ok_and(|place| {
-        let place = place.to_string_lossy();
-        place.contains("/usb") || place.contains("/mmc_host/")
-    })
+    sys::can_be_unplugged(device)
 }
 
 /* "name (2).ext", the name Explorer gives when both are kept. */
@@ -1173,23 +1150,20 @@ fn keep_attributes(source: &Path, target: &Path, meta: &Metadata, moves: bool) {
 }
 
 fn copy_extended_attributes(source: &CString, target: &CString) {
-    let length = unsafe { libc::llistxattr(source.as_ptr(), std::ptr::null_mut(), 0) };
+    let length = sys::list_attributes(source, std::ptr::null_mut(), 0);
     let mut names = vec![0u8; usize::try_from(length).unwrap_or(0)];
-    let length =
-        unsafe { libc::llistxattr(source.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+    let length = sys::list_attributes(source, names.as_mut_ptr().cast(), names.len());
     names.truncate(usize::try_from(length).unwrap_or(0));
     for name in names.split_inclusive(|byte| *byte == 0) {
         let Ok(name) = CStr::from_bytes_with_nul(name) else {
             continue;
         };
-        let (from, to, name) = (source.as_ptr(), target.as_ptr(), name.as_ptr());
-        unsafe {
-            let length = libc::lgetxattr(from, name, std::ptr::null_mut(), 0);
-            let mut value = vec![0u8; usize::try_from(length).unwrap_or(0)];
-            let length = libc::lgetxattr(from, name, value.as_mut_ptr().cast(), value.len());
-            if let Ok(length) = usize::try_from(length) {
-                libc::lsetxattr(to, name, value.as_ptr().cast(), length, 0);
-            }
+        let name = name.as_ptr();
+        let length = sys::get_attribute(source, name, std::ptr::null_mut(), 0);
+        let mut value = vec![0u8; usize::try_from(length).unwrap_or(0)];
+        let length = sys::get_attribute(source, name, value.as_mut_ptr().cast(), value.len());
+        if let Ok(length) = usize::try_from(length) {
+            sys::set_attribute(target, name, value.as_ptr().cast(), length);
         }
     }
 }

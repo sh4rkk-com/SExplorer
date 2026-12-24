@@ -79,6 +79,10 @@ fn odd_and_very_long_names_can_be_recycled() {
     let dir = Scratch::new("trash-long");
     let long = "ü".repeat(127);
     let names: [&[u8]; 4] = [long.as_bytes(), b"-rf \xff\n", &[b'a'; 255], b" .trashinfo"];
+    /* APFS and HFS+ only take names that are UTF-8. */
+    let names = names
+        .into_iter()
+        .filter(|name| cfg!(target_os = "linux") || std::str::from_utf8(name).is_ok());
     for name in names {
         let file = dir.0.join(std::ffi::OsStr::from_bytes(name));
         for text in ["1", "2"] {

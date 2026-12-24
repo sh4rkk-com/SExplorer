@@ -1,5 +1,8 @@
 /* Installed applications and file types, from the freedesktop.org files that every Linux
-desktop shares, and the ways to start things: files, programs, commands and a terminal. */
+desktop shares, and the ways to start things: files, programs, commands and a terminal.
+macOS takes apps and types from LaunchServices (core/macos/apple.rs) and starts things with
+`open`; the freedesktop.org readers stay built and tested there, but go unused. */
+#![cfg_attr(target_os = "macos", allow(dead_code))]
 
 use crate::core::utils::files::plain_reason;
 use std::collections::{HashMap, HashSet};
@@ -8,7 +11,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,7 +122,31 @@ fn data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(target_os = "macos")]
+fn app_of(bundle: crate::core::apple::AppBundle) -> App {
+    let id = bundle.path.to_string_lossy().into_owned();
+    App {
+        id: id.clone(),
+        name: bundle.name,
+        exec: String::new(),
+        icon: id,
+        terminal: false,
+        hidden: false,
+        types: Vec::new(),
+    }
+}
+
+/* Every app in the Applications folders. */
+#[cfg(target_os = "macos")]
+pub fn apps() -> Vec<App> {
+    crate::core::apple::installed_apps()
+        .into_iter()
+        .map(app_of)
+        .collect()
+}
+
 /* Every installed application; the user's own files come before the system's. */
+#[cfg(target_os = "linux")]
 pub fn apps() -> Vec<App> {
     static CACHE: Mutex<Option<(Instant, Vec<App>)>> = Mutex::new(None);
     let Ok(mut cache) = CACHE.lock() else {
@@ -205,6 +234,16 @@ fn read_lines(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/* "a.tar.gz" is looked up as "tar.gz" before "gz". */
+#[cfg(target_os = "macos")]
+pub fn type_from_name(name: &str) -> Option<String> {
+    let name = name.to_lowercase();
+    name.match_indices('.')
+        .filter(|(at, _)| *at > 0)
+        .find_map(|(at, _)| crate::core::apple::mime_for_extension(&name[at + 1..]))
+}
+
+#[cfg(target_os = "linux")]
 pub fn type_from_name(name: &str) -> Option<String> {
     let name = name.to_lowercase();
     if let Some(kind) = TYPES.by_name.get(&name) {
@@ -310,6 +349,16 @@ fn associations() -> Associations {
 }
 
 /* The applications that open a file of this type, the default one first. */
+#[cfg(target_os = "macos")]
+pub fn apps_for_type(kind: &str) -> Vec<App> {
+    crate::core::apple::apps_for_mime(kind)
+        .into_iter()
+        .map(app_of)
+        .collect()
+}
+
+/* The applications that open a file of this type, the default one first. */
+#[cfg(target_os = "linux")]
 pub fn apps_for_type(kind: &str) -> Vec<App> {
     let apps = apps();
     let by_id = |id: &String| apps.iter().find(|app| app.id == *id).cloned();
@@ -432,6 +481,12 @@ fn folder_for(files: &[PathBuf]) -> Option<&Path> {
     files.first()?.parent().filter(|dir| dir.is_dir())
 }
 
+#[cfg(target_os = "macos")]
+pub fn start_app(app: &App, files: &[PathBuf]) -> Result<()> {
+    start(crate::core::apple::open_with(Path::new(&app.id), files))
+}
+
+#[cfg(target_os = "linux")]
 pub fn start_app(app: &App, files: &[PathBuf]) -> Result<()> {
     let takes_many = ["%F", "%U"].iter().any(|code| app.exec.contains(code));
     let takes_one = ["%f", "%u"].iter().any(|code| app.exec.contains(code));
@@ -469,6 +524,7 @@ pub fn is_executable(path: &Path) -> bool {
 /* A program that a double-click runs. Scripts are opened to read; the address bar and
 the terminal run them. On Windows drives every file counts as executable, so the start of
 the file decides. */
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn is_program(path: &Path) -> bool {
     let mut start = [0u8; 4];
     is_executable(path)
@@ -478,7 +534,17 @@ pub fn is_program(path: &Path) -> bool {
         && start == *b"\x7fELF"
 }
 
+/* What double-click and "Open" do. On macOS LaunchServices knows the app for every file,
+and starts apps, which are folders there, as well. */
+#[cfg(target_os = "macos")]
+pub fn open(path: &Path) -> Result<()> {
+    let mut command = Command::new("/usr/bin/open");
+    command.arg("--").arg(path);
+    start(command)
+}
+
 /* What double-click and "Open" do. */
+#[cfg(target_os = "linux")]
 pub fn open(path: &Path) -> Result<()> {
     if path.extension().is_some_and(|e| e == "desktop")
         && is_executable(path)
@@ -512,7 +578,12 @@ pub fn open_or_tell(path: &Path) {
 }
 
 pub fn open_url(url: &str) -> Result<()> {
-    let mut command = Command::new("xdg-open");
+    let opener = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    };
+    let mut command = Command::new(opener);
     command.arg(url);
     start(command)
 }
@@ -550,6 +621,8 @@ fn terminal() -> Result<(PathBuf, Option<&'static str>)> {
     let usual = [
         "x-terminal-emulator",
         "kitty",
+        /* macOS keeps apps out of PATH. */
+        "/Applications/kitty.app/Contents/MacOS/kitty",
         "gnome-terminal",
         "konsole",
         "xfce4-terminal",
@@ -578,6 +651,13 @@ fn terminal() -> Result<(PathBuf, Option<&'static str>)> {
 }
 
 pub fn open_terminal(dir: &Path) -> Result<()> {
+    /* Every Mac has Terminal, which LaunchServices opens in a folder. */
+    #[cfg(target_os = "macos")]
+    if terminal().is_err() {
+        let mut command = Command::new("/usr/bin/open");
+        command.args(["-a", "Terminal"]).arg(dir);
+        return start(command);
+    }
     let mut command = Command::new(terminal()?.0);
     command.current_dir(dir);
     start(command)

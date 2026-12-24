@@ -8,9 +8,7 @@ use crate::core::file_dialogs::{Answer, Choice, Operation, Question};
 use crate::core::undo::UndoOp;
 use common::Scratch;
 use std::cell::{Cell, RefCell};
-use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -221,28 +219,14 @@ fn names_in(dir: &Path) -> Vec<String> {
 
 fn set_attribute(path: &Path, name: &std::ffi::CStr, value: &[u8]) -> bool {
     let path = super::c_path(path).unwrap();
-    unsafe {
-        libc::lsetxattr(
-            path.as_ptr(),
-            name.as_ptr(),
-            value.as_ptr().cast(),
-            value.len(),
-            0,
-        ) == 0
-    }
+    super::sys::set_attribute(&path, name.as_ptr(), value.as_ptr().cast(), value.len()) == 0
 }
 
 fn attribute(path: &Path, name: &std::ffi::CStr) -> Vec<u8> {
     let path = super::c_path(path).unwrap();
     let mut value = vec![0u8; 256];
-    let length = unsafe {
-        libc::lgetxattr(
-            path.as_ptr(),
-            name.as_ptr(),
-            value.as_mut_ptr().cast(),
-            value.len(),
-        )
-    };
+    let length =
+        super::sys::get_attribute(&path, name.as_ptr(), value.as_mut_ptr().cast(), value.len());
     value.truncate(length.max(0) as usize);
     value
 }
@@ -288,8 +272,12 @@ fn a_long_name_can_be_replaced_copied_and_kept_twice() {
     }
 }
 
+/* APFS and HFS+ only take names that are UTF-8, so macOS cannot have such files at all. */
 #[test]
+#[cfg(target_os = "linux")]
 fn names_that_are_no_text_stay_as_they_are() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
     let s = Scratch::new("bytes");
     s.file("to/x", "");
     let name = OsStr::from_bytes(b"caf\xe9 \xff\n.txt");
@@ -675,7 +663,8 @@ fn a_copy_through_another_way_to_the_same_folder_is_a_copy_beside_it() {
 fn a_deep_tree_is_copied_and_deleted() {
     let s = Scratch::new("deep");
     let mut dir = s.0.join("top");
-    while dir.as_os_str().len() < 3900 {
+    /* Close to the longest path the system takes: 4096 bytes on Linux, 1024 on macOS. */
+    while dir.as_os_str().len() < libc::PATH_MAX as usize - 196 {
         dir.push("d");
     }
     fs::create_dir_all(&dir).unwrap();
@@ -708,9 +697,15 @@ fn items_inside_of_chosen_folders_are_not_handled_twice() {
 #[test]
 fn a_folder_with_a_drive_mounted_in_it_is_told_apart() {
     let s = Scratch::new("mounted");
-    s.file("proc/a", "");
+    /* A place every system of its kind has a file system mounted on. */
+    let kernel = if cfg!(target_os = "macos") {
+        "dev"
+    } else {
+        "proc"
+    };
+    s.file(&format!("{kernel}/a"), "");
     let (_, _) = engine(Choice::Skip, |e| {
-        assert!(e.refuse_mounted(Path::new("/proc")).is_err());
-        assert!(e.refuse_mounted(&s.0.join("proc")).is_ok());
+        assert!(e.refuse_mounted(&Path::new("/").join(kernel)).is_err());
+        assert!(e.refuse_mounted(&s.0.join(kernel)).is_ok());
     });
 }

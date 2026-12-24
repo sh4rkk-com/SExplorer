@@ -93,6 +93,12 @@ rayon = "1.11"
 resvg = "0.45"
 x11rb = { version = "0.13", features = ["cursor", "randr", "xfixes"] }
 
+# The translation layer to AppKit; the same versions winit is built with.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+
 [profile.release]
 opt-level = "z"
 lto = "fat"

@@ -43,7 +43,16 @@ pub fn watch_directory(
     changed_tx: Sender<()>,
     on_event: impl Fn() + Send + 'static,
 ) -> notify::Result<RecommendedWatcher> {
+    #[cfg(not(windows))]
+    let since = std::time::SystemTime::now();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        #[cfg(not(windows))]
+        if event
+            .as_ref()
+            .is_ok_and(|event| native::is_replayed(&event.paths, since))
+        {
+            return;
+        }
         if event.is_ok_and(|event| is_change(&event.kind)) && changed_tx.is_empty() {
             let _ = changed_tx.try_send(());
             on_event();

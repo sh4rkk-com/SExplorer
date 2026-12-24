@@ -94,6 +94,8 @@ fn main() -> eframe::Result<()> {
     let should_maximize = was_maximized || matches!(window_size_mode, WindowSizeMode::FullScreen);
 
     let (screen_w, screen_h) = screen_size();
+    /* Places are kept in pixels; the window is opened in points. */
+    let scale = startup_scale();
 
     let window_size = match window_size_mode {
         WindowSizeMode::FullScreen => egui::Vec2::new(screen_w, screen_h),
@@ -107,7 +109,7 @@ fn main() -> eframe::Result<()> {
 
     let saved_position = load_window_position_on_start();
     let initial_position = saved_position
-        .map(|(x, y)| egui::pos2(x as f32, y as f32))
+        .map(|(x, y)| egui::pos2(x as f32 / scale, y as f32 / scale))
         .unwrap_or_else(|| egui::pos2(pos_x, pos_y));
 
     #[cfg(not(windows))]
@@ -148,8 +150,8 @@ fn main() -> eframe::Result<()> {
                 .with_maximized(false)
                 .with_active(false)
                 .with_always_on_top()
-                .with_inner_size([bounds.width as f32, bounds.height as f32])
-                .with_position([bounds.x as f32, bounds.y as f32]);
+                .with_inner_size([bounds.width as f32 / scale, bounds.height as f32 / scale])
+                .with_position([bounds.x as f32 / scale, bounds.y as f32 / scale]);
         }
     }
 
@@ -197,6 +199,16 @@ fn screen_size() -> (f32, f32) {
             GetSystemMetrics(SM_CYSCREEN) as f32,
         )
     }
+}
+
+#[cfg(windows)]
+fn startup_scale() -> f32 {
+    1.0
+}
+
+#[cfg(not(windows))]
+fn startup_scale() -> f32 {
+    crate::gui::windows::windowsoverrides::startup_scale()
 }
 
 #[cfg(not(windows))]
@@ -249,9 +261,14 @@ fn low_latency_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         11 PC has a DX12 adapter, if only the WARP software one. */
         setup.instance_descriptor.backends = wgpu::Backends::DX12;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
         setup.instance_descriptor.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+    }
+    /* Metal is the only graphics a Mac has; Vulkan and GL there are translations of it. */
+    #[cfg(target_os = "macos")]
+    {
+        setup.instance_descriptor.backends = wgpu::Backends::METAL;
     }
     setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
         adapters
