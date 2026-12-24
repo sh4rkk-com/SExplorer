@@ -2325,6 +2325,11 @@ impl MainWindow {
             if action.open_settings {
                 self.settings_window.open = true;
             }
+            if action.empty_recycle_bin {
+                self.run_context_command(
+                    crate::gui::windows::containers::explorer_chrome::ContextCommand::EmptyRecycleBin,
+                );
+            }
             if let Some(path) = action.open_new_window {
                 crate::gui::windows::tab_moves::open_in_new_window(path);
             }
