@@ -347,6 +347,9 @@ pub fn draw_item_viewer(
         ui.scope_builder(egui::UiBuilder::new().max_rect(table_rect), |ui| {
             // SExplorer: no column lines in the list body (the header draws its own).
             ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+            let divider = crate::gui::explorer_style::colors(ui.visuals().dark_mode).divider;
+            ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::new(1.0, divider);
+            ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::new(1.0, divider);
             /* Selected rows have a colour of their own; the accent is for text selection. */
             let row_selected =
                 crate::gui::explorer_style::colors(ui.visuals().dark_mode).row_selected;

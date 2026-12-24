@@ -262,6 +262,18 @@ pub fn draw_object_drag_ghost(
     }
 }
 
+/* egui draws the edge in the colour of selected text, which has no contrast to a page. */
+pub fn draw_focus_edge(ui: &Ui, field: &Response) {
+    if field.has_focus() {
+        ui.painter().rect_stroke(
+            field.rect,
+            ui.visuals().widgets.active.corner_radius,
+            egui::Stroke::new(1.5, ui.visuals().selection.bg_fill),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
 pub fn draw_checkbox(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
@@ -292,8 +304,10 @@ pub fn draw_checkbox(
 
     let border = if response.hovered() {
         palette.checkbox_bg_hover
-    } else {
+    } else if *checked {
         bg
+    } else {
+        ui.visuals().weak_text_color()
     };
 
     ui.painter().rect(

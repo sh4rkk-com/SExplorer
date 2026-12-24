@@ -668,6 +668,7 @@ pub fn draw_tab_strip(
     hwnd: Option<HWND>,
     drag_pointer: Option<Pos2>,
     incoming_tab_x: Option<f32>,
+    can_reopen: bool,
 ) -> TabsAction {
     let mut action = TabsAction::default();
     let painter = ui.painter_at(rect);
@@ -864,7 +865,7 @@ pub fn draw_tab_strip(
             .frame(menu_frame(c))
             .show(|ui| {
                 menu_body(ui, 240.0, |ui| {
-                    draw_tab_menu(ui, c, all_tabs, first + i, &mut action)
+                    draw_tab_menu(ui, c, all_tabs, first + i, can_reopen, &mut action)
                 })
             });
 
@@ -999,6 +1000,7 @@ fn draw_tab_menu(
     c: &ExplorerColors,
     tabs: &[TabInfo],
     index: usize,
+    can_reopen: bool,
     action: &mut TabsAction,
 ) {
     let tab = &tabs[index];
@@ -1049,7 +1051,7 @@ fn draw_tab_menu(
         action.close_many = right;
         chosen = true;
     }
-    if menu_item(ui, c, None, "Reopen closed tab", false, true) {
+    if menu_item(ui, c, None, "Reopen closed tab", false, can_reopen) {
         action.reopen_closed = true;
         chosen = true;
     }

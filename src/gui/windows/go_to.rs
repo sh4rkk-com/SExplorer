@@ -320,6 +320,7 @@ fn draw_field(
     if !field.has_focus() {
         field.request_focus();
     }
+    crate::core::utils::widgets::draw_focus_edge(ui, &field);
     if completed {
         let end = egui::text::CCursor::new(go_to.query.chars().count());
         let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();

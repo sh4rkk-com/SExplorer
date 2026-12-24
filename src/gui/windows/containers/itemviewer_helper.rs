@@ -2048,9 +2048,9 @@ pub(crate) fn draw_header_context_menu(
     let Some(column) = clicked_column.filter(|c| *c != Col::Name) else {
         return;
     };
-    let order = column_state.order(is_drive_view, is_recycle_bin_view);
+    let order = column_state.visible_order(is_drive_view, is_recycle_bin_view);
     let index = order.iter().position(|c| *c == column);
-    let can_left = index.is_some_and(|i| i > 0);
+    let can_left = index.is_some_and(|i| i > 1);
     let can_right = index.is_some_and(|i| i + 1 < order.len());
     win11_menu_separator(ui, &xc);
     let moves = [

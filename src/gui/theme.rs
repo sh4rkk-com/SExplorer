@@ -502,6 +502,10 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
     style.spacing.window_margin = egui::Margin::same(10);
 
+    /* The handle takes the colour of the text, which is too strong for so large a shape. */
+    style.spacing.scroll.active_handle_opacity = 0.4;
+    style.spacing.scroll.interact_handle_opacity = 0.55;
+
     // 🔤 Typography
     style.text_styles.insert(
         egui::TextStyle::Heading,

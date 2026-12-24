@@ -4,7 +4,9 @@ names the items would get, so nothing is a surprise. */
 use crate::core::batch_rename::{Change, Item, LetterCase, Problem, Recipe, plan};
 use crate::core::i18n::I18n;
 use crate::core::utils::files::name_taken;
-use crate::core::utils::widgets::{draw_checkbox, eden_text_label, page_button, show_page};
+use crate::core::utils::widgets::{
+    draw_checkbox, draw_focus_edge, eden_text_label, page_button, show_page,
+};
 use crate::gui::explorer_style::{colors, glyph, paint_glyph};
 use crate::gui::theme::{ThemePalette, error_color};
 use crate::gui::windows::native_ops;
@@ -120,13 +122,15 @@ fn row(ui: &mut egui::Ui, palette: &ThemePalette, label: &str, fields: impl FnOn
 }
 
 fn text_field(ui: &mut egui::Ui, text: &mut String, width: f32, hint: &str) -> egui::Response {
-    ui.add_sized(
+    let field = ui.add_sized(
         vec2(width, FIELD_HEIGHT),
         egui::TextEdit::singleline(text)
             .hint_text(hint)
             .margin(egui::Margin::symmetric(8, 4))
             .vertical_align(Align::Center),
-    )
+    );
+    draw_focus_edge(ui, &field);
+    field
 }
 
 fn option(ui: &mut egui::Ui, palette: &ThemePalette, on: &mut bool, label: &str) -> bool {
@@ -169,7 +173,6 @@ pub fn draw_batch_rename(
         ("batch_rename", width, Some(height)),
         |ui| {
             ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-            ui.visuals_mut().selection.stroke = egui::Stroke::new(1.5, palette.primary);
             if draw_fields(ui, window, i18n, palette) {
                 window.update();
             }

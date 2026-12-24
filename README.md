@@ -99,6 +99,10 @@ What is still different is listed in [What is missing for a perfect 1:1](#what-i
 - Ctrl+Shift+T reopens a closed tab, Ctrl+Shift+D duplicates one, Ctrl+1 to Ctrl+9 go to one
 - F12 opens a terminal in the folder, Ctrl+H shows or hides hidden files, Ctrl+Shift+S splits
   the tab in two
+- **Go to anything** (Ctrl+Shift+P): type a few letters of a folder, an open tab or a command
+- **Rename several items at once**: select them and press F2. Numbers, dates, find and replace
+  and letter case, with the new names shown first; one Ctrl+Z takes it all back
+- On Linux, copies never leave half a file behind: a cancelled or failed one is cleaned up
 
 ## What is missing for a perfect 1:1
 
@@ -114,7 +118,7 @@ still gives it away, most noticeable first. Tick a box when it is done.
 - [x] Ctrl + mouse wheel to change the icon size
 - [x] The Share button
 - [x] The Details pane
-- [ ] The info box when the pointer rests on a file: type, size, date
+- [x] The info box when the pointer rests on a file: type, size, date
 - [x] Right-click on a tab: Close other tabs, Close tabs to the right, Duplicate tab
 - [x] Drag a tab out into its own window, or into another window
 
@@ -122,14 +126,15 @@ still gives it away, most noticeable first. Tick a box when it is done.
 
 - [ ] Favorites and Shared lists, the Activity column and the Filter button on Home
 - [ ] A real Gallery: all photos by date (today it opens the Pictures folder)
-- [ ] Network inside SExplorer, with its folder tree (today it opens File Explorer)
+- [ ] Network inside SExplorer, with its folder tree (done on Linux; on Windows it opens
+  File Explorer)
 - [ ] Phones, cameras and Control Panel inside SExplorer (today they open File Explorer)
 - [ ] Libraries, Linux and "Show all folders" in the navigation pane
 
 **Files and folders**
 
 - [ ] OneDrive: the cloud and tick icons and the Status column
-- [ ] Rename several selected files at once
+- [x] Rename several selected files at once
 - [ ] Every column Windows has (Dimensions, Length, Artists and so on)
 - [ ] The filter arrow on each column header
 - [ ] View > Show: Navigation pane, Item check boxes and File name extensions

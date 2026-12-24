@@ -971,7 +971,15 @@ impl MainWindow {
             }
         }
         if !in_place {
-            self.folder_sizes.clear();
+            /* The other half of a split view keeps the sizes it shows. */
+            let tab = &self.tabs[self.active_tab];
+            let other = match side {
+                SplitSide::Primary => tab.split_view.as_ref().map(|view| &view.nav.current),
+                SplitSide::Secondary => Some(&tab.primary_view.nav.current),
+            };
+            self.folder_sizes.retain(|path, _| {
+                other.is_some_and(|shown| path.parent() == Some(shown.as_path()))
+            });
             self.file_size_text_cache.clear();
             self.folder_size_text_cache.clear();
             self.drive_size_text_cache.clear();

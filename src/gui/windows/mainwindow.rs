@@ -1029,6 +1029,7 @@ impl eframe::App for MainWindow {
                     self.hwnd,
                     drag_pointer,
                     self.incoming_tab_x(ui.ctx()),
+                    !self.closed_tabs.is_empty(),
                 ));
 
                 // ---- Navigation row (acts on the focused view) ----

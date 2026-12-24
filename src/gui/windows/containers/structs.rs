@@ -711,30 +711,9 @@ impl ItemViewerColumnState {
         column: ItemViewerHeaderColumn,
         offset: isize,
     ) -> bool {
-        if column == ItemViewerHeaderColumn::Name || offset == 0 {
-            return false;
-        }
-
-        let order = self.order_mut(is_drive_view, is_recycle_bin_view);
-        let Some(index) = order.iter().position(|c| *c == column) else {
-            return false;
-        };
-
-        let len = order.len() as isize;
-        let mut new_index = index as isize + offset;
-        if new_index < 0 {
-            new_index = 0;
-        } else if new_index >= len {
-            new_index = len - 1;
-        }
-
-        if new_index as usize == index {
-            return false;
-        }
-
-        let item = order.remove(index);
-        order.insert(new_index as usize, item);
-        true
+        self.place_column(is_drive_view, is_recycle_bin_view, column, |at| {
+            at.saturating_add_signed(offset)
+        })
     }
 
     pub fn move_column_to_edge(
@@ -744,26 +723,33 @@ impl ItemViewerColumnState {
         column: ItemViewerHeaderColumn,
         to_start: bool,
     ) -> bool {
-        if column == ItemViewerHeaderColumn::Name {
-            return false;
-        }
+        let edge = if to_start { 0 } else { usize::MAX };
+        self.place_column(is_drive_view, is_recycle_bin_view, column, |_| edge)
+    }
 
+    /* Places count the columns on screen, where Name always comes first. */
+    fn place_column(
+        &mut self,
+        is_drive_view: bool,
+        is_recycle_bin_view: bool,
+        column: ItemViewerHeaderColumn,
+        place: impl FnOnce(usize) -> usize,
+    ) -> bool {
+        let shown = self.visible_order(is_drive_view, is_recycle_bin_view);
+        let Some(from) = shown.iter().position(|c| *c == column).filter(|at| *at > 0) else {
+            return false;
+        };
+        let to = place(from).clamp(1, shown.len() - 1);
         let order = self.order_mut(is_drive_view, is_recycle_bin_view);
-        let Some(index) = order.iter().position(|c| *c == column) else {
+        let at = |wanted| order.iter().position(|c| *c == wanted);
+        let (Some(old), Some(new)) = (at(column), at(shown[to])) else {
             return false;
         };
-
-        let edge_index = if to_start {
-            0
-        } else {
-            order.len().saturating_sub(1)
-        };
-        if index == edge_index {
+        if old == new {
             return false;
         }
-
-        let item = order.remove(index);
-        order.insert(edge_index, item);
+        let item = order.remove(old);
+        order.insert(new, item);
         true
     }
 
@@ -1535,6 +1521,10 @@ pub struct ItemViewerColumnWidths {
 #[cfg(test)]
 #[path = "../../../../tests/unit/tags.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/columns.rs"]
+mod column_tests;
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/arrivals.rs"]
